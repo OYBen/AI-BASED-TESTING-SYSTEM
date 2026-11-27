@@ -1,0 +1,10 @@
+{
+  "name": "ai-based-testing-system-dev",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "playwright-core": "1.58.0"
+  }
+}

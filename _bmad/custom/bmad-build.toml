@@ -1,0 +1,22 @@
+[workflow]
+persistent_facts = [
+  "项目按飞书 Rust 暂定拓扑和父目录《AI赋能测试-一期开发计划.md》推进。复用该计划作为需求与交付状态记录。",
+  "按用户指示由三个开发进程分别实现协调端、Runner 与节点本地监督、钉钉 Stream 适配。主进程负责接口统一、集成和冒烟。",
+  "本轮默认只做功能实现及代表路径冒烟。发现实际故障时修复并重验。不自动开启详细审计、全面回归或正式产品验收。",
+]
+
+[[workflow.review_layers]]
+id = "blind-hunter"
+instruction = ""
+
+[[workflow.review_layers]]
+id = "edge-case-hunter"
+instruction = ""
+
+[[workflow.review_layers]]
+id = "verification-gap"
+instruction = ""
+
+[[workflow.oneshot_review_layers]]
+id = "blind-hunter"
+instruction = ""

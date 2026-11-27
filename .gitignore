@@ -1,0 +1,6 @@
+/target/
+/artifacts/
+/.runner/
+/coordinator.sqlite*
+**/node_modules/
+.env

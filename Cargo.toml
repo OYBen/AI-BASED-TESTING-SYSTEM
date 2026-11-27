@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/coordinator", "crates/runner", "crates/model-budget"]
+resolver = "3"

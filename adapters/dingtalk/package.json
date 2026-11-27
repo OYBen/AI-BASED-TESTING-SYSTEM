@@ -1,0 +1,12 @@
+{
+  "name": "@ai-based-testing/dingtalk-adapter",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node stream.mjs",
+    "test": "node --test"
+  },
+  "dependencies": { "dingtalk-stream": "2.1.7-beta.1" }
+}

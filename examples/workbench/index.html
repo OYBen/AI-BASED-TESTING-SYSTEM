@@ -1,0 +1,724 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI 测试工作台 · 本机开发</title>
+  <style>
+    :root { color-scheme: light; --canvas:#f1f3f5; --card:#fff; --ink:#192b38; --body:#344858; --muted:#546876; --line:#d6dfe5; --accent:#214f76; --soft:#eaf3fa; --warn:#794700; --warn-bg:#fff3da; --good:#24644e; --bad:#8a3029; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--canvas); color:var(--body); font:15px/1.55 "Segoe UI","Microsoft YaHei",system-ui,sans-serif; }
+    h1,h2,h3,p { margin:0; }
+    h1,h2,h3 { color:var(--ink); line-height:1.35; }
+    h1 { font-size:26px; letter-spacing:-.035em; }
+    h2 { font-size:20px; }
+    h3 { font-size:16px; }
+    a { color:var(--accent); text-underline-offset:3px; }
+    header { background:var(--card); border-bottom:1px solid var(--line); }
+    .top,main { width:min(1100px, calc(100% - 40px)); margin:auto; }
+    .top { min-height:67px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; }
+    .brand { display:flex; flex-wrap:wrap; align-items:baseline; gap:12px; }
+    .brand strong { color:var(--ink); font-size:19px; }
+    .actor { display:flex; align-items:center; gap:8px; }
+    .muted,.secondary { color:var(--muted); }
+    .secondary { font-size:13px; }
+    main { padding:24px 0 48px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:9px; padding:20px; }
+    .stack { display:grid; gap:16px; }
+    .cluster { display:flex; flex-wrap:wrap; align-items:center; gap:9px; }
+    .between { justify-content:space-between; }
+    label { color:var(--ink); font-weight:600; }
+    input,select,textarea,button { font:inherit; }
+    input,select,textarea { border:1px solid #aab9c5; border-radius:6px; padding:8px 10px; color:var(--ink); background:#fff; min-height:40px; }
+    input { min-width:0; }
+    textarea { width:100%; resize:vertical; min-height:90px; }
+    button { min-height:39px; border:1px solid #a9b9c5; border-radius:6px; padding:7px 12px; background:white; color:var(--ink); cursor:pointer; font-weight:600; }
+    button:hover { background:#f1f6fa; }
+    button:disabled { cursor:not-allowed; color:#60727e; background:#edf0f3; border-color:#d8e0e6; }
+    button.primary { background:var(--accent); border-color:var(--accent); color:white; }
+    button.primary:hover { background:#153c60; }
+    button.link { min-height:32px; font-weight:600; padding:1px 0; border:none; background:transparent; color:var(--accent); text-decoration:underline; text-underline-offset:3px; }
+    button.link:disabled { color:#6c7e8b; text-decoration:none; }
+    :focus-visible { outline:3px solid #2276bb; outline-offset:3px; }
+    .launch { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:9px; }
+    .launch label,.launch p { grid-column:1 / -1; }
+    .sample-links { margin-top:12px; font-size:13px; }
+    .title-row { display:flex; flex-wrap:wrap; align-items:start; justify-content:space-between; gap:12px; }
+    .title-row p { margin-bottom:5px; }
+    .identity { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px 18px; margin:18px 0 0; }
+    dl { margin:0; }
+    dt { color:var(--muted); font-size:13px; }
+    dd { margin:3px 0 0; color:var(--ink); overflow-wrap:anywhere; }
+    .statuses { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; }
+    .status { min-width:0; background:#f8fafb; border:1px solid var(--line); border-radius:6px; padding:11px; }
+    .status strong { display:block; margin-top:3px; overflow-wrap:anywhere; }
+    .good { color:var(--good); } .bad { color:var(--bad); } .warn { color:var(--warn); }
+    nav { display:flex; flex-wrap:wrap; gap:4px 18px; padding:0 4px; border-bottom:1px solid var(--line); }
+    nav button.link { min-height:41px; padding:0 6px; text-decoration:none; border-bottom:3px solid transparent; color:var(--body); border-radius:0; }
+    nav button[aria-current] { border-bottom-color:var(--accent); color:var(--accent); font-weight:700; }
+    .scroll-table { overflow-x:auto; }
+    table { border-collapse:collapse; width:100%; text-align:left; }
+    th,td { padding:11px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+    th { color:var(--muted); font-size:13px; background:#f4f7f9; font-weight:600; }
+    tbody tr[aria-current] { background:var(--soft); }
+    tbody tr:last-child td { border-bottom:0; }
+    .attention { background:var(--warn-bg); border-color:#ead2a4; color:var(--warn); }
+    .control { border-left:3px solid var(--accent); }
+    .space-top { margin-top:12px; }
+    .status-box { padding:12px; border:1px solid var(--line); border-radius:6px; background:#f8fafb; }
+    .control-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px 16px; margin:12px 0; }
+    .log { margin:10px 0 0; padding-left:20px; }
+    .toast { padding:10px 12px; border:1px solid #94b5ce; background:var(--soft); border-radius:6px; }
+    .toast[hidden] { display:none; }
+    dialog { max-width:min(560px, calc(100% - 32px)); width:100%; border:1px solid var(--line); border-radius:9px; padding:20px; color:var(--body); }
+    dialog::backdrop { background:#142a3b75; }
+    dialog form { display:grid; gap:12px; margin-top:10px; }
+    dialog label { display:block; margin-bottom:4px; }
+    .check { display:flex; align-items:center; gap:8px; font-weight:400; }
+    .check input { min-height:auto; }
+    pre { overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; max-height:48vh; padding:13px; background:#f3f6f8; border:1px solid var(--line); border-radius:6px; font:13px/1.5 ui-monospace,monospace; }
+    .stack,.card,.scroll-table { min-width:0; }
+    td { overflow-wrap:anywhere; }
+    @media(max-width:720px) {
+      .top,main { width:calc(100% - 24px); }
+      .statuses,.identity,.control-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+      .card { padding:14px; }
+    }
+    @media(max-width:425px) {
+      .top { padding:10px 0; }
+      .launch { grid-template-columns:1fr; }
+      .identity,.control-grid { grid-template-columns:1fr; }
+      .status { padding:8px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="top">
+      <div class="brand"><strong>AI 测试工作台</strong><span class="secondary">本机开发</span></div>
+      <div class="cluster"><span id="actor" class="secondary"></span><button id="disconnect" type="button" hidden>结束本机会话</button></div>
+    </div>
+  </header>
+  <main class="stack">
+    <section class="card" aria-label="打开任务">
+      <form id="launch" class="launch">
+        <label for="receipt">钉钉受理回执或任务编号</label>
+        <input id="receipt" autocomplete="off" placeholder="测试任务已受理：123" required>
+        <button type="submit" class="primary">打开任务</button>
+        <label for="credential">项目凭据</label>
+        <input id="credential" type="password" autocomplete="off" placeholder="输入本机开发凭据">
+      </form>
+    </section>
+    <p id="feedback" class="toast" role="status" hidden></p>
+    <div id="app" class="stack"></div>
+  </main>
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <h2 id="dialog-title"></h2>
+    <div id="dialog-body"></div>
+  </dialog>
+  <script>
+    "use strict";
+    const $ = selector => document.querySelector(selector);
+    const app = $("#app");
+    const dialog = $("#dialog");
+    const views = { flow:"计划与执行", evidence:"证据与缺陷", review:"审核与验收", delivery:"报告与同步", repeats:"周期复测" };
+    const labels = {
+      received:"已受理", ready:"待领取", claimed:"已领取", loaded:"已装载", running:"运行中",
+      blocked:"阻塞", stop_pending:"停跑待确认", stopped:"已停止", submitted:"已提交", expired:"已到期",
+      manual:"人工接管", automation:"自动模式", review_pending:"待审核", awaiting_acceptance:"待验收",
+      rework_requested:"返工待处理", archived:"已归档", proposed:"待采纳", accepted:"已采纳",
+      needs_clarification:"待澄清", pending:"待投递", unknown:"待核对", failed:"失败", delivered:"已送达",
+      dispatching:"已领取，待回执", passed:"通过", inconclusive:"待核实", leader:"Leader / 值守",
+      reviewer:"Auditor 审核人", acceptor:"项目验收人", physical_stop_unconfirmed:"等待物理停跑回执",
+      external_effect_unknown:"存在尚待核对的外部副作用", dingtalk:"钉钉", tapd:"TAPD",
+      "tapd-synthetic":"TAPD 合成场景",
+      missing_expectation:"缺少判定依据", conflicting_basis:"依据冲突", missing_target:"缺少目标版本",
+      policy_decision:"等待授权裁决", waiting:"待补依据", in_progress:"处理中", done:"已完成",
+      awaiting_review:"待独立审核", proof_unavailable:"证据待补核实", defect_open:"缺陷待处理", approved:"独立审核已通过",
+      issued:"已发放", coalesced:"已合并等待", invalidated:"已失效", waiting_defect_verification:"等待缺陷修复验证",
+      waiting_serial_slot:"等待该分支的上一次复测结束", waiting_source_resolution:"等待源结果处置",
+      same_frozen_plan_pending:"同一冻结计划存在待执行周期", plan_retired:"计划已结束", asset_withdrawn:"冻结资产已撤回"
+    };
+    let bearer = "";
+    let active = null;
+    let currentView = "flow";
+    let selected = null;
+    let epoch = 0;
+    let modal = null;
+    let writePending = false;
+    let repeatSummary = null;
+    const esc = value => String(value ?? "—").replace(/[&<>"']/g, char =>
+      ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" })[char]);
+    const tr = value => Object.hasOwn(labels,value) ? labels[value] : value;
+    const btn = (label, action, value = "", primary = false, disabled = false) =>
+      '<button type="button" class="' + (primary ? "primary" : "") + '" data-action="' + esc(action) +
+      '" data-value="' + esc(value) + '"' + (disabled ? " disabled" : "") + '>' + esc(label) + '</button>';
+    const terms = rows => '<dl class="control-grid">' + rows.map(([key,value]) =>
+      '<div><dt>' + esc(key) + '</dt><dd>' + esc(value) + '</dd></div>').join("") + '</dl>';
+    const panel = (title, body) => '<section class="card"><h2>' + esc(title) +
+      '</h2><div class="space-top">' + body + '</div></section>';
+    const table = (heads, rows) => '<div class="scroll-table"><table><thead><tr>' +
+      heads.map(head => '<th scope="col">' + esc(head) + '</th>').join("") + '</tr></thead><tbody>' +
+      rows.map(row => '<tr>' + row.map(cell => '<td>' + cell + '</td>').join("") + '</tr>').join("") + '</tbody></table></div>';
+    const empty = message => '<p class="secondary">' + esc(message) + '</p>';
+    const jsonView = data => '<pre>' + esc(JSON.stringify(data,null,2)) + '</pre>';
+    const timestamp = value => value == null ? null : new Date(value * 1000).toLocaleString("zh-CN", { hour12:false });
+    const section = () => [active.task,...active.children].find(row => row.task.id === selected) || active.task;
+    const workbenchUrl = id => "/v1/workbench/tasks/" + id;
+    const controlUrl = id => "/v1/tasks/" + id + "/execution-control";
+    const acceptanceUrl = (id,suffix) => "/v1/reviews/" + id + "/acceptance-" + suffix;
+    const groupUrl = id => "/v1/tasks/" + id + "/group-delivery";
+    const existingId = value => {
+      const match = String(value).trim().match(/^(?:测试任务已受理[：:]\s*)?([1-9]\d*)$/);
+      const id = match && Number(match[1]);
+      return Number.isSafeInteger(id) ? id : null;
+    };
+    function notice(message = "") {
+      $("#feedback").textContent = message;
+      $("#feedback").hidden = !message;
+    }
+    async function request(path, body, credential = bearer) {
+      const headers = { Authorization:"Bearer " + credential };
+      if (body !== undefined) headers["Content-Type"] = "application/json";
+      const response = await fetch(path, {
+        method:body === undefined ? "GET" : "POST", headers, cache:"no-store",
+        credentials:"omit", redirect:"error", signal:AbortSignal.timeout(15000),
+        body:body === undefined ? undefined : JSON.stringify(body)
+      });
+      if (!response.ok) {
+        const problem = await response.json().catch(() => ({}));
+        const reason = typeof problem.error === "string" ? " · " + problem.error : "";
+        const error = new Error("协调端返回 HTTP " + response.status + reason);
+        error.status = response.status;
+        throw error;
+      }
+      return response.json();
+    }
+    function render() {
+      $("#actor").textContent = active ? active.actor.id + " · " + tr(active.actor.role) : "";
+      $("#disconnect").hidden = !bearer;
+      $("#credential").placeholder = bearer ? "凭据保留在本页内存，可留空" : "输入本机开发凭据";
+      if (!active) {
+        app.innerHTML = panel("打开已有任务", empty("可从钉钉回执打开任务。请使用已登记且属于该项目的本机开发凭据。"));
+        return;
+      }
+      const row = section();
+      const task = row.task;
+      const review = row.reviews.at(-1)?.review;
+      const demand = active.demand_delivery;
+      const isDemand = demand?.task_id === task.id;
+      const sync = effectiveDeliveries(row).map(item => item.state);
+      const deliveryState = ["unknown","failed","dispatching","pending","delivered"].find(state => sync.includes(state));
+      const lifecycle = isDemand ? demand.state :
+        review?.status || (task.id === active.source.task_id && active.plan?.status === "needs_clarification" ? active.plan.status : task.status);
+      const quality = isDemand ? demand.document?.business_outcome : task.outcome;
+      const cards = [
+        ["任务生命周期",tr(lifecycle)], ["质量结论",tr(quality) || "待判定"],
+        ["发布决定","暂无记录"], ["外部同步",tr(deliveryState) || "暂无投递"]
+      ].map(([key,value]) => '<div class="status"><span class="secondary">' + esc(key) + '</span><strong>' + esc(value) + '</strong></div>').join("");
+      const related = [active.task,...active.children];
+      const picker = related.length > 1 ? terms([["当前工作项","任务 " + task.id]]) +
+        '<label for="branch">切换工作项</label> <select id="branch">' + related.map(item =>
+          '<option value="' + esc(item.task.id) + '"' + (item.task.id === task.id ? " selected" : "") + '>' +
+          esc("任务 " + item.task.id + " · " + item.task.objective) + '</option>').join("") + '</select>' : "";
+      const scope = panel(task.objective, terms([
+        ["任务","任务 " + task.id], ["项目",task.project_id], ["来源",tr(active.source.channel)],
+        ["受理任务",active.source.task_id],
+        [active.source.channel === "tapd-synthetic" ? "Story 引用" : "外部任务引用",active.source.external_id],
+        ["业务基线",row.expectation],
+        ["已登记构建",row.defects.at(-1)?.latest_verification?.target_build_id || row.defects.at(-1)?.source_build_id],
+        ["工作角色",task.role_id], ["控制决策人",row.control.decided_by]
+      ]) + picker + '<div class="cluster space-top">' + btn("刷新任务","refresh",active.task.task.id) +
+        (active.task.task.id !== active.source.task_id ? btn("返回受理任务","open_related",active.source.task_id) : "") + '</div>');
+      const nav = '<nav aria-label="任务详情">' + Object.entries(views)
+        .filter(([id]) => id !== "repeats" || demand?.state === "done").map(([id,label]) =>
+        '<button type="button" class="link" data-action="view" data-value="' + id + '"' +
+        (id === currentView ? ' aria-current="page"' : "") + '>' + label + '</button>').join("") + '</nav>';
+      const tabs = { flow:flowView, evidence:evidenceView, review:reviewView, delivery:deliveryView, repeats:repeatView };
+      app.innerHTML = scope + '<div class="statuses">' + cards + '</div>' + nav + tabs[currentView](row);
+    }
+    function flowView(row) {
+      const plan = active.plan;
+      const planChildren = [active.task,...active.children];
+      const items = plan?.items.length ? table(["工作项","判定依据","状态"],plan.items.map(item => {
+        const child = planChildren.find(candidate => candidate.task.id === item.worker_task_id);
+        const waiting = item.wait_reason && (!child || child.task.status === "received");
+        const groupItem = active.demand_delivery?.items.find(work => work.source_task_id === item.worker_task_id);
+        return [
+          esc(item.objective) + (child ? ' · ' + btn("查看任务 " + child.task.id,"branch",child.task.id) : ""),
+          esc(child?.expectation || item.expectation),
+          waiting ? esc("等待 · " + tr(item.wait_reason)) + (child && active.actor.can_clarify ?
+            '<div class="space-top">' + btn("补充依据并放行","waiting_release",child.task.id) + '</div>' : "") :
+            esc(tr(groupItem?.state || child?.task.status))
+        ];
+      })) : empty("尚无计划工作项。");
+      const clarification = plan?.question ? panel("需要澄清的依据", terms([
+        ["计划版本",plan.version],["问题",plan.question],["原因",tr(plan.wait_reason)],
+        ["材料引用",plan.clarification?.basis_reference],["答复",plan.clarification?.note],["处理人",plan.clarification?.resolver_id]
+      ]) + (active.actor.can_clarify && plan.clarification_state === "open" ?
+        btn("提交澄清依据","clarify",plan.task_id,true) + " " + btn("拒绝本次澄清","decline",plan.task_id) : "")) : "";
+      const control = row.control;
+      const attempt = control.attempt;
+      const leader = active.actor.can_control;
+      const blockers = control.recovery_blockers.map(tr).join("、");
+      const stopNote = control.state === "stopped" || control.state === "manual" ? "已确认停跑" :
+        control.state === "stop_pending" ? "等待停跑确认" : null;
+      const buttons = leader && attempt ? '<div class="cluster">' +
+        btn("暂停","pause",row.task.id,false,control.state !== "running") +
+        btn("接管","take_over",row.task.id,false,control.state !== "stopped") +
+        btn("交还","hand_back",row.task.id,false,control.state !== "manual" || !!blockers) + '</div>' : "";
+      return panel(plan ? "计划 v" + plan.version + " · " + tr(plan.status) : "计划", items) + clarification +
+        panel("执行控制 · 任务 " + row.task.id, terms([
+          ["控制状态",tr(control.state)], ["工作项状态",tr(control.task_status)], ["原因",row.task.blocked_reason],
+          ["尝试 / 代次",attempt && (attempt.attempt_id + " / " + attempt.generation)], ["节点",attempt?.runner_id],
+          ["租约截止",timestamp(attempt?.lease_expires_at)], ["控制版本",control.version],
+          ["停跑",stopNote], ["退出观察",row.stop_receipt?.observation],
+          ["Inspector",row.stop_receipt?.inspector_id], ["退出观察时间",timestamp(row.stop_receipt?.observed_at)],
+          ["检查点摘要",attempt?.checkpoint_digest], ["恢复阻塞",blockers || null],
+          ["恢复方式",control.recovery_mode === "restart_from_frozen_manifest" ? "按冻结清单重新派发" : control.recovery_mode]
+        ]) + buttons);
+    }
+    function evidenceView(row) {
+      const attempts = row.attempts.length ? table(["尝试","装载版本","证据引用"],row.attempts.map(attempt => [
+        esc(attempt.id + " / " + attempt.generation + " · " + tr(attempt.status)),
+        esc(attempt.manifest?.assets?.map(item => item.id + "@" + item.version).join("、") || attempt.load_failure),
+        evidenceButtons(row.task.id,attempt)
+      ])) : empty("尚无执行尝试。");
+      const defects = row.defects.length ? table(["缺陷","来源构建","进展"],row.defects.map(item => [
+        esc(item.external_id),esc(item.source_build_id),esc(tr(item.status))
+      ])) : empty("未登记关联缺陷。");
+      const audit = row.audit.length ? table(["操作","主体","时间"],row.audit.map(entry => [
+        esc(entry.action),esc(entry.actor_id + " · " + tr(entry.role)),esc(timestamp(entry.at))
+      ])) : empty("暂无人工决策记录。");
+      return panel("执行尝试与证据",attempts) + panel("关联缺陷",defects) + panel("人工决策记录",audit);
+    }
+    function evidenceButtons(taskId, attempt) {
+      return attempt?.evidence.map(item => '<div class="space-top">' + btn(
+        "查看证据","evidence_read",taskId + "/" + attempt.id + "/" + item.digest
+      ) + '<br>' + esc(item.reference) + '</div>').join("") || "—";
+    }
+    function reviewView(row) {
+      const demand = active.demand_delivery;
+      const group = demand ? panel("需求验收 · " + tr(demand.state),terms([
+        ["需求任务",demand.task_id],["计划版本",demand.plan_version],
+        ["质量",tr(demand.document?.business_outcome)],["报告摘要",demand.report_digest]
+      ]) + table(["工作项","当前任务","进展","审核"],demand.items.map(item => [
+        esc(item.item_key),btn("查看任务 " + item.current_task_id,"branch",item.current_task_id),
+        esc(tr(item.state)),esc(item.review_id)
+      ])) + (demand.state === "awaiting_acceptance" && active.actor.can_accept ?
+        '<div class="space-top">' + btn("预览需求报告","group_preview",demand.task_id,true) + '</div>' : "")) : "";
+      if (!row.reviews.length) return group + panel("审核与验收",empty("当前任务尚未登记独立审核。"));
+      return group + row.reviews.map(item => {
+        const review = item.review;
+        const auditor = item.auditor_attempt;
+        const resolution = review.acceptance_resolution;
+        const standalone = !demand;
+        const action = standalone && active.actor.can_accept && review.status === "awaiting_acceptance" ?
+          btn("预览待验收报告","acceptance_preview",review.id,true) : "";
+        const related = '<div class="cluster">' + btn("查看 Auditor 任务","open_related",review.auditor_task_id) +
+          (review.rework_task_id ? btn("查看返工任务","open_related",review.rework_task_id) : "") + action + '</div>';
+        return panel("独立审核 " + review.id + " · " + tr(review.status),terms([
+          ["原工作尝试",review.source_attempt_id],["质量",tr(review.source_outcome)],["Auditor 任务",review.auditor_task_id],
+          ["审核尝试",review.auditor_attempt_id],["独立证据",auditor?.evidence.map(evidence => evidence.reference).join("、")],
+          ["审核意见",review.review_note],["返工任务",review.rework_task_id],["验收决定",resolution?.decision],
+          ["验收说明",resolution?.note || review.acceptance_note],["验收人",resolution?.actor_id],
+          ["报告标识",resolution?.report_identity],["验收版本",resolution?.acceptance_version]
+        ]) + (auditor?.evidence.length ? '<p class="secondary">Auditor 已提交证据</p>' +
+          evidenceButtons(review.auditor_task_id,auditor) : "") + related);
+      }).join("");
+    }
+    function deliveryView(row) {
+      const demand = active.demand_delivery;
+      const frozen = demand?.state === "done" ? panel("需求归档报告",terms([
+        ["需求任务",demand.task_id],["质量",tr(demand.document.business_outcome)],
+        ["报告摘要",demand.report_digest],["外发事件",demand.document.outbox_event_id]
+      ]) + btn("查看需求报告","group_report",demand.task_id)) : "";
+      const reports = row.reviews.filter(item => item.report);
+      const reportList = reports.length ? reports.map(item => panel("归档报告 " + item.review.id,terms([
+        ["报告标识",item.review.acceptance_resolution?.report_identity || item.report.document?.report_identity],
+        ["外发事件",item.report.outbox_event_id],["质量",tr(item.review.source_outcome)]
+      ]) + (item.report.document ? btn("查看报告","report",item.review.id) : ""))).join("") :
+        panel("归档报告",empty("尚无归档报告。"));
+      const rows = effectiveDeliveries(row);
+      const deliveries = rows.length ? table(["原投递","渠道","当前状态","外部回执 / 说明","操作"],rows.map(item => [
+        esc(item.id + " / " + item.generation),esc(tr(item.channel)),esc(tr(item.state)),
+        esc(item.external_reference || item.detail || (item.state === "unknown" ? "等待核对外部结果" : null)),
+        item.state === "unknown" ? empty("外部结果待核对") : item.state === "failed" && active.actor.can_control ?
+          btn("补发原投递","retry",item.id) : ""
+      ])) : empty("暂无外发记录。");
+      return frozen + reportList + panel("外发状态",deliveries);
+    }
+    function effectiveDeliveries(row) {
+      const demand = active.demand_delivery;
+      if (!demand || row.task.id === demand.task_id) return row.deliveries;
+      const demandRows = active.task.task.id === demand.task_id ? active.task.deliveries : active.demand_deliveries;
+      return [...row.deliveries,...demandRows.filter(item => item.event_id === demand.document?.outbox_event_id)];
+    }
+    function repeatView() {
+      if (!repeatSummary) return panel("周期复测",empty("正在读取复测计划……"));
+      if (repeatSummary.error) return panel("周期复测",empty(repeatSummary.error));
+      if (!repeatSummary.plans.length) return panel("周期复测",empty("当前需求尚未建立周期复测计划。"));
+      return repeatSummary.plans.map(plan => panel("周期计划 " + plan.plan_key,terms([
+        ["首个到期时间",timestamp(plan.first_due_at)],["间隔",plan.interval_seconds + " 秒"],
+        ["需求归档摘要",plan.report_digest]
+      ]) + table(["工作项","最近周期","等待或执行状态","原质量 / 最近复测","下一周期"],plan.members.map(member => {
+        const recent = member.occurrences[0];
+        const waits = recent?.defect_waits.map(wait => "缺陷 " + wait.defect_id + " · " + tr(wait.current_status)).join("、");
+        return [
+          esc(member.item_key) + '<br>' + esc("原工作尝试 " + member.repeat_plan.source_attempt_id),
+          esc(timestamp(recent?.due_at)),
+          esc(recent ? tr(recent.state) : "尚未到期") + (recent?.reason ? '<br>' + esc(tr(recent.reason)) : "") +
+            (waits ? '<br>' + esc(waits) : "") + (recent?.repeat_task_id ? '<br>' + esc("复测任务 " + recent.repeat_task_id) : ""),
+          esc(tr(member.repeat_plan.source_outcome)) + " / " + esc(tr(member.latest_replay?.outcome) || "尚未提交"),
+          esc(timestamp(member.repeat_plan.next_due_at))
+        ];
+      })))).join("");
+    }
+    async function loadRepeats() {
+      const demand = active?.demand_delivery;
+      if (demand?.state !== "done") return;
+      const ticket = epoch;
+      const url = "/v1/tasks/" + demand.task_id + "/group-repeat-plans?limit=1&latest=true";
+      try {
+        const plans = await request(url);
+        if (ticket === epoch) repeatSummary = { plans };
+      } catch (error) {
+        if (ticket === epoch) repeatSummary = { error:error.message };
+      }
+      if (ticket === epoch && currentView === "repeats") render();
+    }
+    async function load(id, replace) {
+      const ticket = ++epoch;
+      const credential = bearer;
+      try {
+        const view = await request(workbenchUrl(id),undefined,credential);
+        if (ticket !== epoch) return;
+        active = view;
+        repeatSummary = null;
+        if (currentView === "repeats" && view.demand_delivery?.state !== "done") currentView = "flow";
+        if (replace) selected = id;
+        history.replaceState(null,"","/workbench?task=" + id);
+        render();
+        if (currentView === "repeats") await loadRepeats();
+      } catch (error) {
+        if (ticket !== epoch) return;
+        if (error.status === 401 || error.status === 403) {
+          active = null;
+          render();
+        }
+        throw error;
+      }
+    }
+    function dialogContent(title, contents, operation = null) {
+      modal = operation;
+      $("#dialog-title").textContent = title;
+      $("#dialog-body").innerHTML = contents;
+      if (!dialog.open) dialog.showModal();
+    }
+    const close = () => btn("关闭","dialog_close");
+    const noteInput = label => '<div><label for="dialog-note">' + esc(label) +
+      '</label><textarea id="dialog-note" name="note" required maxlength="500"></textarea></div>';
+    function inputForm(body, submit) {
+      return '<form>' + body + '<div class="cluster"><button class="primary" type="submit">' +
+        esc(submit) + '</button>' + close() + '</div><p id="dialog-error" class="bad" role="status"></p></form>';
+    }
+    function preview(id, value) {
+      const draft = value.draft;
+      const actions = '<div class="cluster">' +
+        (value.can_archive ? btn("确认验收","archive",id,true) : "") +
+        (value.can_return ? btn("退回补齐","return",id) : "") + close() + '</div>';
+      dialogContent("待验收报告",terms([
+        ["报告标识",value.report_identity],["验收版本",value.acceptance_version],["发起验收身份",value.acceptor_id],
+        ["质量结论",tr(draft.business_outcome)],["审核人",draft.reviewer_id],["审核意见",draft.review_note]
+      ]) + '<details><summary>查看冻结报告</summary>' + jsonView(draft) + '</details>' +
+        (!value.can_archive ? empty("当前证据未满足归档条件，可退回补齐。") : "") + actions, { preview:value });
+    }
+    function groupPreview(id, value) {
+      if (value.state !== "awaiting_acceptance" || !value.document) {
+        throw new Error("当前需求尚无待验收报告。");
+      }
+      const actions = '<div class="cluster">' +
+        (value.can_archive ? btn("确认需求验收","group_archive",id,true) : "") +
+        (value.returnable_review_ids.length ? btn("退回需求工作项","group_return",id) : "") + close() + '</div>';
+      dialogContent("待验收需求报告",terms([
+        ["报告摘要",value.report_digest],["计划版本",value.plan_version],["质量",tr(value.document.business_outcome)]
+      ]) + '<details><summary>查看冻结报告</summary>' + jsonView(value.document) + '</details>' +
+        (!value.can_archive ? empty("证据或未处理缺陷阻塞归档。") : "") + actions,{ groupPreview:value });
+    }
+    async function open(action, id) {
+      const row = section();
+      if (action === "retry") {
+        const delivery = effectiveDeliveries(row).find(item => item.id === id);
+        if (!active.actor.can_control || delivery?.state !== "failed") return;
+        return dialogContent("补发原投递",inputForm(terms([
+          ["投递",delivery.id],["投递代次",delivery.generation],["渠道",tr(delivery.channel)]
+        ]) + empty("提交后原投递重新进入待投递队列。"),"登记补发"),{ action,id,generation:delivery.generation,taskId:delivery.task_id });
+      }
+      if (action === "group_report") {
+        const report = active.demand_delivery?.document;
+        if (report) dialogContent("需求归档报告",jsonView(report) + close());
+        return;
+      }
+      if (action === "report") {
+        const document = row.reviews.find(item => item.review.id === id)?.report?.document;
+        if (document) dialogContent("归档报告",jsonView(document) + close());
+        return;
+      }
+      const ticket = epoch;
+      if (action === "group_preview") {
+        const value = await request(groupUrl(id));
+        if (ticket === epoch) groupPreview(id,value);
+        return;
+      }
+      if (action === "group_archive" || action === "group_return") {
+        const value = modal?.groupPreview;
+        const archive = action === "group_archive";
+        if (!value || value.task_id !== id || (archive && !value.can_archive)) return;
+        const title = archive ? "确认需求验收并归档" : "退回需求工作项";
+        const options = archive ? "" : '<div><label for="returned-review">要退回的工作项</label>' +
+          '<select id="returned-review" name="review" required><option value="">请选择</option>' + value.items
+          .filter(item => value.returnable_review_ids.includes(item.review_id))
+          .map(item => '<option value="' + esc(item.review_id) + '">' +
+            esc(item.item_key + " · 审核 " + item.review_id) + '</option>').join("") + '</select></div>';
+        return dialogContent(title,inputForm(terms([
+          ["报告摘要",value.report_digest],["计划版本",value.plan_version]
+        ]) + options + noteInput(archive ? "需求验收说明" : "工作项退回原因"),title), { action,id,groupPreview:value });
+      }
+      if (action === "waiting_release") {
+        const item = active.plan?.items.find(item => item.worker_task_id === id);
+        if (!item || !active.actor.can_clarify) return;
+        return dialogContent("补充依据并放行任务 " + id,inputForm(terms([
+          ["计划版本",active.plan.version],["待补原因",tr(item.wait_reason)],["冻结清单摘要",item.manifest.digest]
+        ]) + '<div><label for="waiting-basis">新依据引用</label><input id="waiting-basis" name="basis" required maxlength="512"></div>' +
+          noteInput("更新后的判定依据"),"放行此工作项"),{ action,id,version:active.plan.version });
+      }
+      if (action === "acceptance_preview") {
+        const value = await request(acceptanceUrl(id,"preview"));
+        if (ticket === epoch) preview(id, value);
+        return;
+      }
+      if (action === "archive" || action === "return") {
+        const value = modal?.preview;
+        if (!value || value.review_id !== id || !value["can_" + action]) return;
+        const title = action === "archive" ? "确认验收并归档" : "退回补齐";
+        return dialogContent(title,inputForm(terms([
+          ["报告标识",value.report_identity],["验收版本",value.acceptance_version]
+        ]) + noteInput(action === "archive" ? "验收说明" : "退回原因"),title), { action,id,preview:value });
+      }
+      const key = crypto.randomUUID();
+      if (action === "clarify" || action === "decline") {
+        const plan = active.plan;
+        const title = action === "clarify" ? "提交澄清依据" : "拒绝本次澄清";
+        const material = action === "clarify" ?
+          '<div><label for="basis">材料引用</label><input id="basis" name="basis" required maxlength="500"></div>' : "";
+        return dialogContent(title,inputForm(terms([["计划版本",plan.version],["问题",plan.question]]) +
+          material + noteInput("处理说明"),title), { action,id,key,version:plan.version });
+      }
+      const fence = await request(controlUrl(id));
+      if (ticket !== epoch) return;
+      const state = { pause:"running", take_over:"stopped", hand_back:"manual" }[action];
+      if (!fence.attempt || fence.state !== state || (action === "hand_back" && fence.recovery_blockers.length)) {
+        await load(active.task.task.id,false);
+        throw new Error("执行控制已更新，请核对当前分支状态。");
+      }
+      const title = { pause:"暂停分支", take_over:"接管分支", hand_back:"交还自动执行" }[action];
+      dialogContent(title,inputForm(terms([
+        ["范围","任务 " + id], ["控制版本",fence.version],
+        ["尝试 / 代次",fence.attempt.attempt_id + " / " + fence.attempt.generation],
+        ["检查点摘要",fence.attempt.checkpoint_digest]
+      ]) + (action === "hand_back" ?
+        '<label class="check"><input type="checkbox" required>我已核对外部副作用，确认按冻结清单重新派发</label>' : "") +
+        noteInput(action === "hand_back" ? "对账引用" : "办理原因"),title), { action,id,key,fence });
+    }
+    async function openEvidence(key) {
+      const scope = /^([1-9]\d*)\/([1-9]\d*)\/([a-f0-9]{64})$/.exec(key);
+      if (!scope) return;
+      const [unused, task, attempt, digest] = scope;
+      const ticket = epoch;
+      const contents = await request(workbenchUrl(task) + "/attempts/" + attempt + "/evidence/" + digest);
+      if (ticket !== epoch) return;
+      dialogContent("已校验证据",terms([["任务",task],["尝试",attempt],["SHA-256",digest]]) + jsonView(contents) + close());
+    }
+    async function submit(operation, form) {
+      const { action,id,key } = operation;
+      if (action === "retry") {
+        const latest = await request(workbenchUrl(operation.taskId));
+        const delivery = latest.task.deliveries.find(item => item.id === id);
+        if (delivery?.state !== "failed" || delivery.generation !== operation.generation || !latest.actor.can_control) {
+          throw new Error("投递状态或代次已变化，请核对后重试。");
+        }
+        return request("/v1/deliveries/" + id + "/request-retry", { expected_generation:operation.generation });
+      }
+      const note = form.get("note")?.trim();
+      if (!note) throw new Error("请填写办理说明。");
+      if (action === "group_archive" || action === "group_return") {
+        const value = await request(groupUrl(id));
+        const archive = action === "group_archive";
+        const review = Number(form.get("review"));
+        if (value.report_digest !== operation.groupPreview.report_digest || value.plan_version !== operation.groupPreview.plan_version ||
+            (archive ? !value.can_archive : !value.returnable_review_ids.includes(review))) {
+          throw new Error("需求报告或办理条件已变化，请重新打开预览。");
+        }
+        return request(groupUrl(id) + "/decision",{
+          expected_plan_version:value.plan_version,report_digest:value.report_digest,
+          disposition:archive ? { kind:"archive",note } : { kind:"return",note,review_id:review }
+        });
+      }
+      if (action === "waiting_release") {
+        const latest = await request(workbenchUrl(active.task.task.id));
+        const item = latest.plan?.items.find(item => item.worker_task_id === id);
+        const child = [latest.task,...latest.children].find(item => item.task.id === id);
+        const basis = form.get("basis")?.trim();
+        if (!basis || !item?.wait_reason || latest.plan.version !== operation.version || child?.task.status !== "received") {
+          throw new Error("依据为空，或工作项状态已变化。请核对计划后重试。");
+        }
+        return request("/v1/tasks/" + id + "/waiting-release",{
+          expected_plan_version:operation.version,basis_reference:basis,release:{ expectation:note,manifest:item.manifest }
+        });
+      }
+      if (action === "archive" || action === "return") {
+        const value = await request(acceptanceUrl(id,"preview"));
+        if (value.report_identity !== operation.preview.report_identity ||
+            value.acceptance_version !== operation.preview.acceptance_version || !value["can_" + action]) {
+          throw new Error("验收报告或办理条件已变化，请重新打开预览。");
+        }
+        return request(acceptanceUrl(id,"decision"),{
+          expected_version:value.acceptance_version, report_identity:value.report_identity, decision:action, note
+        });
+      }
+      if (action === "clarify" || action === "decline") {
+        const latest = await request(workbenchUrl(active.task.task.id));
+        if (latest.plan?.version !== operation.version || latest.plan?.clarification_state !== "open") {
+          throw new Error("澄清版本或状态已变化，请刷新后办理。");
+        }
+        const basis = form.get("basis")?.trim();
+        if (action === "clarify" && !basis) throw new Error("请填写材料引用。");
+        return request("/v1/tasks/" + id + "/plan/clarifications",{
+          expected_version:operation.version, reply_key:key,
+          decision:action === "clarify" ? { kind:"provide_basis",basis_reference:basis,note } : { kind:"decline",note }
+        });
+      }
+      const fence = await request(controlUrl(id));
+      if (fence.version !== operation.fence.version || fence.attempt?.attempt_id !== operation.fence.attempt?.attempt_id ||
+          fence.attempt?.generation !== operation.fence.attempt?.generation || fence.state !== operation.fence.state ||
+          fence.attempt?.checkpoint_digest !== operation.fence.attempt?.checkpoint_digest ||
+          (action === "hand_back" && fence.recovery_blockers.length)) {
+        throw new Error("执行权或恢复条件已变化，请刷新后办理。");
+      }
+      return request(controlUrl(id),{
+        request_key:key, expected_version:fence.version, attempt_id:fence.attempt.attempt_id,generation:fence.attempt.generation,
+        action:action === "hand_back" ?
+          { kind:action,reconciliation_reference:note,recovery:{ kind:"restart_from_frozen_manifest",checkpoint_digest:fence.attempt.checkpoint_digest } } :
+          { kind:action,reason:note }
+      });
+    }
+    $("#launch").addEventListener("submit", async event => {
+      event.preventDefault();
+      if (writePending) return;
+      const id = existingId($("#receipt").value);
+      const input = $("#credential");
+      if (!id) return notice("请输入有效的钉钉受理回执或任务编号。");
+      if (input.value) {
+        bearer = input.value.trim();
+        input.value = "";
+        active = null;
+      }
+      if (!bearer) return notice("请输入属于该项目的本机开发凭据。");
+      if (dialog.open) dialog.close();
+      currentView = "flow";
+      notice("正在读取任务……");
+      render();
+      try {
+        await load(id,true);
+        notice();
+      } catch (error) {
+        notice(error.message);
+      }
+    });
+    $("#disconnect").addEventListener("click", () => {
+      if (writePending) return;
+      ++epoch;
+      bearer = "";
+      active = null;
+      selected = null;
+      if (dialog.open) dialog.close();
+      notice("已结束本机会话。");
+      render();
+    });
+    app.addEventListener("change", event => {
+      if (event.target.id === "branch") {
+        selected = Number(event.target.value);
+        render();
+      }
+    });
+    document.body.addEventListener("click", async event => {
+      const control = event.target.closest("[data-action]");
+      if (!control || writePending) return;
+      const action = control.dataset.action;
+      const value = control.dataset.value;
+      if (action === "dialog_close") return dialog.close();
+      if (!active) return;
+      if (action === "view") {
+        currentView = value;
+        render();
+        if (value === "repeats") await loadRepeats();
+        return;
+      }
+      if (action === "branch") {
+        selected = Number(value);
+        return render();
+      }
+      if (action === "refresh" || action === "open_related") {
+        try {
+          const id = Number(value);
+          if (action === "open_related") currentView = "flow";
+          await load(id,action === "open_related");
+          if (action === "open_related") $("#receipt").value = id;
+          notice();
+        } catch (error) {
+          notice(error.message);
+        }
+        return;
+      }
+      try {
+        if (action === "evidence_read") await openEvidence(value);
+        else await open(action,Number(value));
+      } catch (error) { notice(error.message); }
+    });
+    dialog.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (writePending || !modal || !active) return;
+      const operation = modal;
+      const taskId = active.task.task.id;
+      writePending = true;
+      const button = event.target.querySelector('button[type="submit"]');
+      button.disabled = true;
+      $("#dialog-error").textContent = "";
+      try {
+        await submit(operation,new FormData(event.target));
+      } catch (error) {
+        $("#dialog-error").textContent = error.message;
+        await load(taskId,false).catch(() => {});
+        button.disabled = false;
+        writePending = false;
+        return;
+      }
+      dialog.close();
+      try {
+        await load(taskId,false);
+        notice("协调端已记录操作。");
+      } catch (error) {
+        notice("协调端已接收操作，刷新状态时出错。 " + error.message);
+      } finally {
+        writePending = false;
+      }
+    });
+    dialog.addEventListener("cancel", event => {
+      if (writePending) event.preventDefault();
+    });
+    const initialId = existingId(new URLSearchParams(location.search).get("task"));
+    if (initialId) $("#receipt").value = initialId;
+    render();
+  </script>
+</body>
+</html>

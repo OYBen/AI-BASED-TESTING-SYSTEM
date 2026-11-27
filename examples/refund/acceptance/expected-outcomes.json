@@ -1,0 +1,13 @@
+{
+  "fixture_revision": "refund-v1",
+  "business_reference": {
+    "refund_id": "RF-DEMO-001",
+    "order_id": "ORD-DEMO-001",
+    "approved_refund": { "status": "settled", "amount_minor": 1999, "currency": "CNY" }
+  },
+  "expected_outcomes": {
+    "normal": "passed",
+    "violation": "failed",
+    "missing": "inconclusive"
+  }
+}

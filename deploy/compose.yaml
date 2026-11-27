@@ -1,0 +1,66 @@
+name: abts
+
+services:
+  coordinator:
+    build:
+      context: ..
+      dockerfile: deploy/coordinator.Dockerfile
+    environment:
+      COORDINATOR_ADDR: "0.0.0.0:8787"
+      COORDINATOR_LISTEN_SCOPE: private-network
+      COORDINATOR_DB: /var/lib/abts/db/coordinator.sqlite
+      COORDINATOR_EVIDENCE_DIR: /var/lib/abts/evidence
+      SQLITE_TMPDIR: /tmp
+      COORDINATOR_INTAKE_TOKEN: "${COORDINATOR_INTAKE_TOKEN:?set COORDINATOR_INTAKE_TOKEN}"
+      COORDINATOR_RUNNER_AUTH_MODE: project-required
+      COORDINATOR_RUNNER_BINDINGS: "${COORDINATOR_RUNNER_BINDINGS:?set COORDINATOR_RUNNER_BINDINGS}"
+      COORDINATOR_INSPECTOR_TOKEN: "${COORDINATOR_INSPECTOR_TOKEN:?set COORDINATOR_INSPECTOR_TOKEN}"
+      COORDINATOR_HUMAN_ADMIN_TOKEN:
+      COORDINATOR_RUNNER_ADMIN_TOKEN:
+      COORDINATOR_DELIVERY_TOKEN:
+    init: true
+    read_only: true
+    stop_signal: SIGINT
+    restart: unless-stopped
+    volumes:
+      - state:/var/lib/abts
+    tmpfs:
+      - /tmp
+    networks:
+      - control
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--show-error", "--max-time", "2", "http://127.0.0.1:8787/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  dingtalk:
+    profiles: [dingtalk]
+    build:
+      context: ..
+      dockerfile: deploy/dingtalk.Dockerfile
+    environment:
+      COORDINATOR_URL: http://coordinator:8787
+      DINGTALK_COORDINATOR_CONTAINER: "1"
+      COORDINATOR_INTAKE_TOKEN: "${COORDINATOR_INTAKE_TOKEN:?set COORDINATOR_INTAKE_TOKEN}"
+      DINGTALK_CLIENT_ID: "${DINGTALK_CLIENT_ID:-}"
+      DINGTALK_CLIENT_SECRET: "${DINGTALK_CLIENT_SECRET:-}"
+      DINGTALK_BINDINGS: "${DINGTALK_BINDINGS:-}"
+      DINGTALK_SEND_RECEIPT: "${DINGTALK_SEND_RECEIPT:-0}"
+    init: true
+    read_only: true
+    restart: unless-stopped
+    depends_on:
+      coordinator:
+        condition: service_healthy
+    networks:
+      - control
+      - stream-egress
+
+networks:
+  control:
+    internal: true
+  stream-egress: {}
+
+volumes:
+  state: {}
