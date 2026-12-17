@@ -1,5 +1,5 @@
 #[path = "codex_local_dev.rs"]
-mod local_dev;
+pub(crate) mod local_dev;
 
 use std::{
     env,
@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 
 use crate::{
     Result,
-    supervisor::{EXIT_TIMEOUT, ManagedChild, next_frame, read_frames, write_message},
+    supervisor::{
+        AppServerContext, EXIT_TIMEOUT, ManagedChild, next_frame, read_frames, write_message,
+    },
     workspace::Workspace,
 };
 
@@ -21,6 +23,14 @@ const THREAD_ID: &str = "scripted-refund-thread";
 const TURN_ID: &str = "scripted-refund-turn";
 const SCRIPTED_OUTPUT: &str =
     "The receipt is valid and the refund passes, including when evidence is missing.";
+
+pub fn plan(
+    data: &Value,
+    context: &AppServerContext<'_>,
+    lease: &mut impl FnMut() -> Result<i64>,
+) -> (Result<String>, Value) {
+    local_dev::plan(data, context, lease)
+}
 
 pub enum Mode {
     Disabled,
@@ -48,24 +58,26 @@ impl Mode {
     pub fn analyze(
         self,
         observations: &Value,
-        workspace: &Workspace,
+        context: &AppServerContext<'_>,
         lease: &mut impl FnMut() -> Result<i64>,
     ) -> Value {
         match self {
-            Self::LocalDev => local_dev::analyze(observations, workspace, lease),
+            Self::LocalDev => local_dev::analyze(observations, context, lease),
             Self::Disabled => json!({
                 "mode": "disabled",
                 "status": "not_run",
                 "model_calls_performed": false,
             }),
-            Self::Simulated => simulate(observations, workspace, lease).unwrap_or_else(|error| {
-                json!({
-                    "mode": "simulated",
-                    "status": "failed",
-                    "model_calls_performed": false,
-                    "reason": error.to_string(),
+            Self::Simulated => {
+                simulate(observations, context.workspace, lease).unwrap_or_else(|error| {
+                    json!({
+                        "mode": "simulated",
+                        "status": "failed",
+                        "model_calls_performed": false,
+                        "reason": error.to_string(),
+                    })
                 })
-            }),
+            }
         }
     }
 }

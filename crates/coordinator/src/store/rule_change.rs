@@ -3,6 +3,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use crate::{
     human_api::HumanActor,
     model::{Error, RoleId},
+    refund_rule::{FormalRuleBasis, assertion},
     rule_change_api::{CreateRuleChange, RuleChange},
 };
 
@@ -126,7 +127,51 @@ fn validate_terms(input: &CreateRuleChange) -> Result<(), Error> {
     {
         return Err(Error::BadRequest("invalid formal rule change fields"));
     }
+    if serde_json::from_str::<serde_json::Value>(&input.new_expectation)
+        .is_ok_and(|v| v["kind"] == "leader_input")
+    {
+        return Err(Error::BadRequest(
+            "automatic Leader input must be issued by the coordinator",
+        ));
+    }
+    assertion(&input.new_expectation).map_err(Error::BadRequest)?;
     Ok(())
+}
+
+pub(super) fn planning_basis(
+    db: &Connection,
+    task: i64,
+    manifest: &str,
+) -> Result<Option<FormalRuleBasis>, Error> {
+    let mut basis = db.query_row(
+        "SELECT c.change_key,c.new_basis_version,c.new_basis_reference,c.source_review_id,r.source_task_id,
+            r.source_attempt_id,NULL,NULL,NULL,NULL,c.original_expectation,c.new_expectation
+         FROM formal_rule_changes c JOIN reviews r ON r.id=c.source_review_id WHERE c.new_task_id=?1
+         UNION ALL
+         SELECT c.change_key,c.new_basis_version,c.new_basis_reference,c.source_review_id,c.source_task_id,
+            c.source_attempt_id,d.task_id,d.plan_version,d.report_digest,c.item_key,c.original_expectation,c.new_expectation
+         FROM grouped_formal_rule_changes c JOIN demand_delivery_decisions d ON d.id=c.source_decision_id WHERE c.new_task_id=?1",
+        [task], |row|Ok(FormalRuleBasis{
+            version:1,task_id:task,change_key:row.get(0)?,basis_version:row.get(1)?,basis_reference:row.get(2)?,
+            source_review_id:row.get(3)?,source_task_id:row.get(4)?,source_attempt_id:row.get(5)?,
+            source_demand_task_id:row.get(6)?,source_plan_version:row.get(7)?,source_report_digest:row.get(8)?,
+            item_key:row.get(9)?,original_expectation:row.get(10)?,new_expectation:row.get(11)?,
+            assertion_sha256:None,release_manifest_sha256:manifest.into(),
+        }),
+    ).optional()?;
+    if let Some(input) = basis.as_mut() {
+        if serde_json::from_str::<serde_json::Value>(&input.new_expectation)
+            .is_ok_and(|v| v["kind"] == "leader_plan")
+        {
+            return Ok(None);
+        }
+        // Historical rows can lack a structured assertion. The planner will ask for the missing basis.
+        if let Ok(Some(assertion)) = assertion(&input.new_expectation) {
+            input.assertion_sha256 =
+                Some(crate::evidence::digest(&serde_json::to_vec(&assertion)?));
+        }
+    }
+    Ok(basis)
 }
 
 fn require_identical_terms(

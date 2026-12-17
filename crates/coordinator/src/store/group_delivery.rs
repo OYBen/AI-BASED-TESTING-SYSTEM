@@ -3,10 +3,19 @@ use std::{collections::HashSet, path::Path};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 
-use super::{Store, event, report, review, valid_text};
+use super::{
+    Store, event, report, review, valid_text,
+    workspace_auth::require_workspace_permission,
+    workspace_business_duties::{BusinessDutyTarget, consume_business_duty, require_business_duty},
+    workspace_memberships::is_authoritative,
+    workspace_scope::task_scope,
+};
 use crate::{
     evidence::valid_digest,
-    group_delivery_api::{Decision, ItemProgress, Progress},
+    group_delivery_api::{
+        AcceptanceBlocker, Decision, DefectProgress, FixImpact, FixVerification, ItemProgress,
+        Progress,
+    },
     human_api::HumanActor,
     model::Error,
     review_api::Review,
@@ -30,15 +39,144 @@ struct ReviewedItem {
     progress: ItemProgress,
     leaf: Option<Review>,
     defects: Vec<Value>,
+    blockers: Vec<AcceptanceBlocker>,
+}
+
+impl ReviewedItem {
+    fn block(&mut self, code: &'static str, defect_id: Option<i64>, status: Option<String>) {
+        self.blockers.push(AcceptanceBlocker {
+            item_key: self.progress.item_key.clone(),
+            task_id: self.progress.current_task_id,
+            review_id: self.progress.review_id,
+            code,
+            defect_id,
+            status,
+        });
+    }
+}
+
+fn group_binding(current: &Progress) -> Result<BusinessDutyTarget, Error> {
+    let report_digest = current
+        .report_digest
+        .as_deref()
+        .filter(|digest| valid_digest(digest))
+        .filter(|_| current.document.is_some() && current.state != "done")
+        .ok_or(Error::Conflict("整单验收报告尚未生成或已经归档"))?;
+    Ok(BusinessDutyTarget {
+        task_id: current.task_id,
+        object_kind: "demand_acceptance_report",
+        object_id: current.task_id,
+        binding_digest: crate::evidence::digest(&serde_json::to_vec(&json!({
+            "task":current.task_id,"plan_version":current.plan_version,"report_digest":report_digest,
+        }))?),
+    })
+}
+
+pub(super) fn require_group_scope(db: &Connection, current: &Progress) -> Result<i64, Error> {
+    let base = task_scope(db, current.task_id)?.ok_or(Error::NotFound)?;
+    for item in &current.items {
+        for task in [item.source_task_id, item.current_task_id] {
+            let item_scope = task_scope(db, task)?.ok_or(Error::NotFound)?;
+            if item_scope.workspace_id != base.workspace_id
+                || item_scope.delivery_project_id != base.delivery_project_id
+            {
+                return Err(Error::Conflict("分支已离开整单验收作用域"));
+            }
+        }
+    }
+    Ok(base.scope_version)
+}
+
+pub(super) fn demand_acceptance_duty_target(
+    db: &Transaction<'_>,
+    evidence_root: &Path,
+    task: i64,
+) -> Result<BusinessDutyTarget, Error> {
+    let demand = demand(db, task)?;
+    let current = progress(db, evidence_root, &demand)?;
+    require_group_scope(db, &current)?;
+    group_binding(&current)
 }
 
 impl Store {
-    pub(crate) fn demand_progress(&mut self, id: i64) -> Result<Progress, Error> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Deferred)?;
+    pub(crate) fn demand_progress(&self, id: i64) -> Result<Progress, Error> {
+        let tx = self.db.unchecked_transaction()?;
         let demand = demand(&tx, id)?;
         progress(&tx, &self.evidence_dir, &demand)
+    }
+
+    pub(crate) fn workspace_demand_preview(
+        &self, task: i64, principal: &str, now: i64,
+    ) -> Result<Value, Error> {
+        let tx=self.db.unchecked_transaction()?;
+        let scope=task_scope(&tx,task)?.ok_or(Error::NotFound)?;
+        let project=scope.delivery_project_id.as_deref();
+        let object=task.to_string();
+        let can_read=|target: i64, action: &str| require_workspace_permission(
+            &tx,principal,action,&scope.workspace_id,project,"task",&target.to_string(),
+        ).is_ok();
+        require_workspace_permission(&tx,principal,"task.read",&scope.workspace_id,project,"task",&object)?;
+        let demand=demand(&tx,task)?;
+        let mut current=progress(&tx,&self.evidence_dir,&demand)?;
+        require_group_scope(&tx,&current)?;
+        let scope_limited=current.items.iter().any(|item| !can_read(item.current_task_id,"task.read")
+            || !can_read(item.source_task_id,"task.read"));
+        let can_decide=!scope_limited && if is_authoritative(&tx)? {
+            group_binding(&current).and_then(|target|
+                require_business_duty(&tx,principal,"task.accept",&target,now)).is_ok()
+        } else {
+            can_read(task,"task.accept")
+        };
+        let can_read_archive=current.state=="done" && !scope_limited
+            && (can_read(task,"workspace.report.archived.read") || can_read(task,"report_snapshot.read"));
+        let quality=current.document.as_ref().and_then(|d|d["business_outcome"].as_str()).map(str::to_owned);
+        let unverified_scope=current.document.as_ref().and_then(|d|d["unverified_scope"].as_array())
+            .map(|values|values.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>());
+        if scope_limited {
+            current.items.retain(|item|can_read(item.current_task_id,"task.read") && can_read(item.source_task_id,"task.read"));
+            current.blockers.retain(|entry|current.items.iter().any(|item|item.item_key==entry.item_key));
+            current.defect_progress.retain(|entry|current.items.iter().any(|item|item.item_key==entry.item_key));
+        }
+        if scope_limited {
+            current.returnable_review_ids.retain(|id|current.items.iter().any(|item|item.review_id==Some(*id)));
+        }
+        let mut item_summaries=Vec::with_capacity(current.items.len());
+        for item in &current.items {
+            let info=if let Some(id)=item.review_id {
+                let leaf=review::read_review(&tx,id)?;
+                if leaf.source_task_id!=item.current_task_id {
+                    return Err(Error::Conflict("分支报告和工作项不匹配"));
+                }
+                review::workbench_review_summary(&tx,&self.evidence_dir,principal,&leaf)?
+            } else {
+                let task=super::get_task(&tx,item.current_task_id)?;
+                json!({"task_id":task.id,"objective":task.objective})
+            };
+            item_summaries.push(json!({"item_key":item.item_key,"report":info}));
+        }
+        if !can_decide && !can_read_archive { current.document=None; }
+        if scope_limited {current.report_digest=None;}
+        let task=super::get_task(&tx,task)?;
+        Ok(json!({"progress":current,"can_decide":can_decide,
+            "summary":{"objective":task.objective,"workspace_id":scope.workspace_id,"project_id":project,
+                "scope_version":scope.scope_version,"quality":if scope_limited {None}else{quality},
+                "unverified_scope":if scope_limited {None}else{unverified_scope},"items":item_summaries,"scope_limited":scope_limited}}))
+    }
+
+    pub(crate) fn workspace_demand_decide(
+        &mut self,
+        task: i64,
+        decision: &Decision,
+        now: i64,
+        principal: &str,
+    ) -> Result<Progress, Error> {
+        let action = if is_authoritative(&self.db)? {
+            "task.read"
+        } else {
+            "task.accept"
+        };
+        let actor = self.direct_actor(task, principal, action, "acceptor")?;
+        self.decide_demand_delivery(task, decision, now, &actor)
     }
 
     pub(crate) fn decide_demand_delivery(
@@ -89,10 +227,27 @@ impl Store {
                 "this demand preview already has a different decision",
             ));
         }
+        super::task_lifecycle::ensure_dispatch(&tx,id)?;
         let current = progress(&tx, &self.evidence_dir, &demand)?;
         if current.state == "done" {
             return Err(Error::Conflict("the demand report is already archived"));
         }
+        let duty = if let Some(scope_version) = actor.workspace_scope_version()
+            && is_authoritative(&tx)?
+        {
+            if scope_version != require_group_scope(&tx, &current)? {
+                return Err(Error::Conflict("整单范围已变化"));
+            }
+            Some(require_business_duty(
+                &tx,
+                actor.actor_id(),
+                "task.accept",
+                &group_binding(&current)?,
+                now,
+            )?)
+        } else {
+            None
+        };
         let mut document = current
             .document
             .ok_or(Error::Conflict("the demand is not ready for acceptance"))?;
@@ -101,6 +256,9 @@ impl Store {
         }
         for review_id in current.returnable_review_ids.iter().copied() {
             review::separate_acceptor(&tx, &review::read_review(&tx, review_id)?, actor)?;
+        }
+        if let Some(id) = duty {
+            consume_business_duty(&tx, id, now)?;
         }
         let outbox = if let Some(review_id) = returned {
             if !current.returnable_review_ids.contains(&review_id) {
@@ -127,7 +285,7 @@ impl Store {
         } else {
             if !current.can_archive {
                 return Err(Error::Conflict(
-                    "required evidence or an unresolved defect blocks demand archive",
+                    "the demand report has unresolved acceptance blockers",
                 ));
             }
             event(&tx, id, None, "group_report_ready", now)?;
@@ -206,6 +364,18 @@ fn progress(tx: &Transaction<'_>, evidence_dir: &Path, demand: &Demand) -> Resul
     if let Some((digest, stored)) = archive {
         let document: Value = serde_json::from_str(&stored)?;
         let items = serde_json::from_value(document["items"].clone())?;
+        let mut defect_progress = Vec::new();
+        if let Some(rows) = document["items"].as_array() {
+            for row in rows {
+                if let (Some(key), Some(defects)) =
+                    (row["item_key"].as_str(), row["defects"].as_array())
+                {
+                    for defect in defects {
+                        defect_progress.push(fix_progress(key, defect)?);
+                    }
+                }
+            }
+        }
         return Ok(Progress {
             task_id: demand.id,
             plan_version: demand.version,
@@ -215,6 +385,8 @@ fn progress(tx: &Transaction<'_>, evidence_dir: &Path, demand: &Demand) -> Resul
             document: Some(document),
             can_archive: false,
             returnable_review_ids: Vec::new(),
+            blockers: Vec::new(),
+            defect_progress,
         });
     }
     let items = required_items(tx, demand)?
@@ -230,6 +402,8 @@ fn progress(tx: &Transaction<'_>, evidence_dir: &Path, demand: &Demand) -> Resul
         document: None,
         can_archive: false,
         returnable_review_ids: Vec::new(),
+        blockers: Vec::new(),
+        defect_progress: Vec::new(),
         items: Vec::with_capacity(items.len()),
     };
     if all_reviewed {
@@ -262,12 +436,24 @@ fn progress(tx: &Transaction<'_>, evidence_dir: &Path, demand: &Demand) -> Resul
             "plan_version":demand.version, "business_outcome":if failed { "failed" } else { "passed" },
             "items":drafts,
         });
-        result.state = "awaiting_acceptance";
         result.can_archive = items.iter().all(|item| item.progress.state == "approved");
+        result.state = if result.can_archive {
+            "awaiting_acceptance"
+        } else {
+            "acceptance_blocked"
+        };
         result.report_digest = Some(report::identity(&draft)?);
         result.document = Some(draft);
     }
-    result.items = items.into_iter().map(|item| item.progress).collect();
+    for item in items {
+        for defect in &item.defects {
+            result
+                .defect_progress
+                .push(fix_progress(&item.progress.item_key, defect)?);
+        }
+        result.blockers.extend(item.blockers);
+        result.items.push(item.progress);
+    }
     Ok(result)
 }
 
@@ -305,10 +491,9 @@ fn inspect_item(
         },
         leaf: None,
         defects: Vec::new(),
+        blockers: Vec::new(),
     };
     let mut seen = HashSet::new();
-    let mut unresolved_defect = false;
-    let mut unresolved_impact = false;
     loop {
         let worker = result.progress.current_task_id;
         if !seen.insert(worker) {
@@ -346,14 +531,20 @@ fn inspect_item(
         let defects = defect_history(tx, evidence_dir, worker, &demand.project)?;
         let failed_approved =
             leaf.decision.as_deref() == Some("approve") && leaf.source_outcome == "failed";
-        unresolved_defect |= (failed_approved && defects.is_empty())
-            || defects
-                .iter()
-                .any(|item| !matches!(item["status"].as_str(), Some("closed" | "legacy_handoff")));
-        unresolved_impact |= defects.iter().any(|item| {
-            item["status"] == "closed"
-                && !matches!(item["fix_impact"].as_str(), Some("passed" | "no_neighbors"))
-        });
+        if failed_approved && defects.is_empty() {
+            result.block("defect_missing", None, None);
+        }
+        for defect in &defects {
+            let id = defect["id"].as_i64();
+            let status = defect["status"].as_str();
+            let impact = defect["fix_impact"].as_str();
+            if !matches!(status, Some("closed" | "legacy_handoff")) {
+                result.block("defect_unresolved", id, status.map(str::to_owned));
+            }
+            if status == Some("closed") && !matches!(impact, Some("passed" | "no_neighbors")) {
+                result.block("fix_impact_pending", id, impact.map(str::to_owned));
+            }
+        }
         result.defects.extend(defects);
         if leaf.status == "rework_requested" {
             if let Some(rework) = leaf.rework_task_id {
@@ -373,16 +564,22 @@ fn inspect_item(
         let auditor = leaf.auditor_attempt_id.ok_or_else(|| {
             Error::Internal("approved group member has no Auditor attempt".into())
         })?;
-        let proof_valid = match review::validate_review_proofs(tx, evidence_dir, &leaf, auditor) {
-            Ok(()) => true,
-            Err(Error::Conflict(_) | Error::BadRequest(_) | Error::NotFound) => false,
+        let proof_problem = match review::validate_review_proofs(tx, evidence_dir, &leaf, auditor) {
+            Ok(()) => None,
+            Err(Error::Conflict(reason) | Error::BadRequest(reason)) => Some(reason),
+            Err(Error::NotFound) => Some("registered evidence was not found"),
             Err(error) => return Err(error),
         };
-        result.progress.state = if !proof_valid {
+        result.progress.state = if let Some(reason) = proof_problem {
+            result.block("proof_unavailable", None, Some(reason.into()));
             "proof_unavailable"
-        } else if unresolved_defect {
+        } else if result
+            .blockers
+            .iter()
+            .any(|blocker| matches!(blocker.code, "defect_missing" | "defect_unresolved"))
+        {
             "defect_open"
-        } else if unresolved_impact {
+        } else if !result.blockers.is_empty() {
             "fix_impact_pending"
         } else {
             "approved"
@@ -423,9 +620,47 @@ fn defect_history(
         } else {
             (None, None)
         };
-        history.push(json!({ "id":defect, "external_id":row.get::<_, String>(1)?,
+        let mut snapshot = json!({ "id":defect, "external_id":row.get::<_, String>(1)?,
             "source_task_id":worker, "status":status, "handoff":handoff, "fix_impact":impact,
-            "fix_impact_assessment":assessment }));
+            "fix_impact_assessment":assessment });
+        if let Some(verification) = latest_verification(db, defect)? {
+            snapshot["fix_verification"] = serde_json::to_value(verification)?;
+        }
+        history.push(snapshot);
     }
     Ok(history)
+}
+
+fn latest_verification(db: &Connection, defect_id: i64) -> Result<Option<FixVerification>, Error> {
+    Ok(db
+        .query_row(
+            "SELECT id, target_build_id, verification_task_id, verification_attempt_id, outcome
+         FROM defect_builds WHERE defect_id = ?1 ORDER BY id DESC LIMIT 1",
+            [defect_id],
+            |row| {
+                Ok(FixVerification {
+                    build_id: row.get(0)?,
+                    target_build_id: row.get(1)?,
+                    task_id: row.get(2)?,
+                    attempt_id: row.get(3)?,
+                    outcome: row.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn fix_progress(item_key: &str, defect: &Value) -> Result<DefectProgress, Error> {
+    Ok(DefectProgress {
+        item_key: item_key.into(),
+        defect_id: serde_json::from_value(defect["id"].clone())?,
+        external_id: serde_json::from_value(defect["external_id"].clone())?,
+        source_task_id: serde_json::from_value(defect["source_task_id"].clone())?,
+        status: serde_json::from_value(defect["status"].clone())?,
+        fix_verification: serde_json::from_value(defect["fix_verification"].clone())?,
+        fix_impact: defect["fix_impact"].as_str().map(|state| FixImpact {
+            state: state.into(),
+            assessment_build_id: defect["fix_impact_assessment"]["build_id"].as_i64(),
+        }),
+    })
 }

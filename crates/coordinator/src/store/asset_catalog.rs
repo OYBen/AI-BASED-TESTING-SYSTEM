@@ -2,13 +2,20 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::{
     evidence::{self, digest, valid_digest},
     model::{Asset, Error, Evidence},
 };
 
-use super::{Store, block_withdrawn_ready_tasks, valid_text};
+use super::{
+    Store, block_withdrawn_ready_tasks, valid_text,
+    workspace_business_duties::{BusinessDutyTarget, DutyAuthority, consume_business_duty, require_business_duty},
+    workspace_duty_appointments::active_person,
+    workspace_memberships::is_authoritative,
+    workspace_project_duties::{ProjectDutyTarget, consume_project_duty, require_project_duty},
+};
 
 const REVISION_BY_ID: &str =
     "SELECT id, source_project_id, asset_id, version, digest, parent_revision_id,
@@ -16,6 +23,10 @@ const REVISION_BY_ID: &str =
          validation_reference, validated_at, withdrawal_reason, withdrawn_at
      FROM asset_catalog_revisions WHERE id = ?1";
 const MAX_CONTENT_BYTES: usize = 64 * 1024;
+pub(super) const SHARE_PUBLISH: &str = "workspace.asset.share.publish";
+pub(super) const SHARE_ADOPT: &str = "workspace.asset.share.adopt";
+const CROSS_SPACE_DENIED: Error =
+    Error::Forbidden("跨工作空间选版需要源端发布及目标采用的具名专项授权");
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -75,6 +86,20 @@ pub(crate) struct Validate {
 pub(crate) struct Publish {
     target_project_id: String,
     authorization_reference: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CrossSpacePublish {
+    target_workspace_id: String,
+    target_project_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CrossSpaceAdopt {
+    selection_key: String,
+    verification_reference: String,
 }
 
 #[derive(Serialize)]
@@ -253,32 +278,16 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = revision(&tx, id)?;
-        if current.validated_at.is_none() || current.withdrawn_at.is_some() {
-            return Err(Error::Conflict(
-                "only validated active revisions can be published",
-            ));
-        }
-        let origin = project_organization(&tx, &current.source_project_id)?;
-        let target = project_organization(&tx, &input.target_project_id)?;
-        if origin != target || current.source_project_id == input.target_project_id {
-            return Err(Error::Conflict(
-                "publication requires another project in the same organization",
-            ));
-        }
-        let created = tx.execute(
-            "INSERT INTO asset_catalog_grants (revision_id, target_project_id, authorization_reference, published_at)
-             VALUES (?1, ?2, ?3, ?4) ON CONFLICT (revision_id, target_project_id) DO NOTHING",
-            params![id, input.target_project_id, input.authorization_reference, now],
-        )? == 1;
-        let result = grant(&tx, id, &input.target_project_id)?.ok_or(Error::NotFound)?;
-        if result.authorization_reference != input.authorization_reference {
-            return Err(Error::Conflict(
-                "publication already has a different authorization reference",
-            ));
-        }
+        require_catalog_write_scope(&tx, id, &input.target_project_id)?;
+        let result = publish_revision(
+            &tx,
+            id,
+            &input.target_project_id,
+            &input.authorization_reference,
+            now,
+        )?;
         tx.commit()?;
-        Ok((result, created))
+        Ok(result)
     }
 
     pub(crate) fn catalog_withdraw(
@@ -291,22 +300,25 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = revision(&tx, id)?;
-        if let Some(previous) = &current.withdrawal_reason {
-            return if previous == &input.reason {
-                Ok(current)
-            } else {
-                Err(Error::Conflict("withdrawal reason is already fixed"))
-            };
-        }
-        tx.execute(
-            "UPDATE asset_catalog_revisions SET withdrawal_reason = ?1, withdrawn_at = ?2 WHERE id = ?3",
-            params![input.reason, now, id],
-        )?;
-        block_withdrawn_ready_tasks(&tx, now)?;
-        let result = revision(&tx, id)?;
+        let result = withdraw_revision(&tx, id, &input.reason, now)?;
         tx.commit()?;
         Ok(result)
+    }
+
+    pub(crate) fn catalog_project_revisions(
+        &self,
+        project: &str,
+        bearer: &str,
+    ) -> Result<Vec<ProjectRevision>, Error> {
+        authorize_project(&self.db, project, bearer, "asset.catalog.read")?;
+        let mut statement = self.db.prepare(
+            "SELECT r.id FROM asset_catalog_revisions r WHERE r.source_project_id=?1
+             OR EXISTS (SELECT 1 FROM asset_catalog_grants g WHERE g.revision_id=r.id
+             AND g.target_project_id=?1) ORDER BY r.id DESC LIMIT 100",
+        )?;
+        let ids = statement.query_map([project], |row| row.get(0))?;
+        ids.map(|id| self.catalog_project_revision(project, bearer, id?))
+            .collect()
     }
 
     pub(crate) fn catalog_project_revision(
@@ -315,7 +327,7 @@ impl Store {
         bearer: &str,
         id: i64,
     ) -> Result<ProjectRevision, Error> {
-        authorize_project(&self.db, project, bearer)?;
+        authorize_project(&self.db, project, bearer, "asset.catalog.read")?;
         let current = revision(&self.db, id)?;
         let owns_revision = current.source_project_id == project;
         if !owns_revision && grant(&self.db, id, project)?.is_none() {
@@ -358,7 +370,7 @@ impl Store {
         bearer: &str,
         id: i64,
     ) -> Result<Content, Error> {
-        authorize_project(&self.db, project, bearer)?;
+        authorize_project(&self.db, project, bearer, "asset.catalog.read")?;
         if !usable(&self.db, project, id)? {
             return Err(Error::NotFound);
         }
@@ -388,35 +400,11 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        authorize_project(&tx, project, bearer)?;
-        grant(&tx, id, project)?.ok_or(Error::NotFound)?;
-        let current = revision(&tx, id)?;
-        if current.withdrawn_at.is_some() {
-            return Err(Error::Conflict("withdrawn revisions cannot be verified"));
-        }
-        let created = tx.execute(
-            "INSERT INTO asset_catalog_verifications (revision_id, target_project_id, applicable, reference, verified_at)
-             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (revision_id, target_project_id, applicable, reference) DO NOTHING",
-            params![id, project, input.applicable, input.reference, now],
-        )? == 1;
-        let verification = tx.query_row(
-            "SELECT id, revision_id, target_project_id, applicable, reference, verified_at
-             FROM asset_catalog_verifications WHERE revision_id = ?1 AND target_project_id = ?2
-                 AND applicable = ?3 AND reference = ?4",
-            params![id, project, input.applicable, input.reference],
-            |row| {
-                Ok(Verification {
-                    id: row.get(0)?,
-                    revision_id: row.get(1)?,
-                    target_project_id: row.get(2)?,
-                    applicable: row.get(3)?,
-                    reference: row.get(4)?,
-                    verified_at: row.get(5)?,
-                })
-            },
-        )?;
+        authorize_project(&tx, project, bearer, "asset.catalog.verify")?;
+        require_catalog_write_scope(&tx, id, project)?;
+        let result = verify_for_project(&tx, project, id, input, now)?;
         tx.commit()?;
-        Ok((verification, created))
+        Ok(result)
     }
 
     pub(crate) fn catalog_select(
@@ -427,53 +415,156 @@ impl Store {
         input: Select,
         now: i64,
     ) -> Result<(Selection, bool), Error> {
-        if !valid_text(&input.selection_key, 256) {
-            return Err(Error::BadRequest("selection_key must be nonempty"));
-        }
+        validate_selection_key(&input.selection_key)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        authorize_project(&tx, project, bearer)?;
-        let existing: Option<i64> = tx.query_row(
-            "SELECT id FROM asset_catalog_selections WHERE project_id = ?1 AND selection_key = ?2",
-            params![project, input.selection_key],
-            |row| row.get(0),
-        ).optional()?;
-        if let Some(existing) = existing {
-            let prior = selection(&tx, project, existing)?;
-            return if prior.revision_id == id {
-                Ok((prior, false))
-            } else {
-                Err(Error::Conflict(
-                    "selection key is bound to another revision",
-                ))
-            };
-        }
-        let current = revision(&tx, id)?;
-        let verification_id = if current.source_project_id == project {
-            None
-        } else {
-            grant(&tx, id, project)?.ok_or(Error::NotFound)?;
-            let latest: Option<i64> = tx.query_row(
-                "SELECT id FROM asset_catalog_verifications WHERE target_project_id = ?1 AND revision_id = ?2
-                 ORDER BY id DESC LIMIT 1",
-                params![project, id], |row| row.get(0),
-            ).optional()?;
-            latest
-        };
-        if !usable(&tx, project, id)? {
-            return Err(Error::Conflict(
-                "asset revision is unavailable or lacks applicable verification",
-            ));
-        }
-        tx.execute(
-            "INSERT INTO asset_catalog_selections (project_id, revision_id, verification_id, selection_key, selected_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![project, id, verification_id, input.selection_key, now],
-        )?;
-        let created = selection(&tx, project, tx.last_insert_rowid())?;
+        authorize_project(&tx, project, bearer, "asset.catalog.select")?;
+        require_catalog_write_scope(&tx, id, project)?;
+        let result = select_for_project(&tx, project, id, input, now)?;
         tx.commit()?;
-        Ok((created, true))
+        Ok(result)
+    }
+
+    pub(crate) fn publish_cross_space_asset(
+        &mut self,
+        actor: &str,
+        source_workspace: &str,
+        id: i64,
+        input: CrossSpacePublish,
+        now: i64,
+    ) -> Result<(Grant, bool), Error> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_cross_space_mode(&tx)?;
+        active_person(&tx, actor)?;
+        let context = cross_space_asset(
+            &tx,
+            &input.target_workspace_id,
+            &input.target_project_id,
+            id,
+        )?;
+        if source_workspace != context.source_workspace {
+            return Err(Error::NotFound);
+        }
+        super::workspace_auth::require_workspace_permission(
+            &tx,
+            actor,
+            "task.read",
+            &context.source_workspace,
+            Some(&context.source_project),
+            "task",
+            &context.source_task.to_string(),
+        )?;
+        if let Some(prior) = grant(&tx, id, &context.target_legacy_project)? {
+            if completed_share_publication(&tx, &context, &prior)?.as_deref() == Some(actor) {
+                return Ok((prior, false));
+            }
+            return Err(Error::Conflict("目标项目已登记其他发布来源或办理人"));
+        }
+        let target = context.publish_target()?;
+        let duty = require_business_duty(&tx, actor, SHARE_PUBLISH, &target, now)?;
+        let authorization=match duty {
+            DutyAuthority::Appointment(appointment)=>format!("asset-publish-duty:{appointment}"),
+            DutyAuthority::System=>format!("asset-publish-system:{}",super::workbench_accounts::session_secret()?),
+        };
+        let result =
+            publish_revision(&tx, id, &context.target_legacy_project, &authorization, now)?;
+        if matches!(duty,DutyAuthority::System) {
+            let detail=json!({"revision_id":id,"authorization":authorization,"source_task":context.source_task});
+            tx.execute("INSERT INTO workspace_scope_changes(actor_id,operation,workspace_id,project_id,details,at)
+                VALUES(?1,'asset.share.system_publish',?2,?3,?4,?5)",
+                params![actor,context.target_workspace,context.target_project,detail.to_string(),now])?;
+        }
+        consume_business_duty(&tx, duty, now)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn adopt_cross_space_asset(
+        &mut self,
+        actor: &str,
+        workspace: &str,
+        project: &str,
+        id: i64,
+        input: CrossSpaceAdopt,
+        now: i64,
+    ) -> Result<(Selection, bool), Error> {
+        validate_selection_key(&input.selection_key)?;
+        validate_reference(&input.verification_reference)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_cross_space_mode(&tx)?;
+        active_person(&tx, actor)?;
+        let context = cross_space_asset(&tx, workspace, project, id)?;
+        super::workspace_auth::require_workspace_permission(
+            &tx,
+            actor,
+            "project.read",
+            workspace,
+            Some(project),
+            "project",
+            project,
+        )?;
+        let source = grant(&tx, id, &context.target_legacy_project)?.ok_or(Error::NotFound)?;
+        let publisher =
+            completed_share_publication(&tx, &context, &source)?.ok_or(CROSS_SPACE_DENIED)?;
+        if publisher == actor {
+            return Err(Error::Forbidden("源端发布人不能代办目标采用"));
+        }
+        if let Some(prior) =
+            existing_selection(&tx, &context.target_legacy_project, &input.selection_key)?
+        {
+            let approved_replay: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_project_duty_appointments d
+                  JOIN asset_catalog_verifications v ON v.id=?1 AND v.applicable=1 AND v.reference=?2
+                  WHERE d.grantee_id=?3 AND d.action=?4 AND d.workspace_id=?5 AND d.project_id=?6
+                    AND d.object_id=?7 AND d.consumed_at=?8 AND d.revoked_at IS NULL
+                    AND json_extract(d.selector,'$.selection_key')=?9
+                    AND json_extract(d.selector,'$.verification_reference')=?2)",
+                params![prior.verification_id, input.verification_reference, actor, SHARE_ADOPT, workspace,
+                    project, id, prior.selected_at, input.selection_key],
+                |row| row.get(0),
+            )?;
+            if prior.revision_id == id && approved_replay {
+                return Ok((prior, false));
+            }
+            return Err(Error::Conflict("选版重送与已执行的专项办理不一致"));
+        }
+        let target = context.adopt_target(
+            &tx,
+            &source,
+            &input.selection_key,
+            &input.verification_reference,
+        )?;
+        let duty = require_project_duty(&tx, actor, SHARE_ADOPT, &target, now)?;
+        let (verification, _) = verify_for_project(
+            &tx,
+            &context.target_legacy_project,
+            id,
+            Verify {
+                applicable: true,
+                reference: input.verification_reference,
+            },
+            now,
+        )?;
+        let result = select_for_project(
+            &tx,
+            &context.target_legacy_project,
+            id,
+            Select {
+                selection_key: input.selection_key,
+            },
+            now,
+        )?;
+        if result.0.verification_id != Some(verification.id) {
+            return Err(Error::Conflict("采用必须绑定本次批准的最新适用性核验"));
+        }
+        consume_project_duty(&tx, duty, now)?;
+        tx.commit()?;
+        Ok(result)
     }
 
     pub(crate) fn catalog_selection(
@@ -482,9 +573,397 @@ impl Store {
         bearer: &str,
         id: i64,
     ) -> Result<Selection, Error> {
-        authorize_project(&self.db, project, bearer)?;
+        authorize_project(&self.db, project, bearer, "asset.catalog.read")?;
         selection(&self.db, project, id)
     }
+}
+
+struct CrossSpaceAsset {
+    revision: Revision,
+    source_task: i64,
+    source_workspace: String,
+    source_project: String,
+    source_scope_version: i64,
+    source_policy_version: i64,
+    target_workspace: String,
+    target_project: String,
+    target_legacy_project: String,
+    target_policy_version: i64,
+}
+
+impl CrossSpaceAsset {
+    fn publish_target(&self) -> Result<BusinessDutyTarget, Error> {
+        let binding = json!({
+            "revision_id": self.revision.id, "version": self.revision.version, "digest": self.revision.digest,
+            "applicable_scope": self.revision.applicable_scope, "validated_at": self.revision.validated_at,
+            "source_task": self.source_task, "source_workspace": self.source_workspace,
+            "source_project": self.source_project, "source_scope_version": self.source_scope_version,
+            "source_policy_version": self.source_policy_version, "source_attempt": self.revision.source_attempt_id,
+            "source_evidence": self.revision.source_evidence_digest,
+            "target_workspace": self.target_workspace, "target_project": self.target_project,
+            "target_legacy_project": self.target_legacy_project, "target_policy_version": self.target_policy_version,
+        });
+        Ok(BusinessDutyTarget {
+            task_id: self.source_task,
+            object_kind: "asset_revision",
+            object_id: self.revision.id,
+            binding_digest: digest(&serde_json::to_vec(&binding)?),
+        })
+    }
+
+    fn adopt_target(
+        &self,
+        db: &Connection,
+        source: &Grant,
+        key: &str,
+        reference: &str,
+    ) -> Result<ProjectDutyTarget, Error> {
+        let latest = latest_verification(db, &self.target_legacy_project, self.revision.id)?;
+        let binding = json!({
+            "asset_binding": self.publish_target()?.binding_digest,
+            "publication_reference": source.authorization_reference, "published_at": source.published_at,
+            "latest_verification": latest,
+            "selection_key": key, "verification_reference": reference,
+        });
+        Ok(ProjectDutyTarget {
+            workspace_id: self.target_workspace.clone(),
+            project_id: self.target_project.clone(),
+            object_kind: "asset_revision_adoption",
+            object_id: self.revision.id,
+            binding_digest: digest(&serde_json::to_vec(&binding)?),
+        })
+    }
+}
+
+fn cross_space_asset(
+    db: &Connection,
+    target_workspace: &str,
+    target_project: &str,
+    id: i64,
+) -> Result<CrossSpaceAsset, Error> {
+    let revision = revision(db, id)?;
+    if revision.validated_at.is_none() || revision.withdrawn_at.is_some() {
+        return Err(Error::Conflict("只能跨空间发布和采用已核验的有效资产版本"));
+    }
+    let origin: (i64, String, String, i64, String) = db.query_row(
+        "SELECT a.task_id,w.id,p.id,p.policy_version,w.organization_id FROM asset_catalog_revisions r
+         JOIN attempts a ON a.id=r.source_attempt_id AND a.status='submitted'
+         JOIN tasks t ON t.id=a.task_id AND t.project_id=r.source_project_id
+         JOIN evidence_uploads e ON e.attempt_id=a.id AND e.digest=r.source_evidence_digest
+         JOIN workspace_legacy_projects m ON m.legacy_project_id=r.source_project_id
+         JOIN workspaces w ON w.id=m.workspace_id AND w.status='active'
+         JOIN workspace_projects p ON p.workspace_id=w.id AND p.id=m.delivery_project_id AND p.status='active'
+         WHERE r.id=?1 AND EXISTS(SELECT 1 FROM json_each(a.evidence) item
+             WHERE json_extract(item.value,'$.digest')=r.source_evidence_digest)",
+        [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    ).optional()?.ok_or(Error::NotFound)?;
+    let (source_task, source_workspace, source_project, source_policy_version, source_org) = origin;
+    let frozen =
+        super::workspace_direct::evidence_scope(db, source_task, revision.source_attempt_id)?;
+    if frozen.workspace_id != source_workspace
+        || frozen.delivery_project_id.as_deref() != Some(source_project.as_str())
+        || super::workspace_scope::task_scope(db, source_task)?.as_ref() != Some(&frozen)
+    {
+        return Err(Error::Conflict("资产来源任务的冻结空间和项目已变化"));
+    }
+    let target: (String, i64, String) = db.query_row(
+        "SELECT m.legacy_project_id,p.policy_version,w.organization_id FROM workspace_projects p
+         JOIN workspaces w ON w.id=p.workspace_id AND w.status='active'
+         JOIN workspace_legacy_projects m ON m.workspace_id=p.workspace_id AND m.delivery_project_id=p.id
+         JOIN asset_catalog_projects c ON c.project_id=m.legacy_project_id
+         WHERE p.workspace_id=?1 AND p.id=?2 AND p.status='active'",
+        params![target_workspace, target_project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional()?.ok_or(Error::NotFound)?;
+    if target_workspace == source_workspace
+        || target.2 != source_org
+        || project_organization(db, &target.0)? != source_org
+        || project_organization(db, &revision.source_project_id)? != source_org
+    {
+        return Err(Error::Conflict("跨空间资产限定在同组织的不同有效工作空间"));
+    }
+    Ok(CrossSpaceAsset {
+        revision,
+        source_task,
+        source_workspace,
+        source_project,
+        source_scope_version: frozen.scope_version,
+        source_policy_version,
+        target_workspace: target_workspace.into(),
+        target_project: target_project.into(),
+        target_legacy_project: target.0,
+        target_policy_version: target.1,
+    })
+}
+
+fn completed_share_publication(
+    db: &Connection,
+    context: &CrossSpaceAsset,
+    source: &Grant,
+) -> Result<Option<String>, Error> {
+    if source.authorization_reference.starts_with("asset-publish-system:") {
+        return Ok(db.query_row(
+            "SELECT a.principal_id FROM workspace_scope_changes e
+             JOIN workbench_accounts a ON a.principal_id=e.actor_id AND a.superadministrator=1
+             WHERE e.operation='asset.share.system_publish' AND e.workspace_id=?1 AND e.project_id=?2 AND e.at=?3
+               AND json_extract(e.details,'$.revision_id')=?4 AND json_extract(e.details,'$.source_task')=?5
+               AND json_extract(e.details,'$.authorization')=?6",
+            params![context.target_workspace,context.target_project,source.published_at,context.revision.id,
+                context.source_task,source.authorization_reference],|row|row.get(0),
+        ).optional()?);
+    }
+    let Some(id) = source
+        .authorization_reference
+        .strip_prefix("asset-publish-duty:")
+        .and_then(|value| value.parse::<i64>().ok())
+    else {
+        return Ok(None);
+    };
+    Ok(db.query_row(
+        "SELECT grantee_id FROM workspace_business_duty_appointments
+         WHERE id=?1 AND action=?2 AND task_id=?3 AND workspace_id=?4 AND project_id=?5
+           AND object_kind='asset_revision' AND object_id=?6 AND consumed_at=?7 AND revoked_at IS NULL
+           AND json_extract(selector,'$.target_workspace_id')=?8 AND json_extract(selector,'$.target_project_id')=?9",
+        params![id, SHARE_PUBLISH, context.source_task, context.source_workspace, context.source_project,
+            context.revision.id, source.published_at, context.target_workspace, context.target_project],
+        |row| row.get(0),
+    ).optional()?)
+}
+
+pub(super) fn asset_publish_duty_target(
+    db: &Connection,
+    task: i64,
+    revision: i64,
+    workspace: &str,
+    project: &str,
+) -> Result<BusinessDutyTarget, Error> {
+    let context = cross_space_asset(db, workspace, project, revision)?;
+    if context.source_task != task {
+        return Err(CROSS_SPACE_DENIED);
+    }
+    context.publish_target()
+}
+
+pub(super) fn asset_adopt_duty_target(
+    db: &Connection,
+    workspace: &str,
+    project: &str,
+    revision: i64,
+    selection_key: &str,
+    verification_reference: &str,
+) -> Result<ProjectDutyTarget, Error> {
+    validate_selection_key(selection_key)?;
+    validate_reference(verification_reference)?;
+    let context = cross_space_asset(db, workspace, project, revision)?;
+    let source = grant(db, revision, &context.target_legacy_project)?.ok_or(Error::NotFound)?;
+    if completed_share_publication(db, &context, &source)?.is_none() {
+        return Err(CROSS_SPACE_DENIED);
+    }
+    context.adopt_target(db, &source, selection_key, verification_reference)
+}
+
+fn require_cross_space_mode(db: &Connection) -> Result<(), Error> {
+    if !is_authoritative(db)? {
+        return Err(CROSS_SPACE_DENIED);
+    }
+    if cfg!(feature = "access-recovery") {
+        return Err(Error::Conflict("恢复构建暂停跨工作空间发布及采用"));
+    }
+    Ok(())
+}
+
+fn validate_selection_key(key: &str) -> Result<(), Error> {
+    if !valid_text(key, 256) {
+        return Err(Error::BadRequest("selection_key must be nonempty"));
+    }
+    Ok(())
+}
+
+fn verify_for_project(
+    db: &Connection,
+    project: &str,
+    id: i64,
+    input: Verify,
+    now: i64,
+) -> Result<(Verification, bool), Error> {
+    grant(db, id, project)?.ok_or(Error::NotFound)?;
+    if revision(db, id)?.withdrawn_at.is_some() {
+        return Err(Error::Conflict("withdrawn revisions cannot be verified"));
+    }
+    let created = db.execute(
+        "INSERT INTO asset_catalog_verifications (revision_id, target_project_id, applicable, reference, verified_at)
+         VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (revision_id, target_project_id, applicable, reference) DO NOTHING",
+        params![id, project, input.applicable, input.reference, now],
+    )? == 1;
+    let record = db.query_row(
+        "SELECT id, revision_id, target_project_id, applicable, reference, verified_at
+         FROM asset_catalog_verifications WHERE revision_id = ?1 AND target_project_id = ?2
+             AND applicable = ?3 AND reference = ?4",
+        params![id, project, input.applicable, input.reference],
+        |row| {
+            Ok(Verification {
+                id: row.get(0)?,
+                revision_id: row.get(1)?,
+                target_project_id: row.get(2)?,
+                applicable: row.get(3)?,
+                reference: row.get(4)?,
+                verified_at: row.get(5)?,
+            })
+        },
+    )?;
+    Ok((record, created))
+}
+
+fn existing_selection(
+    db: &Connection,
+    project: &str,
+    key: &str,
+) -> Result<Option<Selection>, Error> {
+    let id = db
+        .query_row(
+            "SELECT id FROM asset_catalog_selections WHERE project_id = ?1 AND selection_key = ?2",
+            params![project, key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    id.map(|id| selection(db, project, id)).transpose()
+}
+
+fn latest_verification(
+    db: &Connection,
+    project: &str,
+    id: i64,
+) -> Result<Option<Verification>, Error> {
+    Ok(db
+        .query_row(
+            "SELECT id, revision_id, target_project_id, applicable, reference, verified_at
+         FROM asset_catalog_verifications WHERE target_project_id = ?1 AND revision_id = ?2
+         ORDER BY id DESC LIMIT 1",
+            params![project, id],
+            |row| {
+                Ok(Verification {
+                    id: row.get(0)?,
+                    revision_id: row.get(1)?,
+                    target_project_id: row.get(2)?,
+                    applicable: row.get(3)?,
+                    reference: row.get(4)?,
+                    verified_at: row.get(5)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn select_for_project(
+    db: &Connection,
+    project: &str,
+    id: i64,
+    input: Select,
+    now: i64,
+) -> Result<(Selection, bool), Error> {
+    if let Some(prior) = existing_selection(db, project, &input.selection_key)? {
+        return if prior.revision_id == id {
+            Ok((prior, false))
+        } else {
+            Err(Error::Conflict(
+                "selection key is bound to another revision",
+            ))
+        };
+    }
+    let current = revision(db, id)?;
+    let verification_id = if current.source_project_id == project {
+        None
+    } else {
+        grant(db, id, project)?.ok_or(Error::NotFound)?;
+        latest_verification(db, project, id)?.map(|verify| verify.id)
+    };
+    if !usable(db, project, id)? {
+        return Err(Error::Conflict(
+            "asset revision is unavailable or lacks applicable verification",
+        ));
+    }
+    db.execute(
+        "INSERT INTO asset_catalog_selections (project_id, revision_id, verification_id, selection_key, selected_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![project, id, verification_id, input.selection_key, now],
+    )?;
+    Ok((selection(db, project, db.last_insert_rowid())?, true))
+}
+
+fn require_catalog_write_scope(db: &Connection, id: i64, project: &str) -> Result<(), Error> {
+    if !is_authoritative(db)? {
+        return Ok(());
+    }
+    let source = revision(db, id)?.source_project_id;
+    if source == project {
+        return Ok(());
+    }
+    let same_workspace: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workspace_legacy_projects source
+           JOIN workspace_legacy_projects target ON target.workspace_id=source.workspace_id
+           WHERE source.legacy_project_id=?1 AND target.legacy_project_id=?2)",
+        params![source, project],
+        |row| row.get(0),
+    )?;
+    if !same_workspace {
+        return Err(CROSS_SPACE_DENIED);
+    }
+    Ok(())
+}
+
+pub(super) fn publish_revision(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    target_project: &str,
+    authorization: &str,
+    now: i64,
+) -> Result<(Grant, bool), Error> {
+    let current = revision(tx, id)?;
+    if current.validated_at.is_none() || current.withdrawn_at.is_some() {
+        return Err(Error::Conflict(
+            "only validated active revisions can be published",
+        ));
+    }
+    let origin = project_organization(tx, &current.source_project_id)?;
+    let target = project_organization(tx, target_project)?;
+    if origin != target || current.source_project_id == target_project {
+        return Err(Error::Conflict(
+            "publication requires another project in the same organization",
+        ));
+    }
+    let created = tx.execute(
+        "INSERT INTO asset_catalog_grants (revision_id, target_project_id, authorization_reference, published_at)
+         VALUES (?1, ?2, ?3, ?4) ON CONFLICT (revision_id, target_project_id) DO NOTHING",
+        params![id, target_project, authorization, now],
+    )? == 1;
+    let result = grant(tx, id, target_project)?.ok_or(Error::NotFound)?;
+    if result.authorization_reference != authorization {
+        return Err(Error::Conflict(
+            "publication already has a different authorization reference",
+        ));
+    }
+    Ok((result, created))
+}
+
+pub(super) fn withdraw_revision(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    reason: &str,
+    now: i64,
+) -> Result<Revision, Error> {
+    let current = revision(tx, id)?;
+    if let Some(previous) = &current.withdrawal_reason {
+        return if previous == reason {
+            Ok(current)
+        } else {
+            Err(Error::Conflict("withdrawal reason is already fixed"))
+        };
+    }
+    tx.execute(
+        "UPDATE asset_catalog_revisions SET withdrawal_reason = ?1, withdrawn_at = ?2 WHERE id = ?3",
+        params![reason, now, id],
+    )?;
+    block_withdrawn_ready_tasks(tx, now)?;
+    revision(tx, id)
 }
 
 pub(super) fn register_revision(
@@ -710,7 +1189,36 @@ fn project_organization(db: &Connection, project: &str) -> Result<String, Error>
     .ok_or(Error::NotFound)
 }
 
-fn authorize_project(db: &Connection, project: &str, bearer: &str) -> Result<(), Error> {
+fn authorize_project(
+    db: &Connection,
+    project: &str,
+    bearer: &str,
+    action: &str,
+) -> Result<(), Error> {
+    if let Some(secret) = bearer.strip_prefix(super::workbench_accounts::INTERNAL_SESSION_PREFIX) {
+        let actor =
+            super::workbench_accounts::identify_session(db, secret, crate::unix_seconds()?)?;
+        let (workspace,delivery):(String,String)=db.query_row(
+            "SELECT workspace_id,delivery_project_id FROM workspace_legacy_projects WHERE legacy_project_id=?1",
+            [project],|r|Ok((r.get(0)?,r.get(1)?)),
+        ).optional()?.ok_or(Error::NotFound)?;
+        return super::workspace_auth::require_workspace_permission(
+            db,
+            &actor.principal_id,
+            action,
+            &workspace,
+            Some(&delivery),
+            "project",
+            &delivery,
+        )
+        .map_err(|error| match error {
+            Error::Forbidden(_) => Error::NotFound,
+            other => other,
+        });
+    }
+    if super::workspace_memberships::is_authoritative(db)? {
+        return Err(Error::NotFound);
+    }
     if !valid_token(bearer) {
         return Err(Error::NotFound);
     }

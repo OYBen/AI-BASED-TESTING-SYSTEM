@@ -13,9 +13,20 @@ pub(crate) struct HumanActor {
     actor_id: String,
     role: String,
     credential_id: Option<i64>,
+    workspace_scope_version: Option<i64>,
 }
 
 impl HumanActor {
+    pub(super) fn workspace(principal: &str, role: &str, scope_version: i64) -> Self {
+        Self {
+            project_id: String::new(),
+            actor_id: principal.into(),
+            role: role.into(),
+            credential_id: None,
+            workspace_scope_version: Some(scope_version),
+        }
+    }
+    pub(super) fn credential_id(&self)->Option<i64>{self.credential_id}
     pub(crate) fn actor_id(&self) -> &str {
         &self.actor_id
     }
@@ -24,8 +35,11 @@ impl HumanActor {
         &self.role
     }
 
+    pub(super) fn workspace_scope_version(&self) -> Option<i64> {
+        self.workspace_scope_version
+    }
     pub(crate) fn is_fixture(&self) -> bool {
-        self.credential_id.is_none()
+        self.credential_id.is_none() && self.workspace_scope_version.is_none()
     }
 
     fn mode(&self) -> &'static str {
@@ -44,6 +58,21 @@ impl HumanActor {
         now: i64,
     ) -> Result<(), Error> {
         let event = tx.last_insert_rowid();
+        if let Some(version) = self.workspace_scope_version {
+            let inserted = tx.execute(
+                "INSERT INTO workspace_task_decisions(event_id,task_id,scope_version,actor_id,role,action,at)
+                 SELECT e.id,s.task_id,s.scope_version,?4,?5,?6,?7 FROM events e
+                 JOIN task_scopes s ON s.task_id=e.task_id
+                 WHERE e.id=?1 AND e.task_id=?2 AND s.scope_version=?3",
+                params![event,task,version,self.actor_id,self.role,action,now],
+            )?;
+            if inserted != 1 {
+                return Err(Error::Conflict(
+                    "workspace scope changed before recording the decision",
+                ));
+            }
+            return Ok(());
+        }
         let inserted = tx.execute(
             "INSERT INTO human_action_audit (event_id, task_id, project_id, actor_id, role, credential_id, auth_mode, action, at)
              SELECT e.id, t.id, t.project_id, ?3, ?4, ?5, ?6, ?7, ?8 FROM events e
@@ -65,6 +94,15 @@ impl HumanActor {
         task: i64,
         source_attempt: i64,
     ) -> Result<bool, Error> {
+        if self.workspace_scope_version.is_some() {
+            return Ok(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_task_decisions d JOIN events e ON e.id=d.event_id
+                 WHERE d.task_id=?1 AND e.attempt_id=?2 AND d.actor_id=?3 AND d.action='review_decision'
+                 UNION ALL SELECT 1 FROM human_action_audit h JOIN events e ON e.id=h.event_id
+                   WHERE h.task_id=?1 AND e.attempt_id=?2 AND h.actor_id=?3 AND h.action='review_decision')",
+                params![task,source_attempt,self.actor_id], |row| row.get(0),
+            )?);
+        }
         if self.credential_id.is_none() {
             return Ok(false);
         }
@@ -103,6 +141,9 @@ impl Store {
         policy: &HumanPolicy,
         now: i64,
     ) -> Result<(Credential, bool), Error> {
+        if super::workspace_roles::role_authority(&self.db)? {
+            return Err(Error::Conflict("use role assignments to authorize workspace principals"));
+        }
         if !valid_text(&project, 128)
             || !valid_workspace_id(&request.actor_id)
             || request.actor_id.starts_with("fixture-")
@@ -120,6 +161,11 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if super::workspace_auth::workspace_token_exists(&tx, &request.token_sha256)? {
+            return Err(Error::Conflict(
+                "project credential overlaps a workspace credential",
+            ));
+        }
         if let Some(record) = by_digest(&tx, &request.token_sha256)? {
             if record.project_id == project
                 && record.actor_id == request.actor_id
@@ -229,6 +275,9 @@ fn authorized_resource(
     policy: &HumanPolicy,
     action: HumanAction,
 ) -> Result<HumanActor, Error> {
+    if super::workspace_roles::role_authority(db)? {
+        return Err(Error::Forbidden("legacy project credentials cannot authorize role-managed operations"));
+    }
     let credential = by_digest(db, &digest(token.as_bytes()))?;
     let fixture = policy.fixture_actor(token, action);
     if credential.is_none() && fixture.is_none() {
@@ -245,8 +294,10 @@ fn authorized_resource(
         return Err(Error::Unauthorized);
     }
     let project: String = db
-        .query_row(project_query, [id], |row| row.get(0))
+        .query_row(project_query, [id], |row| row.get::<_, Option<String>>(0))
         .optional()?
+        .flatten()
+        .filter(|project| !project.is_empty())
         .ok_or(Error::NotFound)?;
     if let Some(record) = credential {
         if record.project_id != project {
@@ -262,6 +313,7 @@ fn authorized_resource(
             actor_id: record.actor_id,
             role: record.role,
             credential_id: Some(record.id),
+            workspace_scope_version: None,
         });
     }
     let enrolled: bool = db.query_row(
@@ -280,7 +332,18 @@ fn authorized_resource(
         actor_id: actor.into(),
         role: role.as_str().into(),
         credential_id: None,
+        workspace_scope_version: None,
     })
+}
+
+pub(super) fn bound_tool_controller(db:&Connection,principal:&str,id:i64,task:i64)->Result<HumanActor,Error>{
+    if super::workspace_roles::role_authority(db)? {return Err(Error::NotFound)}
+    let project:String=db.query_row("SELECT c.project_id FROM human_credentials c JOIN tasks t ON t.project_id=c.project_id
+        JOIN workbench_accounts a ON a.principal_id=c.actor_id AND a.active=1 AND a.temporary_until IS NULL
+        JOIN workspace_principals p ON p.id=a.principal_id AND p.active=1 AND p.kind='person'
+        WHERE c.id=?1 AND t.id=?2 AND c.actor_id=?3 AND c.role='leader' AND c.revoked_at IS NULL",
+        params![id,task,principal],|row|row.get(0)).optional()?.ok_or(Error::NotFound)?;
+    Ok(HumanActor{project_id:project,actor_id:principal.into(),role:"leader".into(),credential_id:Some(id),workspace_scope_version:None})
 }
 
 fn by_digest(db: &Connection, digest: &str) -> Result<Option<Credential>, Error> {

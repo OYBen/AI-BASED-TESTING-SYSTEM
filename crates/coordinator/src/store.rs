@@ -16,7 +16,73 @@ pub(crate) mod runner_auth;
 pub(crate) mod seal_regression;
 mod tool_broker;
 mod work_control;
+pub(crate) mod task_lifecycle;
 pub(crate) mod workbench;
+pub(crate) mod workbench_accounts;
+mod workbench_overview;
+pub(crate) mod projects;
+pub(crate) mod delegation;
+pub(crate) mod project_execution_nodes;
+mod role_skills;
+pub(crate) mod evolution;
+pub(crate) mod walks;
+mod native_read;
+pub(crate) mod master_case_planning;
+mod master_case_project_questions;
+pub(crate) mod master_case_project_cards;
+pub(crate) mod knowledge_sources;
+mod task_agent_assignment;
+pub(crate) mod runtime_authorization;
+pub(crate) mod dingtalk_integration;
+mod dingtalk_credentials;
+pub(crate) mod trusted_channel_identities;
+mod managed_credentials;
+pub(crate) mod runtime_fixture;
+pub(crate) mod knowledge_runner;
+pub(crate) mod project_agent_log;
+pub(crate) mod agent_observation;
+mod agent_config;
+mod checklist_admin;
+pub(crate) mod checklist;
+pub(crate) mod checklist_provider;
+pub(crate) mod checklist_reply;
+pub(crate) mod workbench_publication;
+pub(crate) mod workbench_scopes;
+pub(crate) mod workspace_auth;
+pub(crate) mod workspace_memberships;
+pub(crate) mod workspace_duties;
+pub(crate) mod workspace_duty_appointments;
+pub(crate) mod workspace_business_duties;
+pub(crate) mod workspace_project_duties;
+pub(crate) mod workspace_duty_authority_sources;
+pub(crate) mod workspace_roles;
+pub(crate) mod workspace_delegation;
+pub(crate) mod workspace_delivery;
+pub(crate) mod workspace_direct;
+pub(crate) mod workspace_scope;
+pub(crate) mod conversation_records;
+pub(crate) mod execution_nodes;
+pub(crate) mod enrolled_inspector;
+pub(crate) mod shared_codex_turn;
+pub(crate) mod execution_node_verification;
+pub(crate) mod master_intake;
+pub(crate) mod master_attribution;
+pub(crate) mod master_cases;
+pub(crate) mod master_intents;
+pub(crate) mod shared_case_actions;
+mod master_bot_commands;
+mod master_auto_review;
+pub(crate) mod master_routes;
+pub(crate) mod master_pilot_sender;
+pub(crate) mod master_case_resume;
+mod master_conversation_records;
+pub(crate) mod master_project_planning;
+pub(crate) mod master_scheduler;
+pub(crate) mod master_planning_reconciliation;
+pub(crate) mod master_planning_release;
+pub(crate) mod master_questions;
+pub(crate) mod master_notifications;
+mod conversation_recovery_fence;
 
 use std::{
     collections::HashSet,
@@ -29,7 +95,7 @@ use crate::human_api::HumanActor;
 use crate::model::{
     Asset, AssetRevision, AssetWithdrawal, AttemptHistory, Checkpoint, Claim, ClaimRequest, Error,
     EvidenceUpload, Fence, Intake, IssuedManifest, LoadFailed, Loaded, OutboxEntry, OutboxQuery,
-    Outcome, Release, Requeue, Revoke, Submission, Task,
+    Outcome, Release, Requeue, Revoke, RoleId, Submission, Task,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
@@ -38,6 +104,14 @@ const LEASE_SECONDS: i64 = 30;
 pub(crate) struct Store {
     db: Connection,
     evidence_dir: PathBuf,
+    conversation_fence: Option<conversation_recovery_fence::Fence>,
+    conversation_body_enabled: bool,
+    automatic_leader_project: Option<String>,
+    workspace_direct_enabled: bool,
+    workspace_product_session: bool,
+    master_fixture_app: Option<String>,
+    master_trial: Option<master_intake::TrialScope>,
+    master_group_window: i64,
 }
 
 struct Attempt {
@@ -48,19 +122,10 @@ struct Attempt {
     evidence: Option<String>,
 }
 
+const CONVERSATION_RETENTION_SECONDS: i64 = 180 * 24 * 60 * 60;
+
 impl Store {
-    pub(crate) fn open(path: &Path, evidence_dir: PathBuf) -> Result<Self, Error> {
-        let mut db = Connection::open(path)?;
-        db.busy_timeout(Duration::from_secs(5))?;
-        db.pragma_update(None, "foreign_keys", true)?;
-        db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
-        if !matches!(version, 0..=30) {
-            return Err(Error::Internal(format!(
-                "unsupported schema version {version}"
-            )));
-        }
+    fn migrate_through_72(tx: &Transaction<'_>, version: i64) -> Result<(), Error> {
         if version == 0 {
             tx.execute_batch(include_str!("schema.sql"))?;
         }
@@ -150,17 +215,512 @@ impl Store {
         }
         if version < 30 {
             tx.execute_batch(include_str!("grouped_formal_rule_changes.sql"))?;
-            tx.pragma_update(None, "user_version", 30)?;
         }
+        if version < 31 {
+            tx.execute_batch(include_str!("store/workspace_scope.sql"))?;
+            tx.execute_batch(include_str!("store/workspace_auth.sql"))?;
+            tx.execute_batch(include_str!("store/workspace_delivery.sql"))?;
+        }
+        if version < 32 {
+            tx.execute_batch(include_str!("store/workspace_cutover.sql"))?;
+            if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                return Err(Error::Internal(
+                    "foreign key check failed during Workspace migration".into(),
+                ));
+            }
+        }
+        if version < 33 {
+            tx.execute_batch(include_str!("store/workbench_accounts.sql"))?;
+            tx.pragma_update(None, "user_version", 33)?;
+        }
+        if version < 34 {
+            tx.execute_batch(include_str!("store/workbench_recovery.sql"))?;
+            tx.pragma_update(None, "user_version", 34)?;
+        }
+        if version < 35 {
+            tx.execute_batch(include_str!("store/workbench_superadmin.sql"))?;
+            tx.pragma_update(None, "user_version", 35)?;
+        }
+        if version < 36 {
+            tx.execute_batch(include_str!("store/workbench_password_reset.sql"))?;
+            tx.pragma_update(None, "user_version", 36)?;
+        }
+        if version < 37 {
+            tx.execute_batch(include_str!("store/workbench_scope_catalog.sql"))?;
+            tx.pragma_update(None, "user_version", 37)?;
+        }
+        if version < 38 {
+            tx.execute_batch(include_str!("inspector_app_server.sql"))?;
+            tx.pragma_update(None, "user_version", 38)?;
+        }
+        if version < 39 {
+            tx.execute_batch(include_str!("inspector_observation_gaps.sql"))?;
+            tx.pragma_update(None, "user_version", 39)?;
+        }
+        if version < 40 {
+            tx.execute_batch(include_str!("store/workspace_roles.sql"))?;
+            tx.pragma_update(None, "user_version", 40)?;
+        }
+        if version < 41 {
+            tx.execute_batch(include_str!("store/workspace_delegation.sql"))?;
+            tx.pragma_update(None, "user_version", 41)?;
+        }
+        if version < 42 {
+            tx.execute_batch(include_str!("store/workspace_access_v58_4.sql"))?;
+            tx.pragma_update(None, "user_version", 42)?;
+        }
+        if version < 43 {
+            tx.execute_batch(include_str!("store/workspace_memberships.sql"))?;
+            tx.pragma_update(None, "user_version", 43)?;
+        }
+        if version < 44 {
+            tx.execute_batch(include_str!("store/workspace_duties.sql"))?;
+            tx.pragma_update(None, "user_version", 44)?;
+        }
+        if version < 45 {
+            tx.execute_batch(include_str!("store/workspace_duty_appointments.sql"))?;
+            tx.pragma_update(None, "user_version", 45)?;
+        }
+        if version < 46 {
+            tx.execute_batch(include_str!("store/workspace_business_duties.sql"))?;
+            tx.pragma_update(None, "user_version", 46)?;
+        }
+        if version < 47 {
+            tx.execute_batch(include_str!("store/workspace_authorized_operations.sql"))?;
+            tx.pragma_update(None, "user_version", 47)?;
+        }
+        if version < 48 {
+            tx.execute_batch(include_str!("store/workspace_duty_authority_sources.sql"))?;
+            tx.pragma_update(None, "user_version", 48)?;
+        }
+        if version < 49 {
+            tx.execute_batch(include_str!("store/operations_receipts.sql"))?;
+            tx.pragma_update(None, "user_version", 49)?;
+        }
+        if version < 50 {
+            tx.execute_batch(include_str!("store/conversation_records.sql"))?;
+            tx.pragma_update(None, "user_version", 50)?;
+        }
+        if version < 51 {
+            tx.execute_batch(include_str!("store/conversation_sender_source.sql"))?;
+            tx.pragma_update(None, "user_version", 51)?;
+        }
+        if version < 52 {
+            tx.execute_batch(conversation_recovery_fence::CREATE_STATE)?;
+            tx.pragma_update(None, "user_version", 52)?;
+        }
+        if version < 53 {
+            tx.execute_batch(include_str!("store/master_intake.sql"))?;
+            tx.pragma_update(None, "user_version", 53)?;
+        }
+        if version < 54 {
+            tx.execute_batch(include_str!("store/master_attribution.sql"))?;
+            tx.pragma_update(None, "user_version", 54)?;
+        }
+        if version < 55 {
+            tx.execute_batch(include_str!("store/master_project_planning.sql"))?;
+            tx.pragma_update(None, "user_version", 55)?;
+        }
+        if version < 56 {
+            tx.execute_batch(include_str!("store/master_scheduler.sql"))?;
+            tx.pragma_update(None, "user_version", 56)?;
+        }
+        if version < 57 {
+            tx.execute_batch(include_str!("store/master_planning_reconciliation.sql"))?;
+            tx.pragma_update(None, "user_version", 57)?;
+        }
+        if version < 58 {
+            tx.execute_batch(include_str!("store/master_planning_release.sql"))?;
+            tx.pragma_update(None, "user_version", 58)?;
+        }
+        if version < 59 {
+            tx.execute_batch(include_str!("store/master_questions.sql"))?;
+            tx.pragma_update(None, "user_version", 59)?;
+        }
+        if version < 60 {
+            tx.execute_batch(include_str!("store/master_notifications.sql"))?;
+            tx.pragma_update(None, "user_version", 60)?;
+        }
+        if version < 61 {
+            tx.execute_batch(include_str!("store/master_model_receipts.sql"))?;
+            tx.pragma_update(None, "user_version", 61)?;
+        }
+        if version < 62 {
+            tx.execute_batch(include_str!("store/master_question_materials.sql"))?;
+            tx.pragma_update(None, "user_version", 62)?;
+        }
+        if version < 63 {
+            tx.execute_batch(include_str!("store/master_archive_notifications.sql"))?;
+            tx.pragma_update(None, "user_version", 63)?;
+        }
+        if version < 64 {
+            tx.execute_batch(include_str!("store/master_intake_clarification.sql"))?;
+            tx.pragma_update(None, "user_version", 64)?;
+        }
+        if version < 65 {
+            tx.execute_batch(include_str!("store/master_routes.sql"))?;
+            tx.pragma_update(None, "user_version", 65)?;
+        }
+        if version < 66 {
+            tx.execute_batch(include_str!("store/master_conversation_records.sql"))?;
+            tx.pragma_update(None, "user_version", 66)?;
+        }
+        if version < 67 {
+            tx.execute_batch(include_str!("store/execution_nodes.sql"))?;
+            tx.pragma_update(None, "user_version", 67)?;
+        }
+        if version < 68 {
+            tx.execute_batch(include_str!("store/execution_node_verification.sql"))?;
+            tx.pragma_update(None, "user_version", 68)?;
+        }
+        if version < 69 {
+            tx.execute_batch(include_str!("store/execution_node_production.sql"))?;
+            tx.pragma_update(None, "user_version", 69)?;
+        }
+        if version < 70 {
+            tx.execute_batch(include_str!("store/master_pilot_sender.sql"))?;
+            tx.pragma_update(None, "user_version", 70)?;
+        }
+        if version < 71 {
+            tx.execute_batch(include_str!("store/master_case_resume.sql"))?;
+            tx.pragma_update(None, "user_version", 71)?;
+        }
+        if version < 72 {
+            tx.execute_batch(include_str!("store/knowledge_sources.sql"))?;
+            tx.pragma_update(None, "user_version", 72)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn open(path: &Path, evidence_dir: PathBuf) -> Result<Self, Error> {
+        let mut db = Connection::open(path)?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        let needs_workspace_cutover =
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 32;
+        db.pragma_update(None, "foreign_keys", !needs_workspace_cutover)?;
+        if needs_workspace_cutover {
+            db.pragma_update(None, "legacy_alter_table", true)?;
+        }
+        db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
+        if !matches!(version, 0..=119) {
+            return Err(Error::Internal(format!(
+                "unsupported schema version {version}"
+            )));
+        }
+        Self::migrate_through_72(&tx, version)?;
+        if version < 73 {
+            tx.execute_batch(include_str!("store/project_description.sql"))?;
+            tx.pragma_update(None, "user_version", 73)?;
+        }
+        if version < 74 {
+            tx.execute_batch(include_str!("store/third_batch.sql"))?;
+            tx.pragma_update(None, "user_version", 74)?;
+        }
+        if version < 75 {
+            tx.execute_batch(include_str!("store/runtime_authorization.sql"))?;
+            tx.pragma_update(None, "user_version", 75)?;
+        }
+        if version < 76 {
+            tx.execute_batch(include_str!("store/runtime_fixture.sql"))?;
+            tx.pragma_update(None,"user_version",76)?;
+        }
+        if version < 77 {
+            tx.execute_batch(include_str!("store/dingtalk_integration.sql"))?;
+            tx.pragma_update(None, "user_version", 77)?;
+        }
+        if version < 78 {
+            tx.execute_batch(include_str!("store/dingtalk_workspace_credentials.sql"))?;
+            tx.pragma_update(None, "user_version", 78)?;
+        }
+        if version < 79 {
+            tx.execute_batch(include_str!("store/dingtalk_managed_inbox.sql"))?;
+            tx.pragma_update(None, "user_version", 79)?;
+        }
+        if version < 80 {
+            tx.execute_batch(include_str!("store/task_lifecycle.sql"))?;
+            tx.pragma_update(None, "user_version", 80)?;
+        }
+        if version < 81 {
+            tx.execute_batch(include_str!("store/shared_codex_turn.sql"))?;
+            tx.pragma_update(None, "user_version", 81)?;
+        }
+        if version < 82 {
+            tx.execute_batch(include_str!("store/trusted_channel_identities.sql"))?;
+            tx.pragma_update(None, "user_version", 82)?;
+        }
+        if version < 83 {
+            tx.execute_batch(include_str!("store/master_cases.sql"))?;
+            tx.pragma_update(None, "user_version", 83)?;
+        }
+        if version < 84 {
+            tx.execute_batch(include_str!("store/master_case_followup.sql"))?;
+            tx.pragma_update(None, "user_version", 84)?;
+        }
+        if version < 85 {
+            tx.execute_batch(include_str!("store/master_case_delivery.sql"))?;
+            tx.pragma_update(None, "user_version", 85)?;
+        }
+        if version < 86 {
+            tx.execute_batch(include_str!("store/master_bot_commands.sql"))?;
+            tx.pragma_update(None, "user_version", 86)?;
+        }
+        if version < 87 {
+            tx.execute_batch(include_str!("store/workbench_account_deletion.sql"))?;
+            tx.pragma_update(None, "user_version", 87)?;
+        }
+        // Compatibility recovery can restore the legacy view without lowering the schema.
+        let legacy_pilot_permissions = version == 88 && tx.query_row(
+            "SELECT instr(sql, 'r.principal_id=m.principal_id AND r.sealed_at IS NULL')=0
+             FROM sqlite_schema WHERE type='view' AND name='workspace_role_permissions'",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if version < 88 || legacy_pilot_permissions {
+            tx.execute_batch(include_str!("store/workspace_permissions_after_pilot_seal.sql"))?;
+            tx.pragma_update(None, "user_version", 88)?;
+        }
+        tx.execute(
+            "UPDATE conversation_segments SET retention_seconds=?1 WHERE retention_seconds<>?1",
+            [CONVERSATION_RETENTION_SECONDS],
+        )?;
+        tx.execute("UPDATE conversation_messages SET transmission='unknown',attempt_deadline=NULL
+            WHERE transmission='dispatching' AND logical_key LIKE 'managed-bot:reply:%'", [])?;
+        if version < 89 {
+            tx.execute_batch(include_str!("store/project_execution_nodes.sql"))?;
+            tx.pragma_update(None, "user_version", 89)?;
+        }
+        if version < 90 {
+            tx.execute_batch(include_str!("store/master_case_project_questions.sql"))?;
+            tx.pragma_update(None, "user_version", 90)?;
+        }
+        if version < 91 {
+            tx.execute_batch(include_str!("store/master_case_project_cards.sql"))?;
+            tx.pragma_update(None, "user_version", 91)?;
+        }
+        if version < 92 {
+            tx.execute_batch(include_str!("store/master_activity_dispatch.sql"))?;
+            tx.pragma_update(None, "user_version", 92)?;
+        }
+        if version < 93 {
+            tx.execute_batch(include_str!("store/agent_observation.sql"))?;
+            tx.pragma_update(None,"user_version",93)?;
+        }
+        if version < 94 {
+            tx.execute_batch(include_str!("store/checklist_admin.sql"))?;
+            tx.execute_batch(include_str!("store/checklist_runtime.sql"))?;
+            tx.execute("INSERT INTO checklist_seed(id,body) VALUES(1,?1)",[include_str!("store/checklist_seed.json")])?;
+            tx.execute_batch(include_str!("store/info_checklist.sql"))?;
+            tx.pragma_update(None,"user_version",94)?;
+        }
+        if version < 95 {
+            tx.execute_batch(include_str!("store/checklist_link.sql"))?;
+            tx.execute_batch(include_str!("store/checklist_provider.sql"))?;
+            tx.execute_batch(include_str!("store/checklist_reply.sql"))?;
+            tx.pragma_update(None,"user_version",95)?;
+        }
+        if version < 96 {
+            tx.execute_batch(managed_credentials::SCHEMA)?;
+            tx.pragma_update(None,"user_version",96)?;
+        }
+        if version < 97 {
+            tx.execute_batch(include_str!("store/shared97.sql"))?;
+            tx.execute_batch(include_str!("store/intents97.sql"))?;
+            tx.execute_batch("CREATE TABLE master_pending_supplements(
+                case_id INTEGER PRIMARY KEY REFERENCES master_cases(id),
+                work_id INTEGER NOT NULL UNIQUE REFERENCES master_planning_work(id),
+                actor TEXT NOT NULL,expected_version INTEGER NOT NULL,build TEXT NOT NULL,
+                scope TEXT NOT NULL,source TEXT,operation TEXT NOT NULL,received_at INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','applied','stale')));")?;
+            tx.pragma_update(None,"user_version",97)?;
+        }
+        if version < 98 {
+            tx.execute_batch(include_str!("store/shared98.sql"))?;
+            tx.pragma_update(None, "user_version", 98)?;
+        }
+        if version < 99 {
+            tx.execute_batch(include_str!("store/git_verify99.sql"))?;
+            tx.pragma_update(None, "user_version", 99)?;
+        }
+        if version < 100 {
+            tx.execute_batch(include_str!("store/skills100.sql"))?;
+            tx.pragma_update(None,"user_version",100)?;
+        }
+        if version < 101 {
+            tx.execute_batch(include_str!("store/reuse101.sql"))?;
+            tx.pragma_update(None,"user_version",101)?;
+        }
+        if version < 102 {
+            tx.execute_batch(include_str!("store/native102.sql"))?;
+            tx.pragma_update(None,"user_version",102)?;
+        }
+        if version < 103 {
+            tx.execute_batch("CREATE TABLE master_case_completions(
+              case_id INTEGER PRIMARY KEY REFERENCES master_cases(id),case_version INTEGER NOT NULL,
+              task_id INTEGER NOT NULL UNIQUE REFERENCES tasks(id),work_id INTEGER NOT NULL UNIQUE REFERENCES master_planning_work(id),
+              attempt_id INTEGER NOT NULL UNIQUE REFERENCES attempts(id),summary TEXT NOT NULL,created_at INTEGER NOT NULL);")?;
+            tx.pragma_update(None,"user_version",103)?;
+        }
+        if version < 104 {
+            tx.execute_batch(include_str!("store/retired_trial_grants.sql"))?;
+            tx.execute_batch(include_str!("store/case_delivery_projection.sql"))?;
+            tx.pragma_update(None,"user_version",104)?;
+        }
+        if version < 105 {
+            tx.execute_batch(include_str!("store/public_ids.sql"))?;
+            tx.pragma_update(None,"user_version",105)?;
+        }
+        if version<106 {
+            tx.execute_batch(include_str!("store/semantic.sql"))?;
+            tx.pragma_update(None,"user_version",106)?;
+        }
+        if version<107 {
+            tx.execute_batch("CREATE TABLE master_link_reviews(
+              receipt_id INTEGER PRIMARY KEY REFERENCES master_material_refs(receipt_id),
+              work_id INTEGER REFERENCES master_planning_work(id),generation INTEGER,reviewed_at INTEGER);")?;
+            tx.pragma_update(None,"user_version",107)?;
+        }
+        if version<108 {
+            tx.execute_batch("CREATE TABLE agent_material_reads(
+              receipt_id INTEGER PRIMARY KEY REFERENCES master_link_reviews, state TEXT NOT NULL,
+              version TEXT,story TEXT,tool_receipt TEXT, observed_at INTEGER NOT NULL,
+              verdict TEXT,reason TEXT, UNIQUE(tool_receipt));")?;
+            tx.pragma_update(None,"user_version",108)?;
+        }
+        if version<109{
+            tx.execute_batch("CREATE TABLE agent_role_guides(workspace TEXT,role TEXT,version INTEGER,body TEXT NOT NULL,actor TEXT NOT NULL,created INTEGER NOT NULL,PRIMARY KEY(workspace,role,version));")?;
+            tx.pragma_update(None,"user_version",109)?;
+        }
+        if version<110 {
+            tx.execute_batch("CREATE TABLE shadow_policy(space TEXT PRIMARY KEY,revision INTEGER NOT NULL,remaining INTEGER NOT NULL CHECK(remaining>=0));
+            CREATE TABLE shadow_results(fingerprint TEXT PRIMARY KEY,space TEXT NOT NULL,event INTEGER NOT NULL,report TEXT NOT NULL,created_at INTEGER NOT NULL,actor TEXT NOT NULL);
+            CREATE INDEX shadow_scope ON shadow_results(space,created_at);")?;
+            tx.pragma_update(None,"user_version",110)?;
+        }
+        if version<111 {
+            tx.execute_batch("CREATE TABLE master_session_routes(receipt_id INTEGER PRIMARY KEY REFERENCES dingtalk_integration_receipts(id),deadline INTEGER NOT NULL,sealed BLOB NOT NULL);
+            CREATE TRIGGER retire_session_route AFTER INSERT ON master_case_delivery_attempts BEGIN
+                DELETE FROM master_session_routes WHERE receipt_id=(SELECT origin_receipt_id FROM master_case_delivery_intents WHERE delivery_key=NEW.delivery_key);
+            END;
+            CREATE TABLE master_reply_replays(receipt_id INTEGER PRIMARY KEY REFERENCES dingtalk_integration_receipts(id),epoch INTEGER NOT NULL,observed_ms INTEGER NOT NULL);")?;
+            tx.pragma_update(None,"user_version",111)?;
+        }
+        if version<112 {
+            tx.execute_batch("CREATE TABLE master_material_choices(
+              receipt_id INTEGER PRIMARY KEY REFERENCES master_bot_command_receipts(receipt_id),
+              thread_key TEXT NOT NULL, answered_by INTEGER UNIQUE REFERENCES master_bot_command_receipts(receipt_id),
+              closed INTEGER NOT NULL DEFAULT 0);
+              CREATE UNIQUE INDEX open_material_choice ON master_material_choices(thread_key) WHERE closed=0;")?;
+            tx.pragma_update(None,"user_version",112)?;
+        }
+        if version<113 {
+            tx.execute_batch("CREATE TABLE evolution_walks(
+                id TEXT PRIMARY KEY, space TEXT NOT NULL REFERENCES workspaces(id), actor TEXT NOT NULL,
+                request_key TEXT NOT NULL, input TEXT NOT NULL, basis TEXT NOT NULL,
+                created_at INTEGER NOT NULL, status TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(space,actor,request_key));
+                CREATE TABLE evolution_walk_events(id INTEGER PRIMARY KEY, walk TEXT NOT NULL REFERENCES evolution_walks(id), payload TEXT NOT NULL);
+                CREATE INDEX walk_timeline ON evolution_walk_events(walk,id);
+                CREATE TABLE evolution_walk_issues(id INTEGER PRIMARY KEY,space TEXT NOT NULL,code TEXT NOT NULL, UNIQUE(space,code));
+                CREATE TABLE evolution_walk_findings(issue INTEGER NOT NULL REFERENCES evolution_walk_issues(id),walk TEXT NOT NULL REFERENCES evolution_walks(id),PRIMARY KEY(issue,walk));")?;
+            tx.pragma_update(None,"user_version",113)?;
+        }
+        if version<114 {
+            tx.execute_batch(include_str!("store/nodes114.sql"))?;
+            tx.pragma_update(None,"user_version",114)?;
+        }
+        if version<115 {
+            tx.execute_batch(include_str!("store/team115.sql"))?;
+            tx.pragma_update(None,"user_version",115)?;
+        }
+        if version<116 {
+            tx.execute_batch(include_str!("store/ma49.sql"))?;
+            tx.pragma_update(None,"user_version",116)?;
+        }
+        if version<117 {
+            tx.execute_batch(include_str!("store/browser_feedback.sql"))?;
+            tx.pragma_update(None,"user_version",117)?;
+        }
+        if version<118 {
+            tx.execute_batch(include_str!("store/browser_requirements.sql"))?;
+            tx.pragma_update(None,"user_version",118)?;
+        }
+        if version<119 {
+            tx.execute_batch(include_str!("store/browser_facts.sql"))?;
+            tx.pragma_update(None,"user_version",119)?;
+        }
+        tx.execute_batch("INSERT INTO evolution_walk_events(walk,payload)
+            SELECT id,json_object('kind','coverage','status','uncovered','title','未完成路径','text','平台重启，保留已采集的证据','at',unixepoch()) FROM evolution_walks WHERE status='running';
+            INSERT INTO evolution_walk_events(walk,payload)
+            SELECT id,json_object('kind','done','status','failed','text','平台重启，未自动重放','at',unixepoch()) FROM evolution_walks WHERE status='running';
+            UPDATE evolution_walks SET status='failed' WHERE status='running';")?;
+        managed_credentials::import_referenced(&tx)?;
+        agent_config::activate(&tx,crate::unix_seconds()?)?;
+        tx.execute("UPDATE master_bot_command_receipts SET delivery='unknown' WHERE delivery='dispatching'", [])?;
+        tx.execute("UPDATE master_case_delivery_attempts SET state='unknown' WHERE state='dispatching'",[])?;
+        tx.execute("UPDATE trusted_channel_generic_replies SET state='unknown' WHERE state='dispatching'", [])?;
+        shared_codex_turn::require_recovery_closed(&tx)?;
+        workspace_duty_authority_sources::sync_sources(&tx, crate::unix_seconds()?)?;
         tx.execute(
             "UPDATE tool_operations SET state = 'unknown' WHERE state = 'dispatching'",
             [],
         )?;
         tx.commit()?;
-        Ok(Self { db, evidence_dir })
+        db.pragma_update(None, "foreign_keys", true)?;
+        db.pragma_update(None, "legacy_alter_table", false)?;
+        db.pragma_update(None, "secure_delete", true)?;
+        Ok(Self {
+            db,
+            evidence_dir,
+            conversation_fence: None,
+            conversation_body_enabled: true,
+            automatic_leader_project: None,
+            workspace_direct_enabled: false,
+            workspace_product_session: false,
+            master_fixture_app: None,
+            master_trial: None,
+            master_group_window: 60,
+        })
+    }
+
+    pub(crate) fn set_automatic_leader_project(&mut self, project: String) -> Result<(), Error> {
+        if !valid_text(&project, 128) {
+            return Err(Error::BadRequest("invalid automatic Leader project"));
+        }
+        self.automatic_leader_project = Some(project);
+        Ok(())
     }
 
     pub(crate) fn intake(&mut self, request: Intake, now: i64) -> Result<(Task, bool), Error> {
+        if request
+            .source
+            .starts_with(workspace_scope::INTAKE_SOURCE_PREFIX)
+        {
+            return Err(Error::BadRequest("source is reserved for workspace intake"));
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if workspace_roles::role_authority(&tx)? {
+            return Err(Error::Forbidden("legacy intake credentials cannot authorize role-managed tasks"));
+        }
+        let result = Self::intake_in_transaction(
+            &tx,
+            self.automatic_leader_project.as_deref(),
+            request,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn intake_in_transaction(
+        tx: &Transaction<'_>,
+        automatic_leader_project: Option<&str>,
+        request: Intake,
+        now: i64,
+    ) -> Result<(Task, bool), Error> {
         if !valid_text(&request.project_id, 128)
             || !valid_text(&request.source, 128)
             || request.source == review::INTERNAL_SOURCE
@@ -179,9 +739,6 @@ impl Store {
             return Err(Error::BadRequest("invalid intake fields"));
         }
 
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let created = tx.execute(
             "INSERT INTO tasks (project_id, source, external_id, objective, status, created_at, role_id)
              VALUES (?1, ?2, ?3, ?4, 'received', ?5, ?6)
@@ -210,9 +767,14 @@ impl Store {
             ));
         }
         if created {
-            event(&tx, task.id, None, "received", now)?;
+            event(tx, task.id, None, "received", now)?;
+            if task.role_id == crate::model::RoleId::Leader.as_str()
+                && automatic_leader_project == Some(task.project_id.as_str())
+            {
+                plan::schedule_initial(tx, task.id, &task.objective, now)?;
+            }
         }
-        tx.commit()?;
+        let task = get_task(tx, task.id)?;
         Ok((task, created))
     }
 
@@ -221,6 +783,9 @@ impl Store {
     }
 
     pub(crate) fn get_mcp_synthetic_task(&self, id: i64, project_id: &str) -> Result<Task, Error> {
+        if workspace_roles::role_authority(&self.db)? {
+            return Err(Error::Forbidden("legacy MCP credentials cannot authorize role-managed tasks"));
+        }
         self.db.query_row(
             "SELECT id, project_id, objective, status, created_at, outcome, blocked_reason, role_id
              FROM tasks WHERE id = ?1 AND project_id = ?2 AND source = ?3 AND role_id = 'test-worker'",
@@ -276,7 +841,7 @@ impl Store {
             return Err(Error::BadRequest("invalid outbox page parameters"));
         }
         let mut statement = self.db.prepare(
-            "SELECT o.id, e.kind, t.id, t.project_id, e.attempt_id, e.at, o.status
+            "SELECT o.id, e.kind, t.id, COALESCE(t.project_id,''), e.attempt_id, e.at, o.status
              FROM outbox o JOIN events e ON e.id = o.id JOIN tasks t ON t.id = e.task_id
              WHERE o.id > ?1 ORDER BY o.id LIMIT ?2",
         )?;
@@ -315,6 +880,13 @@ impl Store {
         if !valid_text(&request.expectation, 16_384) || request.manifest.assets.len() > 128 {
             return Err(Error::BadRequest("invalid release fields"));
         }
+        if serde_json::from_str::<serde_json::Value>(&request.expectation)
+            .is_ok_and(|value| value["kind"] == "leader_input")
+        {
+            return Err(Error::BadRequest(
+                "automatic Leader input must be issued by the coordinator",
+            ));
+        }
         let mut seen = HashSet::new();
         for asset in &request.manifest.assets {
             if !valid_asset(asset) || !seen.insert(&asset.id) {
@@ -334,8 +906,18 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        task_lifecycle::ensure_dispatch(&tx,id)?;
         let task = get_task(&tx, id)?;
+        if task.role_id == RoleId::Leader.as_str() && task.project_id.is_empty() {
+            return Err(Error::Conflict("workspace direct Leader uses planning-only dispatch"));
+        }
         rule_change::require_frozen_expectation(&tx, id, &request.expectation)?;
+        let planning_input = if task.role_id == RoleId::Leader.as_str() {
+            plan::rule_release_input(&tx, id, &task.objective, &request.manifest.digest)?
+        } else {
+            None
+        };
+        let released_expectation = planning_input.as_deref().unwrap_or(&request.expectation);
         let waiting_plan: Option<(i64, i64)> = tx.query_row(
             "SELECT i.version, (SELECT max(p.version) FROM leader_plans p WHERE p.task_id = i.task_id)
              FROM leader_plan_items i WHERE i.worker_task_id = ?1 AND i.item_wait_reason IS NOT NULL",
@@ -389,13 +971,21 @@ impl Store {
                 "release contains an unavailable catalog asset",
             ));
         }
-        if task.status != "received" && task.blocked_reason.as_deref() != Some("asset_withdrawn") {
+        let withdrawn = task.blocked_reason.as_deref() == Some("asset_withdrawn");
+        if withdrawn && (planning_input.is_some() || plan::bound_formal_worker(&tx, id)?) {
+            return Err(Error::Conflict(
+                "the formal rule release is frozen; an asset change requires a new approval",
+            ));
+        }
+        if task.status != "received" && !withdrawn {
             let current: (Option<String>, Option<String>) = tx.query_row(
                 "SELECT expectation, manifest FROM tasks WHERE id = ?1",
                 [id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            if current.0.as_deref() != Some(request.expectation.as_str())
+            if (current.0.as_deref() != Some(released_expectation)
+                && !(planning_input.is_some()
+                    && current.0.as_deref() == Some(request.expectation.as_str())))
                 || current.1.as_deref() != Some(manifest.as_str())
             {
                 return Err(Error::Conflict("task already has a different release"));
@@ -418,7 +1008,7 @@ impl Store {
         tx.execute(
             "UPDATE tasks SET status = 'ready', blocked_reason = NULL, expectation = ?1, manifest = ?2
              WHERE id = ?3",
-            params![request.expectation, manifest, id],
+            params![released_expectation, manifest, id],
         )?;
         if let Some((version, basis)) = waiting_basis {
             tx.execute("INSERT INTO plan_item_wait_releases (task_id, plan_version, basis_reference, released_at)
@@ -543,6 +1133,15 @@ impl Store {
         if let Some(binding) = binding {
             self.require_runner_valid(binding, now)?;
         }
+        let enrolled_scope = binding.and_then(|binding|binding.enrolled_scope());
+        if let Some(binding)=binding.filter(|binding|binding.enrolled_scope().is_some()) {
+            self.require_enrolled_production_ready(binding.runner_id(),now)?;
+        }
+        if enrolled_scope.is_none() {
+            let enrolled:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM execution_nodes WHERE id=?1)",
+                [&request.runner_id],|row|row.get(0))?;
+            if enrolled {return Err(Error::Forbidden("enrolled node requires its current Runner credential"));}
+        }
         let projects = principal
             .claim_projects(&request)?
             .map(serde_json::to_string)
@@ -552,11 +1151,35 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let task = tx
-            .query_row(
-                "SELECT id, project_id, objective, expectation, manifest, role_id FROM tasks
+        if release_paused(&tx)? {return Ok(None)}
+        if let Some(binding)=binding.filter(|_|enrolled_scope.is_some()) {
+            project_execution_nodes::record_poll(
+                &tx,&request.runner_id,binding.token_sha256(),&request,now,
+            )?;
+        }
+        use project_execution_nodes::Selection;
+        let selected = {
+            let mut statement=tx.prepare(
+                "SELECT id, project_id, objective, expectation, manifest, role_id,s.workspace_id,s.delivery_project_id FROM tasks
+             LEFT JOIN task_scopes s ON s.task_id=tasks.id
              WHERE status = 'ready' AND role_id IN (SELECT value FROM json_each(?1))
-               AND (?2 IS NULL OR project_id IN (SELECT value FROM json_each(?2)))
+               AND NOT EXISTS (SELECT 1 FROM task_lifecycle_holds h WHERE h.task_id=tasks.id)
+               AND (?2 IS NULL OR project_id IN (SELECT value FROM json_each(?2)) OR (?8 IS NOT NULL AND project_id IS NULL))
+               AND (?8 IS NOT NULL OR NOT EXISTS(SELECT 1 FROM master_case_activity_workers f WHERE f.task_id=tasks.id))
+               AND (?8 IS NULL OR EXISTS (SELECT 1 FROM task_scopes e WHERE e.task_id=tasks.id
+                      AND e.workspace_id=?8 AND ((tasks.project_id IS NULL AND e.delivery_project_id IS NULL AND EXISTS(
+                        SELECT 1 FROM execution_nodes n WHERE n.id=?9 AND n.workspace_id=e.workspace_id AND n.registration_scope='workspace' AND n.state='active'))
+                        OR EXISTS(SELECT 1 FROM enrolled_project_scopes ep
+                        WHERE ep.node_id=?9 AND ep.workspace_id=e.workspace_id AND ep.project_id=e.delivery_project_id
+                          AND ep.legacy_project_id=tasks.project_id))))
+               AND (project_id IS NOT NULL OR role_id <> 'test-leader')
+               AND (project_id IS NOT NULL OR (?7 AND (?2 IS NULL OR ?8 IS NOT NULL) AND EXISTS
+                 (SELECT 1 FROM task_scopes s JOIN workspaces w ON w.id=s.workspace_id AND w.status='active'
+                  JOIN workspace_task_baselines b ON b.task_id=s.task_id AND b.scope_version=s.scope_version
+                  WHERE s.task_id=tasks.id AND b.workspace_id=s.workspace_id AND b.project_id IS s.delivery_project_id AND (s.delivery_project_id IS NULL OR EXISTS
+                    (SELECT 1 FROM workspace_projects p WHERE p.workspace_id=s.workspace_id
+                     AND p.id=s.delivery_project_id AND p.status='active')))))
+               AND NOT EXISTS (SELECT 1 FROM workspace_scope_transfers tr WHERE tr.task_id=tasks.id AND tr.completed_at IS NULL)
                AND (?3 OR NOT EXISTS (SELECT 1 FROM defect_builds WHERE verification_task_id = tasks.id))
                AND (?4 OR NOT EXISTS (SELECT 1 FROM fixture_tool_scopes WHERE task_id = tasks.id))
                AND (?5 OR NOT EXISTS (SELECT 1 FROM seal_regression_members WHERE verification_task_id = tasks.id))
@@ -565,22 +1188,53 @@ impl Store {
                AND NOT EXISTS (SELECT 1 FROM repeat_dispatch_blocks b WHERE b.task_id = tasks.id)
                AND id NOT IN (SELECT id FROM tasks_with_withdrawn_assets WHERE id = tasks.id)
                AND id NOT IN (SELECT id FROM tasks_with_unavailable_catalog_assets WHERE id = tasks.id)
-             ORDER BY id LIMIT 1",
-                params![roles, projects, request.defect_verification, request.manifest_envelope_version.is_some(), request.seal_verification, request.impact_verification],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((task_id, project_id, objective, expectation, manifest, role_id)) = task else {
+             ORDER BY id",
+            )?;
+            let mut rows=statement.query(
+                params![roles, projects, request.defect_verification, request.manifest_envelope_version.is_some(),
+                    request.seal_verification, request.impact_verification, self.workspace_direct_enabled,
+                    enrolled_scope.map(|s|s.0),&request.runner_id],
+            )?;
+            let mut selected=None;
+            while let Some(row)=rows.next()? {
+                let task_id:i64=row.get(0)?;
+                if !shared_case_actions::export_authorized(&tx,task_id,now)? {continue;}
+                let workspace:Option<String>=row.get(6)?;
+                let project:Option<String>=row.get(7)?;
+                let choice=project_execution_nodes::select(&tx,task_id,workspace.as_deref(),project.as_deref(),
+                    enrolled_scope.is_some(),&request.runner_id,now)?;
+                if matches!(choice,Selection::Wait) {continue;}
+                selected=Some((task_id,row.get::<_,Option<String>>(1)?.unwrap_or_default(),row.get(2)?,
+                    row.get(3)?,row.get::<_,String>(4)?,row.get::<_,String>(5)?,choice));
+                break;
+            }
+            selected
+        };
+        let Some((task_id, project_id, objective, expectation, manifest, role_id, selection)) = selected else {
+            tx.commit()?;
             return Ok(None);
+        };
+        let expectation = if role_id == RoleId::Leader.as_str() {
+            plan::claim_input(&tx, task_id, expectation)?
+        } else {
+            expectation
+        };
+        let master_worker = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM master_planning_worker_tasks WHERE task_id=?1)
+                OR EXISTS(SELECT 1 FROM master_case_activity_workers WHERE task_id=?1)",
+            [task_id], |r| r.get::<_,bool>(0),
+        )?;
+        let workspace_execution = if project_id.is_empty() || master_worker {
+            let encoded: String = tx.query_row(
+                "SELECT json_object('workspace_id',b.workspace_id,'project_id',b.project_id,
+                 'scope_version',b.scope_version,'target_build',b.target_build,'target_environment',b.target_environment,
+                 'policy_version',b.policy_version) FROM workspace_task_baselines b
+                 JOIN task_scopes s ON s.task_id=b.task_id AND s.scope_version=b.scope_version WHERE b.task_id=?1",
+                [task_id],|r|r.get(0),
+            )?;
+            Some(serde_json::from_str(&encoded)?)
+        } else {
+            None
         };
         let frozen_manifest: crate::model::Manifest = serde_json::from_str(&manifest)?;
         let review_source = review::claim_source(&tx, task_id)?;
@@ -606,6 +1260,21 @@ impl Store {
                 binding.map(|binding| binding.token_sha256()), credential_expires_at],
         )?;
         let attempt_id = tx.last_insert_rowid();
+        if let Selection::Configured(version,reason)=selection {
+            tx.execute("INSERT INTO project_execution_node_attempts VALUES(?1,?2,?3)",
+                params![attempt_id,version,reason])?;
+        }
+        if let Some(binding) = binding {
+            task_agent_assignment::snapshot(&tx,binding,task_agent_assignment::Assignment {
+                task:task_id,source:"attempt",source_id:attempt_id,generation,role:&role_id,
+            })?;
+        }
+        let runtime_order_resources = if role_id=="test-worker" && binding.is_some() {
+            runtime_authorization::capture_worker(&tx,task_id,attempt_id,generation,&request.runner_id,now)?
+        } else {Vec::new()};
+        let runtime_fixture_tool=if role_id=="test-worker" && binding.is_some() && tool_scope.is_some(){
+            runtime_fixture::capture(&tx,task_id,attempt_id,generation,&request.runner_id)?
+        }else{false};
         let envelope = if request.manifest_envelope_version.is_some() {
             let issued = crate::manifest_contract::Envelope::issue(
                 &project_id,
@@ -628,6 +1297,7 @@ impl Store {
         tx.commit()?;
         Ok(Some(Claim {
             task_id,
+            workspace_execution,
             project_id,
             objective,
             expectation,
@@ -646,6 +1316,8 @@ impl Store {
             seal_context,
             impact_context,
             tool_scope,
+            runtime_order_resources,
+            runtime_fixture_tool,
         }))
     }
 
@@ -655,6 +1327,9 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let attempt = fenced_attempt(&tx, id, &fence)?;
         require_active(&attempt, now, &["claimed", "loaded", "running"])?;
+        if attempt.status == "running" {
+            enrolled_inspector::require_enrolled_attempt_admission(&tx,id,now)?;
+        }
         let credential_expires_at: Option<i64> = tx.query_row(
             "SELECT runner_credential_expires_at FROM attempts WHERE id = ?1",
             [id],
@@ -682,6 +1357,7 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let attempt = fenced_attempt(&tx, id, &report.fence)?;
+        shared_case_actions::require_export_authority(&tx,attempt.task_id,now)?;
         require_active(&attempt, now, &["claimed", "loaded", "running"])?;
         let (serialized, workspace_id, role_id, recorded_provenance, envelope): (String, Option<String>, String, String, Option<String>) = tx.query_row(
             "SELECT manifest, workspace_id, role_id, load_provenance, manifest_envelope FROM attempts WHERE id = ?1",
@@ -787,8 +1463,11 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let attempt = fenced_attempt(&tx, id, &fence)?;
+        shared_case_actions::require_export_authority(&tx,attempt.task_id,now)?;
+        task_lifecycle::ensure_dispatch(&tx,attempt.task_id)?;
         require_active(&attempt, now, &["loaded", "running"])?;
         if attempt.status == "loaded" {
+            enrolled_inspector::require_enrolled_attempt_admission(&tx,id,now)?;
             repeat::require_dispatchable(&tx, attempt.task_id)?;
             seal_regression::require_dispatchable(&tx, attempt.task_id)?;
             transition(&tx, id, attempt.task_id, "running", now)?;
@@ -811,6 +1490,7 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let attempt = fenced_attempt(&tx, id, &report.fence)?;
+        shared_case_actions::require_export_authority(&tx,attempt.task_id,now)?;
         require_active(&attempt, now, &["running"])?;
         if tx.execute(
             "UPDATE attempts SET checkpoint = ?1 WHERE id = ?2 AND checkpoint IS NOT ?1",
@@ -833,13 +1513,16 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let attempt = fenced_attempt(&tx, id, &report.fence)?;
-        require_active(&attempt, now, &["running"])?;
+        shared_case_actions::require_export_authority(&tx,attempt.task_id,now)?;
+        let late = matches!(attempt.status.as_str(),"stop_pending"|"stopped")
+            && task_lifecycle::worker_was_controlled(&tx,attempt.task_id,id)?;
+        if !late { require_active(&attempt, now, &["running"])?; }
         evidence::validate_content(&report.content, &report.digest)?;
         let bytes = report.content.as_bytes();
         // A file published before a failed commit stays invisible to submission until a valid retry registers it.
         evidence::publish(&self.evidence_dir, id, &report.digest, bytes)?;
         let uploaded_at = crate::unix_seconds()?;
-        require_active(&attempt, uploaded_at, &["running"])?;
+        if !late { require_active(&attempt, uploaded_at, &["running"])?; }
         tx.execute(
             "INSERT INTO evidence_uploads (attempt_id, digest, size_bytes, uploaded_at)
              VALUES (?1, ?2, ?3, ?4) ON CONFLICT (attempt_id, digest) DO NOTHING",
@@ -863,6 +1546,7 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let attempt = fenced_attempt(&tx, id, &report.fence)?;
+        shared_case_actions::require_export_authority(&tx,attempt.task_id,now)?;
         if attempt.status == "submitted" {
             if attempt.outcome.as_deref() != Some(outcome)
                 || attempt.evidence.as_deref() != Some(evidence.as_str())
@@ -871,8 +1555,16 @@ impl Store {
             }
             return get_task(&tx, attempt.task_id);
         }
-        require_active(&attempt, now, &["running"])?;
-        review::check_auditor_submission(&tx, attempt.task_id, &report.evidence)?;
+        let late = matches!(attempt.status.as_str(),"stop_pending"|"stopped")
+            && task_lifecycle::worker_was_controlled(&tx,attempt.task_id,id)?;
+        if !late {
+            require_active(&attempt, now, &["running"])?;
+            if report.outcome != Outcome::Inconclusive || !report.evidence.is_empty()
+                || !master_auto_review::is_auditor(&tx,attempt.task_id)?
+            {
+                review::check_auditor_submission(&tx, attempt.task_id, &report.evidence)?;
+            }
+        }
         for item in &report.evidence {
             let size: i64 = tx
                 .query_row(
@@ -889,6 +1581,12 @@ impl Store {
             evidence::verify(&self.evidence_dir, id, item, size)?;
         }
         let now = crate::unix_seconds()?;
+        if late {
+            task_lifecycle::record_worker_late(&tx,attempt.task_id,id,outcome,&evidence,now)?;
+            tx.commit()?;
+            // A successful terminal response would cause old Runners to discard their independent exit proof.
+            return Err(Error::Conflict("旧执行结果已保留，当前任务未推进"));
+        }
         require_active(&attempt, now, &["running"])?;
         tx.execute(
             "UPDATE attempts SET evidence = ?1, outcome = ?2 WHERE id = ?3",
@@ -899,6 +1597,14 @@ impl Store {
             params![outcome, attempt.task_id],
         )?;
         transition(&tx, id, attempt.task_id, "submitted", now)?;
+        plan::capture_automatic_proposal(
+            &tx,
+            &self.evidence_dir,
+            attempt.task_id,
+            id,
+            &report.evidence,
+            now,
+        )?;
         asset_tasks::capture_candidate(
             &tx,
             &self.evidence_dir,
@@ -935,6 +1641,8 @@ impl Store {
             &report.evidence,
             now,
         )?;
+        master_auto_review::on_submission(&tx,&self.evidence_dir,attempt.task_id,id,now)?;
+        master_case_planning::settle(&tx,&self.evidence_dir,attempt.task_id,now)?;
         let task = get_task(&tx, attempt.task_id)?;
         tx.commit()?;
         Ok(task)
@@ -1035,7 +1743,7 @@ fn valid_asset(asset: &Asset) -> bool {
 fn read_task(row: &Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
         id: row.get(0)?,
-        project_id: row.get(1)?,
+        project_id: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
         objective: row.get(2)?,
         status: row.get(3)?,
         created_at: row.get(4)?,
@@ -1165,4 +1873,14 @@ fn require_active(attempt: &Attempt, now: i64, statuses: &[&str]) -> Result<(), 
         ));
     }
     Ok(())
+}
+
+
+fn public_id(db:&rusqlite::Connection,kind:&str,id:i64)->rusqlite::Result<String>{
+    db.query_row("SELECT public_id FROM master_public_ids WHERE kind=?1 AND local_id=?2",rusqlite::params![kind,id],|r|r.get(0))
+}
+
+fn release_paused(db:&rusqlite::Connection)->Result<bool,Error>{
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='release_gate')",[],|r|r.get::<_,bool>(0))?{return Ok(false)}
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM release_gate WHERE operation IS NOT NULL)",[],|r|r.get(0))?)
 }

@@ -48,9 +48,47 @@ pub(crate) struct Progress {
     pub(crate) state: &'static str,
     pub(crate) can_archive: bool,
     pub(crate) returnable_review_ids: Vec<i64>,
+    pub(crate) blockers: Vec<AcceptanceBlocker>,
+    pub(crate) defect_progress: Vec<DefectProgress>,
     pub(crate) items: Vec<ItemProgress>,
     pub(crate) report_digest: Option<String>,
     pub(crate) document: Option<Value>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct AcceptanceBlocker {
+    pub(crate) item_key: String,
+    pub(crate) task_id: i64,
+    pub(crate) review_id: Option<i64>,
+    pub(crate) code: &'static str,
+    pub(crate) defect_id: Option<i64>,
+    pub(crate) status: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct DefectProgress {
+    pub(crate) item_key: String,
+    pub(crate) defect_id: i64,
+    pub(crate) external_id: String,
+    pub(crate) source_task_id: i64,
+    pub(crate) status: String,
+    pub(crate) fix_verification: Option<FixVerification>,
+    pub(crate) fix_impact: Option<FixImpact>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct FixVerification {
+    pub(crate) build_id: i64,
+    pub(crate) target_build_id: String,
+    pub(crate) task_id: i64,
+    pub(crate) attempt_id: Option<i64>,
+    pub(crate) outcome: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct FixImpact {
+    pub(crate) state: String,
+    pub(crate) assessment_build_id: Option<i64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -67,6 +105,7 @@ pub(crate) fn routes() -> Router<SharedStore> {
     Router::new()
         .route("/v1/tasks/{id}/group-delivery", get(progress))
         .route("/v1/tasks/{id}/group-delivery/decision", post(decide))
+        .route("/v1/workbench/workspace-tasks/{id}/group-acceptance", get(workbench_preview).post(workbench_decide))
 }
 
 async fn progress(
@@ -98,4 +137,25 @@ async fn decide(
     })
     .await
     .map(Json)
+}
+
+
+async fn workbench_preview(
+    State(store):State<SharedStore>, Path(task):Path<i64>, headers:HeaderMap,
+) -> Result<Json<Value>,Error> {
+    let token=human_api::bearer(&headers)?;
+    stored(store,move |db,now| {
+        let principal=db.authenticate_workspace(&token)?;
+        db.workspace_demand_preview(task,&principal,now)
+    }).await.map(Json)
+}
+
+async fn workbench_decide(
+    State(store):State<SharedStore>, Path(task):Path<i64>, headers:HeaderMap, Json(decision):Json<Decision>,
+) -> Result<Json<Progress>,Error> {
+    let token=human_api::bearer(&headers)?;
+    stored(store,move |db,now| {
+        let principal=db.authenticate_workspace(&token)?;
+        db.workspace_demand_decide(task,&decision,now,&principal)
+    }).await.map(Json)
 }

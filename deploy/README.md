@@ -1,8 +1,13 @@
-# 单机 Docker 部署
+# 部署入口
+
+- Windows 本地打包、执行机安装包及 8791 发布见 [Windows 本地发布](./windows-release/README.md)。Runner 与 Inspector 随同一候选出包，执行机安装包通过独立脚本生成。
+- Linux 协调端和可选钉钉适配器沿用下方 Docker Compose 流程。
+
+## 单机 Docker 部署
 
 目标环境为 Linux Docker Engine 和 Compose v2。Compose 启动一个 Rust 协调服务。可选 `dingtalk` profile 增加同机 Node Stream 适配容器。两个服务均无宿主机端口映射。协调服务只加入内部 `control` 网络，钉钉适配器还通过 `stream-egress` 主动发起外部 Stream 连接。[Compose 网络说明](https://docs.docker.com/reference/compose-file/networks/)
 
-## 配置和启动
+### 配置和启动
 
 在仓库根目录运行。将 `deploy/.env.example` 复制为本地 `deploy/.env`，限制文件访问权限，配置互不相同的入口和 Inspector 令牌，以及各 Runner 的节点绑定。启用钉钉时再配置其应用凭据和 [会话授权绑定](../adapters/dingtalk/README.md)。本地 `.env` 由 Git 和构建上下文排除。也可由有权的部署环境直接注入这些变量。`config --quiet` 仅检查配置，避免把展开的凭据输出到终端。
 
@@ -22,7 +27,7 @@ docker compose --env-file deploy/.env -f deploy/compose.yaml --profile dingtalk 
 
 Compose 显式选择协调服务的 `private-network` 监听范围。钉钉适配器以精确 origin `http://coordinator:8787` 走内网，并继续携带入口令牌。直接运行 Node 进程时仍默认走回环地址。此部署面向受控同机网络，远程 Runner 和 MCP 的连接另行接入获授权的私网或 TLS 入口。
 
-## 持久化与核验
+### 持久化与核验
 
 私网运行时，Runner 根据配置的项目、角色和凭据摘要领取。绑定的可选 `expires_at` 使用 Unix 秒。启用 `COORDINATOR_RUNNER_ADMIN_TOKEN` 可撤销确切的凭据。此令牌及用于登记项目成员的 `COORDINATOR_HUMAN_ADMIN_TOKEN` 需要分别注入。默认工作台仍只允许本机回环。
 

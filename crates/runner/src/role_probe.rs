@@ -244,6 +244,10 @@ fn fixture_manifest(
     }
     let digest = sha256(&serde_json::to_vec(&assets)?);
     Ok(Claim {
+        runtime_order_resources: Vec::new(),
+        runtime_fixture_tool:false,
+        tool_scope:None,
+        workspace_execution: None,
         task_id: id,
         project_id: "synthetic-role-discovery".into(),
         objective: String::new(),

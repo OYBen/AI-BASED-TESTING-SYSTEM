@@ -4,6 +4,7 @@ from ctypes import wintypes
 parser = argparse.ArgumentParser(description='Verify a Windows Inspector using only controlled local observer processes')
 parser.add_argument('--evidence', type=pathlib.Path, help='Optional JSON receipt of observed case outcomes')
 parser.add_argument('--binaries', type=pathlib.Path, help='Directory containing a stable copy of the Windows executables')
+parser.add_argument('--workspace-transfer', action='store_true', help='Also verify direct Workspace transfer with a real Inspector stop')
 options = parser.parse_args()
 if os.name != 'nt':
     parser.error('Windows Job Object testing requires Windows')
@@ -91,6 +92,11 @@ with tempfile.TemporaryDirectory(prefix='abts-inspector-proof-', ignore_cleanup_
     env['COORDINATOR_RUNNER_AUTH_MODE'] = 'local-fixture'
     env['COORDINATOR_HUMAN_AUTH_MODE'] = 'local-fixture'
     env['COORDINATOR_HUMAN_ADMIN_TOKEN'] = admin_secret
+    workspace_admin = secrets.token_hex(24)
+    workspace_operator = secrets.token_hex(24)
+    if options.workspace_transfer:
+        env['COORDINATOR_ENABLE_WORKSPACE_DIRECT'] = '1'
+        env['COORDINATOR_WORKSPACE_AUTH_ADMIN_TOKEN'] = workspace_admin
     sample = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Refund)
     threading.Thread(target=sample.serve_forever, daemon=True).start()
     env['REFUND_SAMPLE_ORIGIN'] = f'http://127.0.0.1:{sample.server_port}'
@@ -130,6 +136,61 @@ with tempfile.TemporaryDirectory(prefix='abts-inspector-proof-', ignore_cleanup_
         return (id, attempt, runner, handles)
     coordinator = boot()
     try:
+        if options.workspace_transfer:
+            ws, project = 'physical-workspace', 'physical-iteration'
+            api('workspace-admin/legacy-mappings', dict(workspace_id=ws, organization_id='local-fixture',
+                project_id=project, legacy_project_id='physical-local-mapping', delivery_type='iteration'), token=workspace_admin)
+            name = 'physical-workspace-operator'
+
+            def enroll(**enrollment):
+                api('workspace-auth/local-enrollment', dict(reason='Physical stop transfer test', enrollment=enrollment),
+                    token=workspace_admin)
+
+            enroll(operation='principal', principal_id=name, kind='person')
+            subject = dict(channel='workbench', issuer='local-fixture', tenant='local-fixture', subject=name)
+            enroll(operation='identity', principal_id=name, **subject)
+            enroll(operation='token', **subject, token_sha256=sha(workspace_operator.encode()), audience='abts-workbench-local',
+                expires_at=int(time.time()) + 3600)
+            for action, project_id, kind, object_id in [
+                ('task.create', None, 'workspace', ws), ('task.read', None, 'task', '*'),
+                ('task.release', None, 'task', '*'), ('task.transfer_out', None, 'task', '*'),
+                ('task.transfer_in', project, 'project', project), ('task.read', project, 'task', '*'),
+                ('task.release', project, 'task', '*'),
+            ]:
+                enroll(operation='permission', principal_id=name, workspace_id=ws, project_id=project_id,
+                    action=action, object_kind=kind, object_id=object_id)
+            marker, script, data = observer(tmp, 'workspace-physical-transfer')
+            (assets / sha(data)).write_bytes(data)
+            items = [dict(id='refund-web-observer', version='1', digest=sha(data))]
+            order = dict(scenario='normal', refund_id='RF-DEMO-001', order_id='ORD-DEMO-001', amount_minor=1999, currency='CNY', status='settled')
+            hotfix = api('tasks', dict(workspace_id=ws, project_id=None, external_id='physical-hotfix',
+                objective='Local Workspace hotfix transfer', role_id='test-worker'), token=workspace_operator)
+            task_id = hotfix['id']
+            closure = f'workbench/workspace-tasks/{task_id}'
+            base = dict(target_environment='local-synthetic', expectation=wire(order).decode(),
+                        manifest=dict(digest=sha(wire(items)), assets=items))
+            api(closure + '/release', dict(**base, expected_scope_version=1, target_build='6.3.2'), token=workspace_operator)
+            runner = subprocess.Popen([bin / 'runner.exe', 'refund-once'], cwd=tmp,
+                env=dict(env, REFUND_WEB_OBSERVER=str(script)), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            handles = observe_processes(marker)
+            transfer_path = f'tasks/{task_id}/scope-transfers'
+            pending = api(transfer_path, dict(expected_scope_version=1, target_project_id=project,
+                request_key='physical-transfer', reason='Join selected local iteration'), token=workspace_operator)
+            confirm_exited(handles)
+            wait_for(lambda: api(f'tasks/{task_id}', token=workspace_operator)['status'] == 'stopped')
+            runner.communicate(timeout=10)
+            api(transfer_path + '/complete', dict(expected_scope_version=1, request_key='physical-transfer',
+                reconciliation_reference='owned fixture processes stopped; no external effect'), token=workspace_operator)
+            moved = api(f'tasks/{task_id}', token=workspace_operator)
+            assert (moved['id'], moved['project_id'], moved['scope_version'], moved['status']) == (task_id, project, 2, 'received')
+            api(closure + '/release', dict(**base, expected_scope_version=2, target_build='6.4-RC1'), token=workspace_operator)
+            next_claim = api('claims', dict(runner_id=env['RUNNER_ID']), token=runner_secret)
+            assert next_claim['task_id'] == task_id and next_claim['generation'] > pending['generation']
+            api(f"attempts/{next_claim['attempt_id']}/load-failed", dict(runner_id=env['RUNNER_ID'],
+                generation=next_claim['generation'], reason='Test closes the new claim after fencing proof'), token=runner_secret)
+            passed('workspace_hotfix_transfer', 'Workspace hotfix transferred after both real owned processes exited',
+                task_id=task_id, first_attempt=pending['attempt_id'], first_generation=pending['generation'],
+                next_generation=next_claim['generation'], scope_version=moved['scope_version'])
         id, attempt, runner, handles = task('coordinator-stop')
         api(f'tasks/{id}/revoke', dict(attempt_id=attempt))
         confirm_exited(handles)

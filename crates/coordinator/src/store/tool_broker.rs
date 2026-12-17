@@ -167,9 +167,12 @@ impl Store {
         now: i64,
         actor: &HumanActor,
     ) -> Result<Approval, Error> {
-        if !valid_digest(&input.parameter_digest)
-            || !(now + 1..=now + 600).contains(&input.expires_at)
-        {
+        self.approve_tool_operation_with_key(task,key,input,now,actor,None)
+    }
+
+    pub(super) fn approve_tool_operation_with_key(&mut self,task:i64,key:&str,input:&ApprovalInput,
+         now:i64,actor:&HumanActor,decision_key:Option<&str>)->Result<Approval,Error> {
+        if !valid_digest(&input.parameter_digest) {
             return Err(Error::BadRequest(
                 "approval requires a parameter digest and a live expiry within 10 minutes",
             ));
@@ -185,6 +188,29 @@ impl Store {
             return Err(Error::Conflict(
                 "tool approval is bound to a different operation generation or parameters",
             ));
+        }
+        let bridge:Option<(i64,i64,Option<i64>)>=tx.query_row("SELECT request_id,expires_at,approval_id
+            FROM runtime_fixture_links WHERE task_id=?1 AND operation_id=?2 AND attempt_id=?3 AND generation=?4",
+            params![task,key,input.attempt_id,input.generation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        if decision_key.is_some() && bridge.is_none(){return Err(Error::NotFound)}
+        if let Some((_,deadline,Some(id)))=bridge {
+            let (choice,approval)=tx.query_row("SELECT decision,id,expires_at,consumed_at FROM tool_approvals WHERE id=?1",[id],
+                |r|Ok((r.get::<_,String>(0)?,Approval{approval_id:r.get(1)?,expires_at:r.get(2)?,consumed_at:r.get(3)?})))?;
+            if choice!=input.decision.as_str(){return Err(Error::Conflict("a different decision already won"))}
+            if decision_key.is_some() && deadline!=input.expires_at{return Err(Error::Conflict("fixture decision expiry differs"))}
+            return Ok(approval)
+        }
+        if !(now+1..=now+600).contains(&input.expires_at) ||
+            bridge.is_some_and(|(_,deadline,_)|input.expires_at>deadline || actor.credential_id().is_none()) {
+            return Err(Error::Conflict("approval or controlled request has expired or lacks its original authority"));
+        }
+        if bridge.is_some(){
+            super::human::bound_tool_controller(&tx,actor.actor_id(),actor.credential_id().ok_or(Error::NotFound)?,task)?;
+            let same_scope:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM attempt_delivery_scopes f
+                JOIN task_scopes s ON s.task_id=?2 AND s.workspace_id=f.workspace_id
+                  AND s.delivery_project_id IS f.project_id AND s.scope_version=f.scope_version
+                WHERE f.attempt_id=?1)",params![input.attempt_id,task],|r|r.get(0))?;
+            if !same_scope{return Err(Error::Conflict("fixture execution scope changed"))}
         }
         let previous = tx.query_row("SELECT id, expires_at, consumed_at FROM tool_approvals
             WHERE task_id = ?1 AND operation_id = ?2 AND attempt_id = ?3 AND generation = ?4 AND actor_id = ?5
@@ -214,6 +240,10 @@ impl Store {
             params![task, key, op.attempt_id, op.generation, op.parameter_digest, actor.actor_id(),
                 input.decision.as_str(), input.expires_at])?;
         let approval_id = tx.last_insert_rowid();
+        if let Some((request,_,_))=bridge {
+            tx.execute("UPDATE runtime_fixture_links SET approval_id=?2,credential_id=?3,decision_key=?4
+                WHERE request_id=?1 AND approval_id IS NULL",params![request,approval_id,actor.credential_id(),decision_key])?;
+        }
         let kind = if input.decision.as_str() == "deny" {
             "tool_operation_denied"
         } else {
@@ -254,6 +284,21 @@ impl Store {
         }
         if op.state != "pending_approval" {
             return Ok(op);
+        }
+        let bridge:Option<(Option<i64>,Option<i64>,i64)>=tx.query_row("SELECT approval_id,credential_id,expires_at
+            FROM runtime_fixture_links WHERE task_id=?1 AND operation_id=?2 AND attempt_id=?3 AND generation=?4",
+            params![op.task_id,key,attempt_id,op.generation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        if let Some((approval,credential,deadline))=bridge {
+            if approval!=Some(input.approval_id) || deadline<=now {
+                return Err(Error::Conflict("controlled tool approval is no longer valid"));
+            }
+            let actor:String=tx.query_row("SELECT actor_id FROM tool_approvals WHERE id=?1",[input.approval_id],|r|r.get(0))?;
+            super::human::bound_tool_controller(&tx,&actor,credential.ok_or(Error::NotFound)?,op.task_id)?;
+            let same_scope:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM attempt_delivery_scopes f
+                JOIN task_scopes s ON s.task_id=?2 AND s.workspace_id=f.workspace_id
+                   AND s.delivery_project_id IS f.project_id AND s.scope_version=f.scope_version
+                WHERE f.attempt_id=?1)",params![attempt_id,op.task_id],|r|r.get(0))?;
+            if !same_scope{return Err(Error::Conflict("fixture execution scope changed"))}
         }
         let consumed = tx.execute(
             "UPDATE tool_approvals SET consumed_at = ?1 WHERE id = ?2 AND task_id = ?3

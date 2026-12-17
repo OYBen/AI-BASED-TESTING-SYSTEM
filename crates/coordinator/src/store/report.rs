@@ -77,11 +77,15 @@ pub(super) fn identity(draft: &Value) -> Result<String, Error> {
 }
 
 pub(super) fn draft(db: &Connection, review: &Review) -> Result<Value, Error> {
-    let auditor_id = review
-        .auditor_attempt_id
-        .ok_or_else(|| Error::Internal("approved review is missing an auditor attempt".into()))?;
+    if review.auditor_attempt_id.is_none() {
+        return Err(Error::Internal("approved review is missing an auditor attempt".into()));
+    }
+    draft_with_optional_auditor(db,review)
+}
+
+pub(super) fn draft_with_optional_auditor(db: &Connection, review: &Review) -> Result<Value, Error> {
     let worker = execution_snapshot(db, review.source_attempt_id)?;
-    let auditor = execution_snapshot(db, auditor_id)?;
+    let auditor = review.auditor_attempt_id.map(|id|execution_snapshot(db,id)).transpose()?;
     let (source, source_external_id): (String, String) = db.query_row(
         "WITH RECURSIVE
          links(child_id, parent_id) AS (
@@ -98,14 +102,17 @@ pub(super) fn draft(db: &Connection, review: &Review) -> Result<Value, Error> {
     )?;
     let reviewer: Option<String> = db
         .query_row(
-            "SELECT h.actor_id FROM human_action_audit h JOIN events e ON e.id = h.event_id
+            "SELECT h.actor_id FROM (
+              SELECT event_id,task_id,actor_id,action FROM human_action_audit
+              UNION ALL SELECT event_id,task_id,actor_id,action FROM workspace_task_decisions
+            ) h JOIN events e ON e.id = h.event_id
          WHERE h.task_id = ?1 AND e.attempt_id = ?2 AND h.action = 'review_decision'
          ORDER BY h.event_id DESC LIMIT 1",
             params![review.source_task_id, review.source_attempt_id],
             |row| row.get(0),
         )
         .optional()?;
-    Ok(json!({
+    let mut document = json!({
         "schema_version": 1,
         "report_id": review.id,
         "project_id": review.project_id,
@@ -119,7 +126,23 @@ pub(super) fn draft(db: &Connection, review: &Review) -> Result<Value, Error> {
         "review_note": review.review_note,
         "reviewer_id": reviewer,
         "reviewed_at": review.reviewed_at,
-    }))
+    });
+    let scope: Option<(String, Option<String>, i64, String, String, Option<i64>)> = db.query_row(
+        "SELECT b.workspace_id,b.project_id,b.scope_version,b.target_build,b.target_environment,b.policy_version
+         FROM workspace_task_baselines b JOIN attempt_delivery_scopes s
+           ON s.scope_version=b.scope_version
+         JOIN attempts a ON a.id=s.attempt_id AND a.task_id=b.task_id WHERE a.id=?1",
+        [review.source_attempt_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?))
+    ).optional()?;
+    if let Some((workspace, project, version, build, environment, policy)) = scope {
+        document["workspace_id"] = json!(workspace);
+        document["project_id"] = json!(project);
+        document["scope_version"] = json!(version);
+        document["target_build_id"] = json!(build);
+        document["target_environment"] = json!(environment);
+        document["policy_version"] = json!(policy);
+    }
+    Ok(document)
 }
 
 pub(super) fn archive(
@@ -129,6 +152,7 @@ pub(super) fn archive(
     report_identity: &str,
     now: i64,
 ) -> Result<(), Error> {
+    super::task_lifecycle::ensure_dispatch(tx,review.source_task_id)?;
     tx.execute(
         "INSERT INTO events (task_id, attempt_id, kind, at) VALUES (?1, ?2, 'report_ready', ?3)",
         params![review.source_task_id, review.source_attempt_id, now],
@@ -155,6 +179,7 @@ pub(super) fn archive(
             serde_json::to_string(&document)?
         ],
     )?;
+    super::master_notifications::enqueue_archive(tx,review.source_task_id,now)?;
     Ok(())
 }
 

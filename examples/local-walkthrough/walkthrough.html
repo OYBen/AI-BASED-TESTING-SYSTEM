@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>合成退款演练</title>
+  <style>
+    :root{color-scheme:light;font:16px/1.6 "Microsoft YaHei",system-ui;color:#183731;background:#f3f7f5}
+    body{margin:0}main{max-width:760px;margin:6vh auto;padding:0 20px 38px}
+    h1{font-size:clamp(1.55rem,5vw,2.3rem);line-height:1.2;margin:0 0 12px}
+    h2{font-size:1.03rem;margin:0 0 3px}p{margin:4px 0 10px}ol{padding-left:1.5rem}
+    ol>li,section{padding:15px 18px;background:white;border:1px solid #cddcd5;border-radius:10px;margin:10px 0}
+    button,a.action{font:inherit;border:0;border-radius:6px;padding:7px 12px;background:#17614f;color:white;text-decoration:none;display:inline-block;cursor:pointer}
+    button:disabled{background:#e7eeea;color:#50645c;cursor:default}
+    :focus-visible{outline:2px solid #155eaa;outline-offset:3px}
+    input{font:inherit;box-sizing:border-box;max-width:100%;width:35ch;padding:7px;border:1px solid #8fa99a;border-radius:6px}
+    .muted{color:#476257}.attention{color:#8c4725}
+    #status{min-height:1.6em;margin:16px 0 5px}
+    #branches{margin:8px 0 10px;padding-left:1.2rem}
+    .actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px}
+    [hidden]{display:none!important}
+  </style>
+</head>
+<body>
+<main>
+  <h1>合成退款演练</h1>
+  <p class="muted">按条目放行：B 先执行和复核，A 补齐依据后再执行。最后请在工作台人工验收整单。</p>
+  <p id="status" role="status">正在读回本机状态。</p>
+  <button id="readback" type="button">刷新状态</button>
+  <ol>
+    <li>
+      <h2>发起合成需求</h2>
+      <p>创建需求，记录目标澄清，并生成包含 A、B 的下一版计划。</p>
+      <button type="button" data-step="0" disabled>发起合成测试</button>
+    </li>
+    <li>
+      <h2>采纳计划，执行并复核 B</h2>
+      <p>B 使用 Chromium 和 HTTP API 采证，Auditor 在独立工作区复核。当时 A 仍在等待。</p>
+      <button type="button" data-step="1" disabled>采纳并执行 B</button>
+    </li>
+    <li>
+      <h2>核对并放行 A</h2>
+      <p>先核对上一版答复被拒，再确认现版依据。服务器会验证同一放行申请重送仍关联同一个任务。</p>
+      <button type="button" data-step="2" disabled>核对并放行 A</button>
+    </li>
+    <li>
+      <h2>执行并复核 A</h2>
+      <p>A 的执行证据通过独立复核后，整单报告进入人工待验收。</p>
+      <button type="button" data-step="3" disabled>执行并复核 A</button>
+    </li>
+  </ol>
+  <section id="progress" hidden>
+    <h2>协调端记录</h2>
+    <p id="identity"></p>
+    <ul id="branches"></ul>
+    <p id="checks"></p>
+  </section>
+  <section id="handoff" hidden>
+    <h2>在工作台确认验收</h2>
+    <p>工作台链接已带入本次需求编号。复制本页为此会话生成的项目验收凭据，在工作台粘贴并打开任务，再选择「审核与验收」和「预览需求报告」。归档由你确认。</p>
+    <div class="actions">
+      <input id="credential" type="password" readonly aria-label="本次演练项目验收凭据">
+      <button id="copy" type="button">复制凭据</button>
+      <a class="action" id="workbench" target="_blank" rel="noopener">打开工作台</a>
+    </div>
+  </section>
+</main>
+<script>
+  const select = id => document.getElementById(id);
+  const steps = [...document.querySelectorAll('[data-step]')];
+  const originalLabels = steps.map(button => button.textContent);
+  const waitingLabel = {waiting:'等待验收依据',approved:'独立复核通过',in_progress:'执行待完成',
+    awaiting_review:'待审核', rework_requested:'待返工', proof_unavailable:'证据待查'};
+  let pending = null;
+  let timer;
+  let epoch = 0;
+
+  function status(text, attention = false) {
+    select('status').textContent = text;
+    select('status').className = attention ? 'attention' : '';
+  }
+
+  function request(path, method = 'GET') {
+    return fetch(path, { method, headers: { 'x-walkthrough': '1' }, signal: AbortSignal.timeout(9000) });
+  }
+
+  function display(value) {
+    const idle = value.phase === 'ready' && pending === null;
+    for (const [index, button] of steps.entries()) {
+      button.disabled = !idle || value.stage !== index;
+      button.textContent = index < value.stage ? '已完成' : originalLabels[index];
+    }
+    select('progress').hidden = !value.id;
+    select('identity').textContent = value.id ?
+      '需求 #' + value.id + (value.planVersion ? ' · 计划第 ' + value.planVersion + ' 版' : '') : '';
+    select('branches').replaceChildren(...value.branches.map(item => {
+      const row = document.createElement('li');
+      const state = item.item_key === 'A' && value.stage === 3 ? '已放行，等待执行' :
+        waitingLabel[item.state] || '状态待核对';
+      row.textContent = item.item_key + ' · 任务 #' + item.current_task_id + ' · ' + state;
+      return row;
+    }));
+    select('checks').textContent = [
+      value.checks.oldBasisRejected && '上一版依据已拒绝',
+      value.checks.oneRelease && '相同放行申请仍关联同一任务',
+    ].filter(Boolean).join(' · ');
+    select('handoff').hidden = !value.workbench;
+    if (value.workbench) {
+      select('workbench').href = value.workbench;
+      select('credential').value = value.credential;
+    } else {
+      select('workbench').removeAttribute('href');
+      select('credential').value = '';
+    }
+    if (value.phase === 'readback') status(value.notice, true);
+    else if (value.group === 'done') status('协调端已确认本需求报告归档。');
+    else if (value.workbench) status('两条分支均已独立复核，等待人工验收。');
+    else if (value.phase === 'running') status('步骤正在执行，页面将自动读回结果。');
+    else if (value.phase === 'complete') status('执行已完成，正在核对工作台可用状态。');
+    else if (pending !== null) status('尚未收到本步骤的回执，页面只读回状态。', true);
+    else if (value.stage === 2) status('B 已完成独立复核，A 仍等待依据。');
+    else if (value.stage === 3) status('现版依据已放行 A，等待 A 执行。');
+    else status(value.stage === 1 ? '已取得包含 A、B 的计划。' : '本机已就绪。');
+  }
+
+  async function readState(cycle, attemptsLeft = 7) {
+    try {
+      const response = await request('/state');
+      if (!response.ok) throw new Error('read failed');
+      const value = await response.json();
+      if (cycle !== epoch) return;
+      if (pending !== null && (value.stage > pending || value.phase === 'readback')) pending = null;
+      display(value);
+      if (value.group === 'awaiting_acceptance') {
+        timer = setTimeout(() => readState(cycle), 2500);
+      } else if (value.phase === 'running' || (value.phase === 'complete' && !value.workbench) ||
+          (pending !== null && attemptsLeft > 0)) {
+        timer = setTimeout(() => readState(cycle, attemptsLeft - 1), 800);
+      }
+    } catch {
+      if (cycle !== epoch) return;
+      status('暂未读到协调端状态。页面会自动刷新，所选步骤保持锁定。', true);
+      if (attemptsLeft > 0) timer = setTimeout(() => readState(cycle, attemptsLeft - 1), 800);
+    }
+  }
+
+  function refresh() {
+    clearTimeout(timer);
+    return readState(++epoch);
+  }
+  select('readback').onclick = refresh;
+  select('copy').onclick = async () => {
+    const credential = select('credential');
+    try {
+      await navigator.clipboard.writeText(credential.value);
+      status('已复制本次演练的项目验收凭据。');
+    } catch {
+      credential.type = 'text';
+      credential.select();
+      status('请复制选中的项目验收凭据。');
+    }
+  };
+  steps.forEach((button, index) => {
+    button.onclick = async () => {
+      if (pending !== null || button.disabled) return;
+      pending = index;
+      steps.forEach(item => { item.disabled = true; });
+      status('已提交操作，正在读回状态。');
+      request('/step/' + index, 'POST').then(() => refresh(), () => refresh());
+      await refresh();
+    };
+  });
+  refresh();
+</script>
+</body>
+</html>

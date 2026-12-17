@@ -3,8 +3,12 @@ name = "coordinator"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+access-recovery = []
+
 [dependencies]
 axum = "0.8"
+ring = "0.17"
 rmcp = { version = "=3.12.0", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -12,7 +16,14 @@ serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
 
-[dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
+
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+

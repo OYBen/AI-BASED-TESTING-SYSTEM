@@ -40,6 +40,42 @@ pub(crate) enum Action {
     },
 }
 
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ControlDutyAction {
+    Pause,
+    TakeOver,
+    HandBack,
+}
+
+impl ControlDutyAction {
+    pub(crate) fn action_key(self) -> &'static str {
+        match self {
+            Self::Pause => "workspace.control.pause",
+            Self::TakeOver => "workspace.control.take_over",
+            Self::HandBack => "workspace.control.hand_back",
+        }
+    }
+
+    pub(crate) fn target_mode(self) -> &'static str {
+        match self {
+            Self::Pause => "paused",
+            Self::TakeOver => "manual",
+            Self::HandBack => "automation",
+        }
+    }
+}
+
+impl Action {
+    pub(crate) fn duty_action(&self) -> ControlDutyAction {
+        match self {
+            Self::Pause { .. } => ControlDutyAction::Pause,
+            Self::TakeOver { .. } => ControlDutyAction::TakeOver,
+            Self::HandBack { .. } => ControlDutyAction::HandBack,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Recovery {

@@ -25,6 +25,10 @@ mod tests;
 
 pub(crate) const INTERNAL_SOURCE: &str = "mcp-synthetic";
 
+#[path = "workspace_mcp_api.rs"]
+mod workspace_mcp_api;
+pub(crate) use workspace_mcp_api::workspace_routes;
+
 #[derive(Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 #[serde(rename_all = "snake_case")]
@@ -95,6 +99,7 @@ impl SyntheticTools {
             role_id: RoleId::Worker,
         };
         let (task, created) = stored(Arc::clone(&self.store), move |db, now| {
+            db.legacy_synthetic_mcp_allowed()?;
             db.intake(intake, now)
         })
         .await
@@ -114,6 +119,7 @@ impl SyntheticTools {
         }
         let project_id = Arc::clone(&self.project_id);
         let task = stored(Arc::clone(&self.store), move |db, _| {
+            db.legacy_synthetic_mcp_allowed()?;
             db.get_mcp_synthetic_task(request.task_id, &project_id)
         })
         .await
@@ -140,6 +146,7 @@ fn tool_error(error: Error) -> ErrorData {
         Error::Conflict(message) | Error::BadRequest(message) => {
             ErrorData::invalid_params(message, None)
         }
+        Error::Unavailable(_) => ErrorData::internal_error("service unavailable", None),
         Error::Internal(details) => {
             eprintln!("MCP coordination error: {details}");
             ErrorData::internal_error("coordinator error", None)

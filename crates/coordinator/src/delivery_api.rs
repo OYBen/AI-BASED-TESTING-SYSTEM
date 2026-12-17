@@ -5,6 +5,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     middleware,
+    response::IntoResponse,
     routing::{get, post},
 };
 use serde::Deserialize;
@@ -18,7 +19,63 @@ use crate::{
 };
 
 pub(crate) fn human_routes() -> Router<SharedStore> {
-    Router::new().route("/v1/deliveries/{id}/request-retry", post(request_retry))
+    Router::new()
+        .route("/v1/workbench/outbox/{id}/deliveries", post(enqueue_authorized_report))
+        .route("/v1/workbench/scoped-deliveries/{id}/retry-preview", get(preview_report_retry))
+        .route("/v1/deliveries/{id}/request-retry", post(request_retry))
+        .route(
+            "/v1/deliveries/{id}/record-reconciliation",
+            post(record_reconciliation),
+        )
+}
+
+async fn enqueue_authorized_report(
+    State(store): State<SharedStore>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Json(request): Json<Enqueue>,
+) -> Result<(StatusCode, Json<Delivery>), Error> {
+    let token = human_api::bearer(&headers)?;
+    let delivery = stored(store, move |db, now| {
+        let principal = db.authenticate_workspace(&token)?;
+        db.schedule_authorized_report_delivery(id, request, &principal, now)
+    }).await?;
+    Ok((StatusCode::CREATED, Json(delivery)))
+}
+
+async fn preview_report_retry(
+    State(store): State<SharedStore>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Error> {
+    let token = human_api::bearer(&headers)?;
+    let preview = stored(store, move |db, now| {
+        let principal = db.authenticate_workspace(&token)?;
+        db.authorized_report_retry_preview(id, &principal, now)
+    }).await?;
+    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(preview)))
+}
+
+async fn record_reconciliation(
+    State(store): State<SharedStore>,
+    Extension(policy): Extension<Arc<HumanPolicy>>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Json(request): Json<Report>,
+) -> Result<Json<Delivery>, Error> {
+    let bearer = human_api::bearer(&headers)?;
+    stored(store, move |db, now| {
+        let task_id = db.delivery(id, now)?.task_id;
+        let actor = db.authorize_human_task(task_id, &bearer, &policy, HumanAction::Control)?;
+        if actor.is_fixture() {
+            return Err(Error::Forbidden(
+                "reconciliation requires a project credential",
+            ));
+        }
+        db.record_human_reconciliation(id, request, actor.actor_id(), now)
+    })
+    .await
+    .map(Json)
 }
 
 #[derive(Deserialize)]

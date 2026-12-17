@@ -34,6 +34,23 @@ export function parseBindings(raw) {
   return projects;
 }
 
+function commandText(message) {
+  if (message.msgtype === 'text') {
+    return typeof message.text?.content === 'string' ? message.text.content : null;
+  }
+  if (message.msgtype !== 'richText' || !Array.isArray(message.content?.richText)) {
+    return null;
+  }
+  const parts = message.content.richText;
+  if (!parts.length || !parts.every(part =>
+    part !== null && typeof part === 'object' && typeof part.text === 'string'
+    && (part.type === undefined || part.type === 'text')
+    && Object.keys(part).every(key => key === 'text' || key === 'type'))) {
+    return null;
+  }
+  return parts.map(part => part.text).join('');
+}
+
 function authorizedSubmission(frame, bindings) {
   if (frame?.type !== 'CALLBACK' || frame.headers?.topic !== robotTopic
     || typeof frame.data !== 'string' || frame.data.length > 32_768) {
@@ -52,11 +69,11 @@ function authorizedSubmission(frame, bindings) {
     return null;
   }
   const binding = bindings.get(JSON.stringify([chatbotCorpId, conversationId]));
-  if (!binding?.members.has(senderStaffId)
-    || message.msgtype !== 'text' || typeof message.text?.content !== 'string') {
+  if (!binding?.members.has(senderStaffId)) {
     return null;
   }
-  const objective = /^\/test\s+([\s\S]+)$/u.exec(message.text.content.trim())?.[1]?.trim();
+  const text = commandText(message);
+  const objective = text === null ? null : /^\/test\s+([\s\S]+)$/u.exec(text.trim())?.[1]?.trim();
   if (!objective || Buffer.byteLength(objective, 'utf8') > 2_048) {
     return null;
   }
@@ -86,16 +103,33 @@ export function coordinatorOrigin(baseUrl, containerMode) {
   return url;
 }
 
-export function coordinatorSubmission({ baseUrl, token, containerMode = false, fetchImpl = fetch }) {
+function callerOf(message) {
+  return {corp_id:message.chatbotCorpId,conversation_id:message.conversationId,sender_staff_id:message.senderStaffId};
+}
+
+export function coordinatorSubmission({ baseUrl, token, containerMode = false, workspaceMode = false,
+  captureMode = false, replyEnabled = false, fetchImpl = fetch }) {
+  if (containerMode && workspaceMode) {
+    throw new Error('Workspace identity testing requires a loopback coordinator');
+  }
   const url = coordinatorOrigin(baseUrl, containerMode);
   if (!token || !/^[!-~]+$/.test(token)) {
     throw new Error('COORDINATOR_INTAKE_TOKEN must be configured');
   }
-  return async (request) => {
-    const response = await fetchImpl(new URL('/v1/tasks', url), {
+  return async (request, message) => {
+    const endpoint = workspaceMode ? '/v1/workspace-dingtalk/intake' : '/v1/tasks';
+    const body = workspaceMode ? {
+      caller: callerOf(message),
+      message_id: message.msgId,
+      objective: request.objective,
+      ...(captureMode?{capture:{body:commandText(message),
+        sent_at:Number.isSafeInteger(message.createAt)&&message.createAt>=1_000_000_000_000?Math.floor(message.createAt/1000):null,
+        reply_enabled:replyEnabled}}:{}),
+    } : request;
+    const response = await fetchImpl(new URL(endpoint, url), {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-      body: JSON.stringify(request),
+      body: JSON.stringify(body),
       redirect: 'error',
       signal: AbortSignal.timeout(2_500),
     });
@@ -103,18 +137,34 @@ export function coordinatorSubmission({ baseUrl, token, containerMode = false, f
       await response.body?.cancel();
       return { conflict: true };
     }
-    if (response.status !== 200 && response.status !== 201) {
+    if (workspaceMode && response.status === 403) {
+      await response.body?.cancel();
+      return { denied: true };
+    }
+    if (response.status !== 200 && response.status !== 201 && !(workspaceMode && response.status===202)) {
       await response.body?.cancel();
       throw new Error('Coordinator did not accept intake');
     }
     const task = await response.json();
+    if (workspaceMode && response.status===200 && task?.status==='already_recorded') {
+      return {alreadyRecorded:true};
+    }
+    if (workspaceMode && (response.status===202 || response.status===200) && task?.status==='received' &&
+        typeof task?.intake_key==='string' && /^[a-f0-9]{64}$/.test(task.intake_key)) {
+      return {receiptOnly:true,intakeKey:task.intake_key};
+    }
     const taskId = task?.id;
     const validTaskId = identifier(taskId) || (Number.isSafeInteger(taskId) && taskId > 0);
-    if (!validTaskId || task.project_id !== request.project_id
-      || task.objective !== request.objective || (request.role_id && task.role_id !== request.role_id)) {
+    const validScope = workspaceMode
+      ? identifier(task.workspace_id) && (task.project_id === null
+        ? task.role_id === 'test-worker'
+        : identifier(task.project_id) && task.role_id === 'test-leader')
+      : task.project_id === request.project_id && (!request.role_id || task.role_id === request.role_id);
+    if (!validTaskId || !validScope || task.objective !== request.objective) {
       throw new Error('Coordinator returned an invalid task receipt');
     }
-    return { taskId, created: response.status === 201 };
+    const replyId=task.conversation_reply_id;
+    return {taskId,created:response.status===201,...(Number.isSafeInteger(replyId)&&replyId>0?{replyId}:{})};
   };
 }
 
@@ -134,7 +184,7 @@ export function streamCallback({ bindings, submit, ack, reply, onIssue = () => {
 
     let accepted;
     try {
-      accepted = await submit(submission.request);
+      accepted = await submit(submission.request, submission.message);
     } catch {
       onIssue('coordinator_unavailable');
       return;
@@ -143,13 +193,26 @@ export function streamCallback({ bindings, submit, ack, reply, onIssue = () => {
       ack(deliveryId, { status: 'conflict' });
       return;
     }
+    if (accepted.denied) {
+      ack(deliveryId, { status: 'denied' });
+      return;
+    }
+    if (accepted.alreadyRecorded) {
+      ack(deliveryId, {status:'already_recorded'});
+      return;
+    }
+
+    if (accepted.receiptOnly) {
+      ack(deliveryId,{status:'received',intake_key:accepted.intakeKey});
+      return;
+    }
 
     const workbench = Number.isSafeInteger(accepted.taskId) && accepted.taskId > 0
       ? { workbench_path: `/workbench?task=${accepted.taskId}` } : {};
     ack(deliveryId, { status: 'accepted', task_id: accepted.taskId, ...workbench });
-    if (accepted.created && reply) {
+    if ((accepted.created || accepted.replyId) && reply) {
       try {
-        await reply(submission.message, accepted.taskId);
+        await reply(submission.message, accepted.taskId, accepted.replyId);
       } catch {
         onIssue('chat_receipt_unconfirmed');
       }
@@ -158,7 +221,7 @@ export function streamCallback({ bindings, submit, ack, reply, onIssue = () => {
 }
 
 export function sessionReceipt({ getAccessToken, fetchImpl = fetch, now = Date.now }) {
-  return async (message, taskId) => {
+  return async (message, taskId, _replyId, frozenBody) => {
     const url = new URL(message.sessionWebhook);
     if (url.origin !== 'https://oapi.dingtalk.com' || url.pathname !== '/robot/sendBySession'
       || url.username || url.password || url.hash || !url.searchParams.get('session')
@@ -170,12 +233,37 @@ export function sessionReceipt({ getAccessToken, fetchImpl = fetch, now = Date.n
     const response = await fetchImpl(url, {
       method: 'POST',
       headers: { 'x-acs-dingtalk-access-token': token, 'content-type': 'application/json' },
-      body: JSON.stringify({ msgtype: 'text', text: { content: `测试任务已受理：${taskId}` } }),
+      body: JSON.stringify({ msgtype: 'text', text: { content: frozenBody??`测试任务已受理：${taskId}` } }),
       redirect: 'error',
       signal: AbortSignal.timeout(4_000),
     });
     if (!response.ok || (await response.json()).errcode !== 0) {
       throw new Error('DingTalk did not confirm the chat receipt');
     }
+  };
+}
+
+export function coordinatedSessionReceipt({baseUrl,token,transport,fetchImpl=fetch}) {
+  const coordinator=coordinatorOrigin(baseUrl,false);
+  const post=(path,data)=>fetchImpl(new URL(path,coordinator),{
+    method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},
+    body:JSON.stringify(data),redirect:'error',signal:AbortSignal.timeout(2500),
+  });
+  return async (message,taskId,replyId)=>{
+    if (!Number.isSafeInteger(replyId)||replyId<1) return;
+    const caller=callerOf(message);
+    const base=`/v1/workspace-dingtalk/replies/${replyId}`;
+    const response=await post(base+'/claim',caller);
+    if (response.status===409) {await response.body?.cancel();return;}
+    if (!response.ok) throw new Error('Conversation reply claim was rejected');
+    const claim=await response.json();
+    if (claim.message_id!==replyId || !Number.isSafeInteger(claim.generation) || typeof claim.body!=='string') {
+      throw new Error('Conversation reply claim was invalid');
+    }
+    let result='channel_accepted';
+    try {await transport(message,taskId,replyId,claim.body);}
+    catch {result='unknown';}
+    const saved=await post(base+'/report',{caller,report:{generation:claim.generation,result}});
+    if (!saved.ok) throw new Error('Conversation reply result could not be recorded');
   };
 }

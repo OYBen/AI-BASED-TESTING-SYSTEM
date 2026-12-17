@@ -29,6 +29,12 @@ pub struct Coordinator {
 #[derive(Deserialize)]
 pub struct Claim {
     pub task_id: i64,
+    pub workspace_execution: Option<WorkspaceExecution>,
+    #[serde(default)]
+    pub runtime_order_resources: Vec<i64>,
+    #[serde(default)]
+    pub runtime_fixture_tool: bool,
+    pub tool_scope: Option<FixtureScope>,
     pub project_id: String,
     pub objective: String,
     pub expectation: String,
@@ -43,6 +49,18 @@ pub struct Claim {
     pub defect_context: Option<DefectContext>,
     pub seal_context: Option<SealContext>,
     pub impact_context: Option<ImpactContext>,
+}
+
+#[derive(Deserialize)]
+pub struct FixtureScope {
+    pub resource_id:i64,
+    pub tool_id:String,
+    pub tool_version:String,
+}
+
+#[derive(Deserialize)]
+pub struct WorkspaceExecution {
+    pub target_build: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -109,6 +127,292 @@ pub struct Evidence {
 }
 
 impl Coordinator {
+    // Persist the exact authorized request before I/O. No credentials or arbitrary URLs in the journal.
+    fn reports(&self)->Option<std::path::PathBuf>{
+        env::var_os("RUNNER_DATA_DIR").filter(|p|!p.is_empty()).map(|p|Path::new(&p).join("pending-results").join(format!("{:x}",Sha256::digest(format!("{}:{}",self.base_url,self.runner_id)))))
+    }
+    fn durable_post(&self,lane:&str,id:i64,body:&Value)->Result<Response>{
+        use std::io::Write;
+        let mut pending=None;
+        if let Some(dir)=self.reports(){
+            fs::create_dir_all(&dir)?;
+            let data=serde_json::to_vec(&json!({"lane":lane,"id":id,"body":body}))?;
+            let name=format!("{:x}",Sha256::digest(&data));
+            let tmp=dir.join(format!("{}.{}.tmp",name,std::process::id()));
+            let path=dir.join(format!("{}.json",name));
+            let mut file=fs::File::create(&tmp)?;
+            file.write_all(&data)?;file.sync_all()?;drop(file);
+            fs::rename(tmp,&path)?;
+            pending=Some(path);
+        }
+        let op=if lane=="attempts"{"submit"}else{"result"};
+        let response=self.post(&["v1",lane,&id.to_string(),op],body)?;
+        if response.status()==StatusCode::OK {if let Some(p)=pending {let _=fs::remove_file(p);}}
+        Ok(response)
+    }
+    pub fn flush_reports(&self)->Result<()>{
+        let Some(dir)=self.reports() else{return Ok(())};
+        if !dir.exists(){return Ok(())}
+        for entry in fs::read_dir(dir)?{
+            let file=entry?;
+            if !file.file_type()?.is_file() || file.path().extension().and_then(|s|s.to_str())!=Some("json"){continue}
+            // Skip the writer's normal request. Replays have the original generation and exact body.
+            if file.metadata()?.modified()?.elapsed().unwrap_or_default().as_secs()<10{continue}
+            let bytes=fs::read(file.path())?;
+            if file.file_name()!=std::ffi::OsString::from(format!("{:x}.json",Sha256::digest(&bytes))){continue}
+            let record:Value=serde_json::from_slice(&bytes)?;
+            let Some(id)=record["id"].as_i64() else{continue};
+            let lane=record["lane"].as_str().unwrap_or_default();
+            let op=match lane{"attempts"=>"submit","master-planning"|"master-direct-planning"=>"result",_=>continue};
+            let r=self.post(&["v1",lane,&id.to_string(),op],&record["body"])?;
+            match r.status(){
+                StatusCode::OK=>{let _=fs::remove_file(file.path());},
+                StatusCode::CONFLICT|StatusCode::GONE|StatusCode::BAD_REQUEST=>{fs::rename(file.path(),file.path().with_extension("unconfirmed"))?;},
+                _=>return Err("unconfirmed result retained".into())
+            }
+        }
+        Ok(())
+    }
+
+    fn master_heartbeat(&self)->Result<()> {
+        let heartbeat=self.post(&["v1","master-planning","heartbeat"], &json!({
+            "environment":"synthetic-local","free_slots":1,"busy":false,"workbench_origin":self.base_url.origin().ascii_serialization()
+        }))?;
+        check_status(&heartbeat,StatusCode::NO_CONTENT,"planning node heartbeat")
+    }
+
+    pub fn discover_master_planning(&self)->Result<()> {
+        self.master_heartbeat()?;
+        let response=self.post(&["v1","master-planning","available"],&json!({}))?;
+        check_status(&response,StatusCode::OK,"master planning discovery")?;
+        let offered:Value=read_json(response)?;
+        let work=&offered["work"];
+        if work.is_null() {return Ok(());}
+        let id=work["work_id"].as_i64().ok_or("missing offered work id")?;
+        let workspace=work["workspace_id"].as_str().ok_or("missing offered workspace")?;
+        let digest=work["manifest_digest"].as_str().ok_or("missing offered manifest digest")?;
+        self.accept_master_work(workspace,work["project_id"].as_str(),id,digest,true)
+    }
+
+    pub fn accept_master_planning(
+        &self, workspace: &str, project: Option<&str>, id: i64, digest: &str,
+    ) -> Result<()> {
+        self.master_heartbeat()?;
+        self.accept_master_work(workspace,project,id,digest,false)
+    }
+
+    fn accept_master_work(
+        &self, workspace:&str,project:Option<&str>,id:i64,digest:&str,discovered:bool,
+    )->Result<()> {
+        let (endpoint, work_type) = if project.is_some() {
+            ("master-planning", "leader_planning")
+        } else {
+            ("master-direct-planning", "workspace_direct_leader_planning")
+        };
+        let issue = self.post(&["v1", endpoint, "claims"], &json!({
+            "work_id":id, "workspace_id":workspace, "project_id":project, "manifest_digest":digest
+        }))?;
+        if discovered && issue.status()==StatusCode::CONFLICT {return Ok(());}
+        check_status(&issue, StatusCode::OK, "master planning claim")?;
+        let lease: Value = read_json(issue)?;
+        let bytes = lease["manifest_json"].as_str().ok_or("missing frozen planning manifest")?;
+        let generation = lease["generation"].as_i64().filter(|n| *n > 0).ok_or("missing planning generation")?;
+        let plan: Value = serde_json::from_str(bytes)?;
+        if lease["work_id"] != id || lease["runner_id"] != self.runner_id
+            || lease["manifest_digest"] != digest || sha256(bytes.as_bytes()) != digest
+            || plan["schema_version"] != 1 || plan["work_type"] != work_type
+            || plan["workspace_id"] != workspace || plan["project_id"] != json!(project)
+            || plan["target_environment"] != "synthetic-local"
+            || plan["limits"]["planning_only"] != true || plan["limits"]["execution_authority"] != false
+            || !plan["assets"].as_array().is_some_and(Vec::is_empty)
+            || (!plan["stories"].as_array().is_some_and(|stories| !stories.is_empty())
+                && !(plan["case_basis"]["kind"]=="master_case_material"
+                    && plan["case_basis"]["task_id"]==plan["task_id"]
+                    && plan["case_basis"]["project_id"]==plan["project_id"]
+                    && plan["basis_digest"].as_str().is_some_and(|value|value.len()==64))) {
+            return Err("invalid scoped Master planning manifest".into());
+        }
+    let formal=plan["case_basis"].is_object();
+    if formal && lease["planning_result"]["state"]=="planned" {
+        println!("{}",lease["planning_result"]);
+        return Ok(());
+    }
+    if formal && env::var("SPECUS_ENROLLED_PLANNER").as_deref()!=Ok("1") {
+        return Err("case planning requires the enrolled independent Inspector".into());
+    }
+    #[cfg(windows)]
+    if formal || env::var("RUNNER_MASTER_PLANNING_INSPECTOR").as_deref() == Ok("1") {
+        let work = crate::master_planning_process::PlanningProcess {
+            runner_id: self.runner_id.clone(),
+            work_id: id,
+            generation,
+            manifest_digest: digest.into(),
+            lease_expires_at: lease["lease_expires_at"].as_i64().ok_or("missing planning deadline")?,
+            direct: project.is_none(),
+        };
+        let inspector = env::current_exe()?.with_file_name("runner-inspector.exe");
+        let mut child = std::process::Command::new(inspector)
+            .arg("master-supervise")
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().ok_or("planning Inspector input could not be opened")?;
+        let sent = serde_json::to_writer(&mut input, &crate::master_planning_process::ManagedPlanningInput { process:work,manifest_json:bytes.into(),scope_only:lease["scope_only"]==true });
+        drop(input);
+        let status = child.wait()?;
+        sent?;
+        if !status.success() {
+            return Err("planning Inspector observed a failed or stopped process".into());
+        }
+        return Ok(());
+    }
+    if formal {return Err("enrolled Planner process supervision requires Windows".into());}
+    self.accept_master_stages(endpoint, id, generation, digest)
+}
+
+#[cfg(windows)]
+pub fn accept_managed_master_work(&self) -> Result<()> {
+    let mut bytes = Vec::new();
+    std::io::stdin().take(MAX_RESPONSE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_RESPONSE_BYTES {
+        return Err("planning Inspector input exceeded its limit".into());
+    }
+    let input: crate::master_planning_process::ManagedPlanningInput = serde_json::from_slice(&bytes)?;
+    let work = input.process;
+    if !work.valid() || work.runner_id != self.runner_id
+        || sha256(input.manifest_json.as_bytes()) != work.manifest_digest {
+        return Err("invalid managed planning identity or manifest".into());
+    }
+    let endpoint = if work.direct { "master-direct-planning" } else { "master-planning" };
+    self.accept_master_stages(endpoint, work.work_id, work.generation, &work.manifest_digest)?;
+    if let Some(executable) = env::var_os("RUNNER_MASTER_LEADER_CODEX_BIN") {
+        let manifest: Value = serde_json::from_str(&input.manifest_json)?;
+        let formal=manifest["case_basis"].is_object();
+        let plan=if formal {
+            if manifest.get("activities").is_none(){return Ok(());}
+            if input.scope_only {
+                // A resumed scope decision must never resubmit the original plan.
+                return self.review_shared_scope(&work,&manifest,&executable);
+            }
+            // A scope change is a separate, fenced proposal. Missing input or
+            // an unavailable decision cannot cancel the already accepted plan.
+            if let Err(_) = self.review_shared_scope(&work,&manifest,&executable) {
+                eprintln!("shared scope change remains pending; original planning continues");
+            }
+            Some(crate::master_leader_model::formal_plan(&manifest,&executable,&work)?)
+        }else{
+            crate::master_leader_model::plan(&work, &manifest, &executable)?
+        };
+        if let Some(plan)=plan {
+            let mut body=json!({"generation":work.generation,"manifest_digest":work.manifest_digest,"items":plan.items});
+            if formal && plan.receipt["skill_use"].is_object(){body["skill_use"]=plan.receipt["skill_use"].clone();}
+            if formal && !plan.receipt["evidence_read"].is_null(){body["evidence_read"]=plan.receipt["evidence_read"].clone();}
+            let response = self.durable_post(endpoint,work.work_id,&body)?;
+            check_status(&response,StatusCode::OK,"Leader planning proposal")?;
+            let recorded:Value = read_json(response)?;
+            let expected=if formal {"planned"} else {"awaiting_release"};
+            if recorded["generation"]!=work.generation || recorded["state"]!=expected {
+                return Err("Leader planning proposal receipt does not match the current lease".into());
+            }
+            crate::master_leader_model::record(&work, &recorded, &plan.receipt)?;
+            println!("{}",json!({"work_id":work.work_id,"generation":work.generation,
+                "state":"proposed","proposal_digest":recorded["proposal_digest"]}));
+        }
+    }
+    Ok(())
+
+}
+
+#[cfg(windows)]
+fn review_shared_scope(&self,work:&crate::master_planning_process::PlanningProcess,manifest:&Value,executable:&std::ffi::OsStr)->Result<()> {
+    let id=work.work_id.to_string();
+    let path=["v1","master-planning",id.as_str(),"scope-changes"];
+    let mut payload=json!({"generation":work.generation,"manifest_digest":work.manifest_digest});
+    let response=self.post(&path,&payload)?;
+    check_status(&response,StatusCode::OK,"scope queue")?;
+    let queue:Value=read_json(response)?;
+    if queue["browser_review"].is_object(){
+        let item=&queue["browser_review"];
+        let directory=tempfile::Builder::new().prefix("specus-assess-").tempdir()?;
+        let (output,receipt)=crate::codex_fixture::local_dev::decide_scope_change(item,&std::fs::canonicalize(directory.path())?,executable)?;
+        let assessment:Value=serde_json::from_str(&output)?;
+        payload["assessment"]=json!({"attempt":item["attempt"],"digest":item["digest"],"decision":assessment,
+            "turn":receipt["turn_id"],"thread":receipt["thread_id"],"model":receipt["model_id"],"status":receipt["turn_status"]});
+        let response=self.post(&path,&payload)?;
+        check_status(&response,StatusCode::OK,"worker evidence review")?;
+        return Ok(())
+    }
+    // A reference with no verified content cannot expand or replace a frozen scope.
+    for item in queue["materials"].as_array().into_iter().flatten().take(5) {
+        let decision=if item["read"]==true{
+            let input=json!({"planning_kind":"material_review","material":item,"scope":manifest["case_basis"]["test_scope"]});
+            let directory=tempfile::Builder::new().prefix("specus-review-").tempdir()?;
+            let (output,_)=crate::codex_fixture::local_dev::decide_scope_change(&input,&std::fs::canonicalize(directory.path())?,executable)?;
+            serde_json::from_str::<Value>(&output)?
+        }else{json!({"choice":"await_content","reason":"未获取可核验正文，保持冻结范围"})};
+        payload["decision"]=json!({"case_id":item["case_id"],"revision":item["material_receipt"],"choice":decision["choice"],"reason":decision["reason"]});
+        let response=self.post(&path,&payload)?;
+        check_status(&response,StatusCode::OK,"material review")?;
+    }
+    for request in queue["pending"].as_array().ok_or("missing scope change queue")?.iter().take(5){
+        let input=json!({"planning_kind":"shared_scope","target_build":manifest["case_basis"]["target_build"],
+            "original_scope":manifest["case_basis"]["test_scope"],"requested_scope":request["requested_scope"]});
+        let directory=tempfile::Builder::new().prefix("specus-scope-change-").tempdir()?;
+        let (output,_)=crate::codex_fixture::local_dev::decide_scope_change(&input,&std::fs::canonicalize(directory.path())?,executable)?;
+        let judgment:Value=serde_json::from_str(&output)?;
+        if !matches!(judgment["choice"].as_str(),Some("merge"|"independent")) {continue}
+        payload["decision"]=json!({"case_id":request["case_id"],"revision":request["revision"],"choice":judgment["choice"],"reason":judgment["reason"]});
+        let response=self.post(&path,&payload)?;
+        check_status(&response,StatusCode::OK,"scope decision")?;
+        let result:Value=read_json(response)?;
+        if result["choice"]!=judgment["choice"]||result["revision"]!=request["revision"]||result["case_id"]!=request["case_id"]{
+            return Err("scope decision mismatch".into())
+        }
+    }
+    Ok(())
+}
+
+fn accept_master_stages(&self, endpoint: &str, id: i64, generation: i64, digest: &str) -> Result<()> {
+
+        let mut payload = json!({"generation":generation,"manifest_digest":digest});
+        for stage in ["loaded", "accepted"] {
+            // Repeat only the idempotent receipt for this exact lease. Never reclaim
+            // or start a second Leader to recover a dropped response.
+            let key=id.to_string();
+            let request=|| self.post(&["v1",endpoint,&key,stage],&payload);
+            let mut remaining=1;
+            let receipt:Value=loop {
+                let response=match request() {
+                    Ok(r)=>r,
+                    Err(_) if remaining>0=>{remaining-=1;continue;}
+                    Err(e)=>return Err(e),
+                };
+                check_status(&response, StatusCode::OK, stage)?;
+                match read_json(response) {
+                    Ok(v)=>break v,
+                    Err(_) if remaining>0=>{remaining-=1;continue;}
+                    Err(e)=>return Err(e),
+                }
+            };
+            if receipt["work_id"] != id || receipt["generation"] != generation
+                || (receipt["state"] != stage && receipt["state"] != "accepted") {
+                return Err("Master planning receipt mismatch".into());
+            }
+            if let Some(bytes)=receipt["resume_context"].as_str(){
+                let context:Value=serde_json::from_str(bytes)?;
+                let key=sha256(bytes.as_bytes());
+                if key!=receipt["resume_digest"] || context["manifest_digest"]!=digest ||
+                    context["work_id"]!=id || context["generation"]!=generation ||
+                    !context["task_uuid"].is_string() || !context["activities"].is_array() ||
+                    (!context["plan_digest"].is_null() && !context["plan"].is_array()){
+                    return Err("resume context does not match admitted lease".into());
+                }
+                payload["resume_digest"]=json!(key);
+            }
+            println!("{}", json!({"work_id":id,"generation":generation,"state":receipt["state"]}));
+        }
+        Ok(())
+    }
+
     pub fn from_env() -> Result<Self> {
         let configured_url = env::var("COORDINATOR_URL").unwrap_or_else(|_| {
             let address = env::var("COORDINATOR_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".into());
@@ -282,14 +586,7 @@ impl Coordinator {
     }
 
     pub fn submit(&self, claim: &Claim, outcome: &str, evidence: &Evidence) -> Result<()> {
-        let response = self.attempt(
-            claim,
-            "submit",
-            json!({
-                "outcome": outcome,
-                "evidence": [evidence],
-            }),
-        )?;
+        let response=self.durable_post("attempts",claim.attempt_id,&json!({"runner_id":self.runner_id,"generation":claim.generation,"role_id":claim.role_id,"outcome":outcome,"evidence":[evidence]}))?;
         check_status(&response, StatusCode::OK, "submit")
     }
 
@@ -306,6 +603,53 @@ impl Coordinator {
             &["v1", "attempts", &claim.attempt_id.to_string(), operation],
             &fields,
         )
+    }
+
+    pub(crate) fn knowledge_for_attempt(&self,claim:&Claim)->Result<Value> {
+        self.knowledge_for_attempt_id(claim.attempt_id)
+    }
+
+    pub(crate) fn knowledge_for_attempt_id(&self,attempt:i64)->Result<Value> {
+        let mut url=self.base_url.clone();
+        url.path_segments_mut().map_err(|_|"coordinator URL cannot contain path segments")?
+            .clear().extend(["v1","attempts",&attempt.to_string(),"knowledge"]);
+        let response=self.client.get(url).bearer_auth(&self.token).send().map_err(reqwest::Error::without_url)?;
+        check_status(&response,StatusCode::OK,"attempt knowledge authorization")?;
+        read_json(response)
+    }
+
+    pub(crate) fn knowledge_manifest(&self)->Result<Value> {
+        let mut url=self.base_url.clone();
+        url.path_segments_mut().map_err(|_|"coordinator URL cannot contain path segments")?
+            .clear().extend(["v1","runner-knowledge","manifest"]);
+        let response=self.client.get(url).bearer_auth(&self.token).send().map_err(reqwest::Error::without_url)?;
+        check_status(&response,StatusCode::OK,"knowledge authorization")?;
+        read_json(response)
+    }
+
+    pub(crate) fn knowledge_sync_report(&self,body:&Value)->Result<()> {
+        let response=self.post(&["v1","runner-knowledge","sync"],body)?;
+        check_status(&response,StatusCode::OK,"knowledge synchronization receipt")
+    }
+
+    pub(crate) fn knowledge_evidence_report(&self,body:&Value)->Result<()> {
+        let response=self.post(&["v1","runner-knowledge","receipts"],body)?;
+        check_status(&response,StatusCode::OK,"knowledge discovery receipt")
+    }
+
+    pub(crate) fn runtime_order(&self,attempt:i64,operation:&str,body:&Value)->Result<Value> {
+        let response=self.post(&["v1","attempts",&attempt.to_string(),"runtime-authorization",operation],body)?;
+        check_status(&response,StatusCode::OK,"runtime authorization order")?;
+        read_json(response)
+    }
+
+    pub(crate) fn runtime_fixture(&self,attempt:i64,key:Option<&str>,body:&Value)->Result<Value>{
+        let attempt=attempt.to_string();
+        let mut path=vec!["v1","attempts",attempt.as_str(),"runtime-authorization","fixture"];
+        if let Some(key)=key{path.push(key)}
+        let response=self.post(&path,body)?;
+        check_status(&response,StatusCode::OK,"runtime fixture tool")?;
+        read_json(response)
     }
 
     fn post(&self, path: &[&str], body: &Value) -> Result<Response> {

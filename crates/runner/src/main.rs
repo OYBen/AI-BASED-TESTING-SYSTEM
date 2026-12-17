@@ -1,18 +1,47 @@
+#[cfg(windows)]
+mod app_server_command;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod execution_node_wire;
+#[cfg(windows)]
+mod execution_node_runner;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod shared_codex_inspect;
+#[cfg(windows)]
+mod shared_codex_worker;
 mod asset_role;
 mod audit;
 #[cfg(not(windows))]
 mod browser;
 mod codex_fixture;
+mod runtime_order;
+mod runtime_fixture;
 mod coordinator;
 #[cfg(windows)]
 mod inspector_protocol;
 mod leader;
 mod manifest_envelope;
 mod refund;
+mod refund_export;
+mod membership_orders;
+mod explore;
+mod refund_latency;
+#[path = "../../refund_rule.rs"]
+mod refund_rule;
 mod role_load;
 mod role_probe;
+mod knowledge_agent;
+mod knowledge_sync;
 mod supervisor;
 mod workspace;
+#[cfg(windows)]
+mod role_skills;
+mod master_codex_turn;
+#[cfg(windows)]
+mod master_planning_process;
+#[cfg(windows)]
+mod master_leader_model;
 
 use std::{
     env,
@@ -40,13 +69,63 @@ fn main() -> ExitCode {
 fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        #[cfg(windows)]
+        Some("enrollment-validate-once") if args.len()==1=>execution_node_runner::validate_once(),
+        #[cfg(windows)]
+        Some("enrollment-validation-child") if args.len()==1=>execution_node_runner::probe_child(),
+        #[cfg(windows)]
+        Some("shared-codex-fixture-once") if args.len() == 1 => shared_codex_worker::run(),
         Some("once") if args.len() == 1 => run_once(Execution::Fixture),
+        Some("team-once") if args.len()==1=>{
+            let c=Coordinator::from_env()?;
+            if let Some(claim)=c.claim(audit::ROLE,false)?{
+                run_claim(&c,claim,Execution::Audit,codex_fixture::Mode::Disabled)
+            }else{run_once(Execution::Refund)}
+        }
+        Some("worker-once") if args.len()==1 => run_once(Execution::Refund),
         Some("refund-once") if args.len() == 1 => run_once(Execution::Refund),
         Some("audit-once") if args.len() == 1 => run_once(Execution::Audit),
         Some("leader-once") if args.len() == 1 => run_once(Execution::Leader),
+        Some("master-project-plan-once") if args.len() == 5 => Coordinator::from_env()?
+            .accept_master_planning(&args[1], Some(&args[2]), args[3].parse()?, &args[4]),
+        Some("master-direct-plan-once") if args.len() == 4 => Coordinator::from_env()?
+            .accept_master_planning(&args[1], None, args[2].parse()?, &args[3]),
+        Some("master-planning-once") if args.len()==1=>Coordinator::from_env()?.discover_master_planning(),
+        #[cfg(windows)]
+        Some("master-codex-turn") if args.len()==2=>master_codex_turn::run(PathBuf::from(&args[1])),
+        #[cfg(windows)]
+        Some("master-planning-managed-child") if args.len()==1=>Coordinator::from_env()?.accept_managed_master_work(),
+        Some("master-planning-watch") if args.len()==1=>{
+            let coordinator=Coordinator::from_env()?;
+            let mut next_knowledge=Instant::now();
+            loop {
+                if draining(){return Ok(())}
+                knowledge_sync::periodic(&mut next_knowledge);
+                #[cfg(windows)]
+                if env::var("RUNNER_MASTER_PLANNING_INSPECTOR").as_deref() == Ok("1") {
+                    if env::var_os("SPECUS_SEPARATE_WATCH").is_none(){
+                    let inspector = env::current_exe()?.with_file_name("runner-inspector.exe");
+                    match std::process::Command::new(inspector).arg("master-retry").status() {
+                        Ok(status) if status.success() => {}
+                        _ => eprintln!("pending planning Inspector exit proof could not be submitted"),
+                    }
+                    }
+                    if let Err(error) = coordinator.discover_master_planning() {
+                        eprintln!("managed planning cycle did not complete: {error}");
+                    }
+                } else {
+                    coordinator.discover_master_planning()?;
+                }
+                #[cfg(not(windows))]
+                coordinator.discover_master_planning()?;
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
         Some("asset-once") if args.len() == 1 => run_once(Execution::Asset),
         Some("repeat-once") if args.len() == 1 => run_once(Execution::Repeat),
-        Some("dispatch-once") if args.len() == 1 => dispatch_once(),
+        Some("knowledge-sync-once") if args.len()==1=>knowledge_sync::synchronize(&Coordinator::from_env()?),
+        Some("dispatch-once") if args.len() == 1 => dispatch_once(true),
+        Some("dispatch-watch") if args.len() == 1 => dispatch_watch(),
         Some("codex-probe") if args.len() == 1 => supervisor::codex_probe(),
         Some("role-probe") if args.len() == 1 => role_probe::run(),
         Some("codex-fixture-child") if args.len() == 1 => codex_fixture::serve(),
@@ -57,7 +136,7 @@ fn run() -> Result<()> {
         #[cfg(windows)]
         Some("job-probe-leaf") if args.len() == 1 => supervisor::job_probe_leaf(),
         _ => Err(
-            "usage: runner dispatch-once | once | refund-once | audit-once | leader-once | asset-once | repeat-once | codex-probe | role-probe | job-probe (Windows)"
+            "usage: runner knowledge-sync-once | enrollment-validate-once | dispatch-once | dispatch-watch | once | refund-once | audit-once | leader-once | master-project-plan-once WORKSPACE PROJECT WORK_ID MANIFEST_DIGEST | master-direct-plan-once WORKSPACE WORK_ID MANIFEST_DIGEST | asset-once | repeat-once | codex-probe | role-probe | job-probe (Windows)"
                 .into(),
         ),
     }
@@ -87,8 +166,12 @@ impl Execution {
 enum Prepared {
     Fixture,
     Refund(refund::Prepared),
+    Orders(membership_orders::Probe),
+    Explore(serde_json::Value),
+    Export(refund_export::Probe),
+    Latency(refund_latency::Probe),
     Audit(audit::Specification),
-    Leader(leader::Proposal),
+    Leader(leader::Work),
     Asset(asset_role::Specification),
 }
 
@@ -100,7 +183,45 @@ const DISPATCH_ROLES: [&str; 5] = [
     coordinator::REPEAT_ROLE,
 ];
 
-fn dispatch_once() -> Result<()> {
+fn draining()->bool{env::var_os("SPECUS_COMPONENT_DRAIN").is_some_and(|p|std::path::Path::new(&p).exists())}
+fn dispatch_watch() -> Result<()> {
+    #[cfg(windows)]
+    supervisor::start_inspector_replay()?;
+    if env::var("SPECUS_ENROLLED_WORKER").as_deref()==Ok("1"){
+        // Concurrent workers use independent child processes. The coordinator owns capacity.
+        let mut children:Vec<std::process::Child>=Vec::new();
+        let mut knowledge=Instant::now();
+        let reports=Coordinator::from_env()?;
+        let mut next_report=Instant::now();
+        let mut delay=2u64;
+        loop {
+            if Instant::now()>=next_report{
+                delay=if reports.flush_reports().is_ok(){2}else{(delay*2).min(60)};
+                next_report=Instant::now()+Duration::from_secs(delay);
+            }
+            knowledge_sync::periodic(&mut knowledge);
+            children.retain_mut(|child|!matches!(child.try_wait(),Ok(Some(_))));
+            let ready=env::var_os("SPECUS_SEPARATE_WATCH").is_some() || std::process::Command::new(env::current_exe()?.with_file_name("runner-inspector.exe"))
+                .env_remove("COORDINATOR_RUNNER_TOKEN").arg("worker-ready").status()?.success();
+            if draining() && children.is_empty(){return Ok(())}
+            while ready && !draining() && children.len()<2 {
+                let child=std::process::Command::new(env::current_exe()?).arg(if env::var("SPECUS_TEAM_AUDITOR").as_deref()==Ok("1"){"team-once"}else{"worker-once"}).spawn()?;
+                children.push(child);
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+    let mut next_knowledge=Instant::now();
+    loop {
+        knowledge_sync::periodic(&mut next_knowledge);
+        if let Err(error) = dispatch_once(false) {
+            eprintln!("runner dispatch: {error}");
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+fn dispatch_once(log_idle: bool) -> Result<()> {
     let configured = match env::var("RUNNER_ROLE_IDS") {
         Ok(value) => Some(value),
         Err(env::VarError::NotPresent) => None,
@@ -124,7 +245,9 @@ fn dispatch_once() -> Result<()> {
     let coordinator = Coordinator::from_env()?;
     let Some(claim) = coordinator.claim_roles(&roles, roles.contains(&coordinator::WORKER_ROLE))?
     else {
-        println!("no released task");
+        if log_idle {
+            println!("no released task");
+        }
         return Ok(());
     };
     let mode = match claim.role_id.as_str() {
@@ -172,6 +295,12 @@ fn run_claim(
         }
         let operation = match mode {
             Execution::Fixture => Prepared::Fixture,
+            Execution::Refund if explore::matches(&claim) => Prepared::Explore(explore::prepare(&claim)?),
+            Execution::Refund if membership_orders::matches(&claim) => Prepared::Orders(membership_orders::Probe::prepare(&claim)?),
+            Execution::Refund if claim.manifest.assets.iter().any(|a|a.id=="refund-export-observer") =>
+                Prepared::Export(refund_export::Probe::prepare(&claim)?),
+            Execution::Refund if claim.manifest.assets.iter().any(|a|a.id=="refund-latency-observer") =>
+                Prepared::Latency(refund_latency::Probe::prepare(&claim)?),
             Execution::Refund => Prepared::Refund(refund::Prepared::new(&claim)?),
             Execution::Repeat => {
                 let context = claim
@@ -189,7 +318,7 @@ fn run_claim(
                 Prepared::Refund(refund::Prepared::new(&claim)?)
             }
             Execution::Audit => Prepared::Audit(audit::Specification::parse(&claim)?),
-            Execution::Leader => Prepared::Leader(leader::Proposal::parse(&claim)?),
+            Execution::Leader => Prepared::Leader(leader::Work::parse(&claim)?),
             Execution::Asset => Prepared::Asset(asset_role::Specification::parse(&claim)?),
         };
         let workspace = workspace::Workspace::new(&claim)?;
@@ -203,8 +332,22 @@ fn run_claim(
             return Err(error);
         }
     };
+    let knowledge = match knowledge_sync::materialize(coordinator,&claim,&workspace) {
+        Ok(knowledge)=>knowledge,
+        Err(_)=>{eprintln!("attempt knowledge could not be authenticated before materialization");vec![]}
+    };
     coordinator.loaded(&claim, workspace.id(), &load_provenance)?;
     let mut lease = coordinator.renew(&claim)?;
+    #[cfg(windows)]
+    if matches!(mode, Execution::Refund | Execution::Audit) && env::var("SPECUS_ENROLLED_WORKER").as_deref()==Ok("1") {
+        let mut inspector=std::process::Command::new(env::current_exe()?.with_file_name("runner-inspector.exe"));
+        workspace.configure_process(&mut inspector);
+        inspector.envs(["COORDINATOR_URL","COORDINATOR_ADDR","COORDINATOR_INSPECTOR_TOKEN","RUNNER_INSPECTOR_ID","SPECUS_ENROLLED_WORKER"]
+            .into_iter().filter_map(|k|env::var_os(k).map(|v|(k,v))));
+        let status=inspector.arg(if matches!(mode,Execution::Audit){"admit-auditor"}else{"admit-worker"}).arg(coordinator.runner_id())
+            .arg(claim.attempt_id.to_string()).arg(claim.generation.to_string()).status()?;
+        if !status.success() {return Err("enrolled Inspector rejected worker execution".into());}
+    }
     coordinator.start(&claim)?;
     let mut next_renewal = Instant::now() + Duration::from_secs(4);
     let mut keep_alive = || {
@@ -221,6 +364,7 @@ fn run_claim(
                 &workspace,
                 &claim,
                 coordinator.runner_id(),
+                &knowledge,
                 &mut keep_alive,
             );
             let kind = if claim.impact_context.is_some() {
@@ -236,12 +380,37 @@ fn run_claim(
             };
             (kind, report.outcome, report.observed, report.observations)
         }
+        Prepared::Explore(spec) => {
+            let data=explore::observe(&workspace,&spec,&mut keep_alive,|phase|coordinator.checkpoint(&claim,json!({
+                "execution_kind":"browser_exploration","phase":phase,"plan_digest":spec["plan_digest"]
+            })))?;
+            // A limited observation cannot certify the full exploratory plan.
+            ("browser_exploration","inconclusive",data["observed"]==true,data)
+        }
+        Prepared::Orders(probe) => {
+            let (outcome,data)=probe.run(&mut keep_alive);
+            ("synthetic_membership_orders",outcome,outcome!="inconclusive",data)
+        }
+        Prepared::Export(probe) => {
+            let (outcome,data)=probe.check(&workspace,&claim,coordinator.runner_id(),&mut keep_alive)?;
+            ("controlled_refund_export",outcome,true,data)
+        }
+        Prepared::Latency(probe) => {
+            let data=probe.measure(&workspace,&claim,coordinator.runner_id(),&mut keep_alive)?;
+            ("controlled_refund_latency","inconclusive",true,data)
+        }
         Prepared::Audit(audit) => {
             let (outcome, observations) = audit.inspect(coordinator, &claim, workspace.id());
             ("controlled_refund_audit", outcome, false, observations)
         }
-        Prepared::Leader(proposal) => {
-            let (outcome, evidence) = proposal.evidence()?;
+        Prepared::Leader(work) => {
+            let context = supervisor::AppServerContext {
+                workspace: &workspace,
+                claim: &claim,
+                runner_id: coordinator.runner_id(),
+                knowledge: &knowledge,
+            };
+            let (outcome, evidence) = work.run(&claim.project_id, &context, &mut keep_alive)?;
             ("leader_plan", outcome, false, evidence)
         }
         Prepared::Asset(specification) => {
@@ -256,6 +425,23 @@ fn run_claim(
         ),
     };
     lease = coordinator.renew(&claim)?;
+    let knowledge_receipt = if kind == "leader_plan" {
+        &observations["planner_receipt"]
+    } else {
+        &observations["codex_analysis"]["receipt"]
+    };
+    if !knowledge.is_empty()
+        && knowledge_sync::report_discovery(coordinator,&claim,&workspace,&knowledge,&knowledge_receipt["knowledge_discovery"]).is_err() {
+        eprintln!("attempt knowledge discovery receipt could not be recorded");
+    }
+    if knowledge_agent::report_use(coordinator,&claim,&knowledge_receipt["knowledge_events"]).is_err() {
+        eprintln!("attempt knowledge adoption or reading receipt could not be recorded");
+    }
+    let materialized = knowledge.iter().map(|source| json!({
+        "source_id":source["source_id"],"commit":source["commit"],"snapshot":source["snapshot"],
+        "workspace_id":source["workspace_id"],"project_id":source["project_id"],
+        "entry_count":source["entry_count"],"basis":source["basis"],
+    })).collect::<Vec<_>>();
     let mut checkpoint = json!({
         "execution_kind": kind,
         "phase": "observation_completed",
@@ -269,6 +455,10 @@ fn run_claim(
     }
     if let Some(envelope) = &claim.manifest.envelope {
         checkpoint["manifest_envelope"] = json!(envelope);
+    }
+    if !knowledge.is_empty() { checkpoint["knowledge_materialized"] = json!(&materialized); }
+    if kind=="browser_exploration" {
+        checkpoint["browser_observation"]=observations["reason"].clone();
     }
     coordinator.checkpoint(&claim, checkpoint)?;
 
@@ -301,6 +491,7 @@ fn run_claim(
         if let Some(envelope) = &claim.manifest.envelope {
             report["manifest_envelope"] = json!(envelope);
         }
+        if !knowledge.is_empty() { report["knowledge_materialized"] = json!(&materialized); }
         if let Some(context) = &claim.defect_context {
             report["defect_context"] = json!(context);
         }
@@ -315,6 +506,16 @@ fn run_claim(
     let contents = serde_json::to_string(&report)?;
     let evidence = coordinator.upload(&claim, &contents)?;
     coordinator.submit(&claim, outcome, &evidence)?;
+    #[cfg(windows)]
+    if let Ok(outbox) = workspace.inspector_outbox()
+        && outbox
+            .canonicalize()
+            .is_ok_and(|resolved| resolved == outbox)
+    {
+        // Submitted attempts cannot later receive a stop command. Retain local
+        // independent exit proof until this transition has succeeded.
+        let _ = std::fs::remove_file(outbox.join(format!("receipt-{}.json", workspace.id())));
+    }
     println!(
         "task={} attempt={} outcome={outcome} evidence={}",
         claim.task_id, claim.attempt_id, evidence.reference

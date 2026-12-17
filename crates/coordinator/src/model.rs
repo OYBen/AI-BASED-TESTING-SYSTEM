@@ -7,6 +7,7 @@ pub(crate) enum Error {
     Forbidden(&'static str),
     NotFound,
     Conflict(&'static str),
+    Unavailable(&'static str),
     Internal(String),
 }
 
@@ -154,6 +155,8 @@ pub(crate) struct AssetWithdrawal {
 #[derive(Serialize)]
 pub(crate) struct Claim {
     pub(crate) task_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) workspace_execution: Option<serde_json::Value>,
     pub(crate) project_id: String,
     pub(crate) objective: String,
     pub(crate) expectation: String,
@@ -174,6 +177,9 @@ pub(crate) struct Claim {
     pub(crate) impact_context: Option<crate::fix_impact_api::ImpactContext>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) tool_scope: Option<crate::tool_broker_api::Scope>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) runtime_order_resources: Vec<i64>,
+    pub(crate) runtime_fixture_tool: bool,
 }
 
 #[derive(Deserialize)]

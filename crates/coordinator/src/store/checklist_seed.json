@@ -1,0 +1,1836 @@
+{
+ "dictionary": [
+  {
+   "id": "I001",
+   "path": "basic_identity.system_under_test",
+   "name": "被测系统",
+   "type": "string",
+   "meaning": "需要验证的产品或服务",
+   "provides": [
+    "需求",
+    "归属"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "基础标识"
+  },
+  {
+   "id": "I002",
+   "path": "basic_identity.delivery_workspace",
+   "name": "交付空间",
+   "type": "string",
+   "meaning": "明确承接交付的工作空间",
+   "provides": [
+    "归属"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "基础标识"
+  },
+  {
+   "id": "I003",
+   "path": "basic_identity.project_id",
+   "name": "所属项目",
+   "type": "string",
+   "meaning": "项目稳定标识",
+   "provides": [
+    "归属"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "基础标识"
+  },
+  {
+   "id": "I004",
+   "path": "basic_identity.is_workspace_direct",
+   "name": "空间直属",
+   "type": "boolean",
+   "meaning": "是否已明确不归项目",
+   "provides": [
+    "归属"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "基础标识"
+  },
+  {
+   "id": "I005",
+   "path": "basic_identity.requirement_summary",
+   "name": "需求摘要",
+   "type": "string",
+   "meaning": "本次委托的交付目标",
+   "provides": [
+    "需求",
+    "消息"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "基础标识"
+  },
+  {
+   "id": "I006",
+   "path": "basic_identity.business_goal",
+   "name": "业务目标",
+   "type": "string",
+   "meaning": "期望达到的业务效果",
+   "provides": [
+    "需求",
+    "消息"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "基础标识"
+  },
+  {
+   "id": "I007",
+   "path": "basic_identity.related_links",
+   "name": "材料链接",
+   "type": "{prd_urls:string[],design_urls:string[],repo_branches_or_prs:string[]}",
+   "meaning": "需求、设计、仓库或变更引用",
+   "provides": [
+    "消息",
+    "需求"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "基础标识"
+  },
+  {
+   "id": "I008",
+   "path": "classification.test_levels",
+   "name": "测试层次",
+   "type": "TestLevel[]",
+   "meaning": "按对象和交付阶段识别",
+   "provides": [
+    "消息",
+    "需求"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "测试定性"
+  },
+  {
+   "id": "I009",
+   "path": "classification.quality_attributes",
+   "name": "质量属性",
+   "type": "QualityAttribute[]",
+   "meaning": "本次关注的质量特性",
+   "provides": [
+    "消息",
+    "需求"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "测试定性"
+  },
+  {
+   "id": "I010",
+   "path": "classification.test_approaches",
+   "name": "测试方法",
+   "type": "TestApproach[]",
+   "meaning": "本次指定或适用的方法",
+   "provides": [
+    "消息",
+    "规范"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "测试定性"
+  },
+  {
+   "id": "I011",
+   "path": "classification.urgency",
+   "name": "紧急程度",
+   "type": "\"ROUTINE\" | \"EXPEDITED\" | \"HOTFIX\"",
+   "meaning": "常规、加急或热修复",
+   "provides": [
+    "消息",
+    "发布"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "测试定性"
+  },
+  {
+   "id": "I012",
+   "path": "classification.risk_level",
+   "name": "风险等级",
+   "type": "\"LOW\" | \"MEDIUM\" | \"HIGH\" | \"CRITICAL\"",
+   "meaning": "项目规则下的影响等级",
+   "provides": [
+    "规范",
+    "需求"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "测试定性"
+  },
+  {
+   "id": "I013",
+   "path": "scope_and_changes.in_scope_modules",
+   "name": "范围内模块",
+   "type": "string[]",
+   "meaning": "本次明确覆盖的对象",
+   "provides": [
+    "需求",
+    "消息"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "范围与变更"
+  },
+  {
+   "id": "I014",
+   "path": "scope_and_changes.out_of_scope",
+   "name": "范围外事项",
+   "type": "string[]",
+   "meaning": "明确排除的范围",
+   "provides": [
+    "消息",
+    "需求"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "范围与变更"
+  },
+  {
+   "id": "I015",
+   "path": "scope_and_changes.change_points",
+   "name": "变更点",
+   "type": "string[]",
+   "meaning": "本次功能或实现差异",
+   "provides": [
+    "变更",
+    "需求"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "范围与变更"
+  },
+  {
+   "id": "I016",
+   "path": "scope_and_changes.upstream_downstream_deps",
+   "name": "上下游依赖",
+   "type": "string[]",
+   "meaning": "涉及的服务与调用关系",
+   "provides": [
+    "设计",
+    "变更"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "范围与变更"
+  },
+  {
+   "id": "I017",
+   "path": "acceptance_criteria.functional_expectations",
+   "name": "功能预期",
+   "type": "string[]",
+   "meaning": "有效验收规则及可观察结果",
+   "provides": [
+    "需求",
+    "裁决"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "准出与验收"
+  },
+  {
+   "id": "I018",
+   "path": "acceptance_criteria.entry_criteria",
+   "name": "准入条件",
+   "type": "string[]",
+   "meaning": "已生效的活动开始条件",
+   "provides": [
+    "规范",
+    "需求"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "准出与验收"
+  },
+  {
+   "id": "I019",
+   "path": "acceptance_criteria.exit_criteria",
+   "name": "退出条件",
+   "type": "{max_open_p0:number,max_open_p1:number,pass_rate_threshold?:number,custom_gates?:string[]}",
+   "meaning": "当前质量等级适用的通过策略",
+   "provides": [
+    "规范",
+    "裁决"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "准出与验收"
+  },
+  {
+   "id": "I020",
+   "path": "environment_and_data.target_env",
+   "name": "目标环境",
+   "type": "string",
+   "meaning": "具体活动要使用的测试环境",
+   "provides": [
+    "环境",
+    "消息"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "环境与数据"
+  },
+  {
+   "id": "I021",
+   "path": "environment_and_data.access_and_accounts",
+   "name": "访问与账号引用",
+   "type": "string[]",
+   "meaning": "仅保存访问授权与测试账号引用",
+   "provides": [
+    "授权"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "环境与数据"
+  },
+  {
+   "id": "I022",
+   "path": "environment_and_data.test_data_reqs",
+   "name": "测试数据要求",
+   "type": "string",
+   "meaning": "数据规模、状态或准备要求",
+   "provides": [
+    "设计",
+    "用例"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "环境与数据"
+  },
+  {
+   "id": "I023",
+   "path": "environment_and_data.mock_or_third_party",
+   "name": "第三方与模拟依赖",
+   "type": "string[]",
+   "meaning": "外部服务或替代服务条件",
+   "provides": [
+    "设计",
+    "环境"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "环境与数据"
+  },
+  {
+   "id": "I024",
+   "path": "schedule_and_constraints.estimated_handover_time",
+   "name": "预计提测时间",
+   "type": "string",
+   "meaning": "预计可供测试的时点",
+   "provides": [
+    "消息",
+    "发布"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "排期与资源"
+  },
+  {
+   "id": "I025",
+   "path": "schedule_and_constraints.target_release_time",
+   "name": "目标发布时间",
+   "type": "string",
+   "meaning": "预期投产时点",
+   "provides": [
+    "发布",
+    "消息"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "排期与资源"
+  },
+  {
+   "id": "I026",
+   "path": "schedule_and_constraints.known_blockers",
+   "name": "已知阻塞",
+   "type": "string[]",
+   "meaning": "当前已知的依赖和限制",
+   "provides": [
+    "消息",
+    "环境"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "排期与资源"
+  },
+  {
+   "id": "I027",
+   "path": "domain_extensions.static_code.repo_url",
+   "name": "代码仓库",
+   "type": "string",
+   "meaning": "被分析仓库的受控地址",
+   "provides": [
+    "代码",
+    "消息"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I028",
+   "path": "domain_extensions.static_code.branch_or_commit",
+   "name": "分支或提交",
+   "type": "string",
+   "meaning": "目标代码修订",
+   "provides": [
+    "变更",
+    "代码"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I029",
+   "path": "domain_extensions.static_code.rule_set",
+   "name": "检查规则集",
+   "type": "string",
+   "meaning": "静态分析规则及版本",
+   "provides": [
+    "规范",
+    "代码"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I030",
+   "path": "domain_extensions.static_code.quality_gate_threshold",
+   "name": "质量阈值",
+   "type": "string",
+   "meaning": "适用的代码质量判断口径",
+   "provides": [
+    "规范",
+    "裁决"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I031",
+   "path": "domain_extensions.exploratory.exploratory_charter",
+   "name": "探索章程",
+   "type": "string",
+   "meaning": "探索目标和边界",
+   "provides": [
+    "消息",
+    "需求"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I032",
+   "path": "domain_extensions.exploratory.focus_risk_areas",
+   "name": "重点风险区域",
+   "type": "string[]",
+   "meaning": "已知易错路径",
+   "provides": [
+    "缺陷",
+    "事故"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I033",
+   "path": "domain_extensions.exploratory.time_box_hours",
+   "name": "探索时间盒",
+   "type": "number",
+   "meaning": "可用时长（小时）",
+   "provides": [
+    "消息",
+    "规范"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I034",
+   "path": "domain_extensions.exploratory.tester_skill_level",
+   "name": "所需技能等级",
+   "type": "string",
+   "meaning": "专业能力建议",
+   "provides": [
+    "规范"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I035",
+   "path": "domain_extensions.pre_release.release_window",
+   "name": "发布窗口",
+   "type": "string",
+   "meaning": "获准的发布时段",
+   "provides": [
+    "发布"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I036",
+   "path": "domain_extensions.pre_release.config_parity_verified",
+   "name": "配置一致性",
+   "type": "boolean",
+   "meaning": "两套配置是否经比对一致",
+   "provides": [
+    "环境",
+    "发布"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I037",
+   "path": "domain_extensions.pre_release.rollback_check_required",
+   "name": "回退检查要求",
+   "type": "boolean",
+   "meaning": "是否需要验证回退路径",
+   "provides": [
+    "发布",
+    "规范"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I038",
+   "path": "domain_extensions.performance.workload_model",
+   "name": "负载模型",
+   "type": "string",
+   "meaning": "流量分布和并发方式",
+   "provides": [
+    "需求",
+    "规范"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "性能指标"
+  },
+  {
+   "id": "I039",
+   "path": "domain_extensions.performance.target_qps_or_tps",
+   "name": "目标吞吐量",
+   "type": "number",
+   "meaning": "指标及单位 QPS 或 TPS",
+   "provides": [
+    "需求",
+    "裁决"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "性能指标"
+  },
+  {
+   "id": "I040",
+   "path": "domain_extensions.performance.sla_latency_ms",
+   "name": "响应时间目标",
+   "type": "{p95?:number,p99?:number}",
+   "meaning": "P95 和 P99 的毫秒约束",
+   "provides": [
+    "需求",
+    "裁决"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "性能指标"
+  },
+  {
+   "id": "I041",
+   "path": "domain_extensions.performance.error_rate_limit",
+   "name": "错误率上限",
+   "type": "number",
+   "meaning": "有效约定的错误比例",
+   "provides": [
+    "需求",
+    "裁决"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "性能指标"
+  },
+  {
+   "id": "I042",
+   "path": "domain_extensions.performance.data_volume_baseline",
+   "name": "基线数据量",
+   "type": "string",
+   "meaning": "与目标可比的数据规模",
+   "provides": [
+    "环境",
+    "规范"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "性能指标"
+  },
+  {
+   "id": "I043",
+   "path": "domain_extensions.compatibility.os_matrix",
+   "name": "操作系统矩阵",
+   "type": "string[]",
+   "meaning": "应覆盖的系统版本",
+   "provides": [
+    "规范",
+    "需求"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I044",
+   "path": "domain_extensions.compatibility.browser_or_device_matrix",
+   "name": "浏览器与设备矩阵",
+   "type": "string[]",
+   "meaning": "适用的客户端组合",
+   "provides": [
+    "规范",
+    "需求"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I045",
+   "path": "domain_extensions.compatibility.network_conditions",
+   "name": "网络条件",
+   "type": "string[]",
+   "meaning": "所需网络特性",
+   "provides": [
+    "规范",
+    "需求"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I046",
+   "path": "domain_extensions.security.compliance_level",
+   "name": "合规级别",
+   "type": "string",
+   "meaning": "适用的合规要求",
+   "provides": [
+    "规范",
+    "需求"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I047",
+   "path": "domain_extensions.security.sensitive_data_types",
+   "name": "敏感数据类型",
+   "type": "string[]",
+   "meaning": "涉及的数据分类",
+   "provides": [
+    "设计",
+    "规范"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I048",
+   "path": "domain_extensions.security.auth_scope",
+   "name": "授权范围",
+   "type": "string",
+   "meaning": "已核验的操作对象和范围",
+   "provides": [
+    "授权"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I049",
+   "path": "domain_extensions.security.pentest_authorized",
+   "name": "专项授权状态",
+   "type": "boolean",
+   "meaning": "原始授权记录是否有效",
+   "provides": [
+    "授权"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I050",
+   "path": "domain_extensions.reliability.fault_injection_scenarios",
+   "name": "故障场景",
+   "type": "string[]",
+   "meaning": "已约定的可靠性场景",
+   "provides": [
+    "需求",
+    "规范"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I051",
+   "path": "domain_extensions.reliability.degradation_expectations",
+   "name": "降级预期",
+   "type": "string",
+   "meaning": "能够接受的服务表现",
+   "provides": [
+    "需求",
+    "设计"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I052",
+   "path": "domain_extensions.automation.ci_cd_trigger",
+   "name": "流水线触发条件",
+   "type": "string",
+   "meaning": "现行自动化任务的启动条件",
+   "provides": [
+    "代码",
+    "规范"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I053",
+   "path": "domain_extensions.automation.framework_or_repo",
+   "name": "自动化框架与仓库",
+   "type": "string",
+   "meaning": "现有脚本和运行环境引用",
+   "provides": [
+    "代码",
+    "用例"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I054",
+   "path": "domain_extensions.edm_package.package_checksum",
+   "name": "安装包摘要",
+   "type": "string",
+   "meaning": "安装包的内容校验摘要",
+   "provides": [
+    "发布",
+    "附件"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I055",
+   "path": "domain_extensions.edm_package.target_os_arch",
+   "name": "目标架构",
+   "type": "string[]",
+   "meaning": "目标平台与处理器架构",
+   "provides": [
+    "发布",
+    "需求"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I056",
+   "path": "domain_extensions.edm_package.install_and_upgrade_mode",
+   "name": "安装与升级方式",
+   "type": "string",
+   "meaning": "全新安装或升级路径",
+   "provides": [
+    "需求",
+    "规范"
+   ],
+   "origin": "Master §8.2",
+   "revision": "1.0",
+   "category": "专项扩展"
+  },
+  {
+   "id": "I057",
+   "path": "context_ext.target_build",
+   "name": "目标构建版本",
+   "type": "string",
+   "meaning": "本次委托指定的待测构建",
+   "provides": [
+    "发布",
+    "消息"
+   ],
+   "origin": "建议扩展",
+   "revision": "1.0",
+   "category": "构建与环境"
+  },
+  {
+   "id": "I058",
+   "path": "context_ext.deployed_build",
+   "name": "实际部署版本",
+   "type": "string",
+   "meaning": "目标环境在观测时实际运行的构建",
+   "provides": [
+    "环境"
+   ],
+   "origin": "建议扩展",
+   "revision": "1.0",
+   "category": "构建与环境"
+  },
+  {
+   "id": "I059",
+   "path": "context_ext.historical_cases",
+   "name": "历史用例",
+   "type": "string[]",
+   "meaning": "已有测试覆盖的引用",
+   "provides": [
+    "用例"
+   ],
+   "origin": "建议扩展",
+   "revision": "1.0",
+   "category": "历史资产"
+  },
+  {
+   "id": "I060",
+   "path": "context_ext.known_defects",
+   "name": "历史缺陷",
+   "type": "string[]",
+   "meaning": "相关缺陷及其验证范围",
+   "provides": [
+    "缺陷"
+   ],
+   "origin": "建议扩展",
+   "revision": "1.0",
+   "category": "历史资产"
+  },
+  {
+   "id": "I061",
+   "path": "context_ext.incident_refs",
+   "name": "事故记录",
+   "type": "string[]",
+   "meaning": "历史问题和复盘引用",
+   "provides": [
+    "事故"
+   ],
+   "origin": "建议扩展",
+   "revision": "1.0",
+   "category": "历史资产"
+  },
+  {
+   "id": "I062",
+   "path": "context_ext.performance_env",
+   "name": "性能测试环境",
+   "type": "string",
+   "meaning": "性能活动的独立环境",
+   "provides": [
+    "环境",
+    "消息"
+   ],
+   "origin": "建议扩展",
+   "revision": "1.0",
+   "category": "构建与环境"
+  },
+  {
+   "id": "I063",
+   "path": "context_ext.api_contract",
+   "name": "接口契约",
+   "type": "string",
+   "meaning": "适用接口说明及版本",
+   "provides": [
+    "接口",
+    "设计"
+   ],
+   "origin": "建议扩展",
+   "revision": "1.0",
+   "category": "接口契约"
+  },
+  {
+   "id": "I064",
+   "path": "context_ext.regression_manifest",
+   "name": "回归执行清单",
+   "type": "string[]",
+   "meaning": "已冻结的原用例与缺陷验证范围",
+   "provides": [
+    "用例",
+    "裁决"
+   ],
+   "origin": "建议扩展",
+   "revision": "1.0",
+   "category": "历史资产"
+  }
+ ],
+ "templates": [
+  {
+   "id": "TPL_BASE_CORE",
+   "name": "通用基础",
+   "kind": "基础",
+   "trigger": "所有明确测试委托",
+   "revision": "1.0",
+   "rules": [
+    {
+     "item_id": "I001",
+     "required_level": "HARD",
+     "required_for": "HANDOFF",
+     "activity": "按实际活动分别判断",
+     "applies_when": "该活动适用",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I002",
+     "required_level": "HARD",
+     "required_for": "TASK_CREATION",
+     "activity": "按实际活动分别判断",
+     "applies_when": "该活动适用",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I003",
+     "required_level": "HARD",
+     "required_for": "TASK_CREATION",
+     "activity": "按实际活动分别判断",
+     "applies_when": "已选项目归属，非工作空间直属",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I004",
+     "required_level": "HARD",
+     "required_for": "TASK_CREATION",
+     "activity": "按实际活动分别判断",
+     "applies_when": "走工作空间直属路径",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I005",
+     "required_level": "HARD",
+     "required_for": "HANDOFF",
+     "activity": "按实际活动分别判断",
+     "applies_when": "该活动适用",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I006",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "按实际活动分别判断",
+     "applies_when": "该活动适用",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I007",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "按实际活动分别判断",
+     "applies_when": "存在外部材料",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I008",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "按实际活动分别判断",
+     "applies_when": "该活动适用",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I009",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "按实际活动分别判断",
+     "applies_when": "该活动适用",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I010",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "按实际活动分别判断",
+     "applies_when": "该活动适用",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I011",
+     "required_level": "OPTIONAL",
+     "required_for": "PLANNING",
+     "activity": "按实际活动分别判断",
+     "applies_when": "该活动适用",
+     "missing_action": "留给 Leader 按需细化",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I012",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "按实际活动分别判断",
+     "applies_when": "该活动适用",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I013",
+     "required_level": "HARD",
+     "required_for": "HANDOFF",
+     "activity": "按实际活动分别判断",
+     "applies_when": "该活动适用",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I014",
+     "required_level": "OPTIONAL",
+     "required_for": "PLANNING",
+     "activity": "按实际活动分别判断",
+     "applies_when": "该活动适用",
+     "missing_action": "留给 Leader 按需细化",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I015",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "按实际活动分别判断",
+     "applies_when": "涉及变更",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I016",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "按实际活动分别判断",
+     "applies_when": "存在集成依赖",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I017",
+     "required_level": "HARD",
+     "required_for": "JUDGMENT",
+     "activity": "按实际活动分别判断",
+     "applies_when": "判定业务功能",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I018",
+     "required_level": "SOFT",
+     "required_for": "EXECUTION",
+     "activity": "按实际活动分别判断",
+     "applies_when": "存在适用准入策略",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I019",
+     "required_level": "HARD",
+     "required_for": "JUDGMENT",
+     "activity": "按实际活动分别判断",
+     "applies_when": "出具整体质量结论",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I020",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "按实际活动分别判断",
+     "applies_when": "需要运行环境的非性能活动",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I021",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "按实际活动分别判断",
+     "applies_when": "需要受限访问",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I022",
+     "required_level": "SOFT",
+     "required_for": "EXECUTION",
+     "activity": "按实际活动分别判断",
+     "applies_when": "需准备测试数据",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I023",
+     "required_level": "SOFT",
+     "required_for": "EXECUTION",
+     "activity": "按实际活动分别判断",
+     "applies_when": "依赖外部服务",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I024",
+     "required_level": "OPTIONAL",
+     "required_for": "PLANNING",
+     "activity": "按实际活动分别判断",
+     "applies_when": "有提测安排",
+     "missing_action": "留给 Leader 按需细化",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I025",
+     "required_level": "OPTIONAL",
+     "required_for": "PLANNING",
+     "activity": "按实际活动分别判断",
+     "applies_when": "有发布计划",
+     "missing_action": "留给 Leader 按需细化",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I026",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "按实际活动分别判断",
+     "applies_when": "存在阻塞线索",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I057",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "按实际活动分别判断",
+     "applies_when": "指定构建的动态测试",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I058",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "按实际活动分别判断",
+     "applies_when": "需核对部署版本",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    }
+   ]
+  },
+  {
+   "id": "TPL_LVL_STATIC_CODE",
+   "name": "静态代码",
+   "kind": "层次",
+   "trigger": "STATIC_CODE",
+   "revision": "1.0",
+   "rules": [
+    {
+     "item_id": "I027",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "静态代码",
+     "applies_when": "该活动适用",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I028",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "静态代码",
+     "applies_when": "该活动适用",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I029",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "静态代码",
+     "applies_when": "该活动适用",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I030",
+     "required_level": "HARD",
+     "required_for": "JUDGMENT",
+     "activity": "静态代码",
+     "applies_when": "按阈值判定",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    }
+   ]
+  },
+  {
+   "id": "TPL_LVL_API",
+   "name": "接口集成",
+   "kind": "层次",
+   "trigger": "API_INTEGRATION",
+   "revision": "1.0",
+   "rules": [
+    {
+     "item_id": "I063",
+     "required_level": "HARD",
+     "required_for": "JUDGMENT",
+     "activity": "接口集成",
+     "applies_when": "依据接口契约判定",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I016",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "接口集成",
+     "applies_when": "存在集成依赖",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I023",
+     "required_level": "SOFT",
+     "required_for": "EXECUTION",
+     "activity": "接口集成",
+     "applies_when": "依赖外部服务",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I021",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "接口集成",
+     "applies_when": "需要受限访问",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    }
+   ]
+  },
+  {
+   "id": "TPL_LVL_E2E_UI",
+   "name": "端到端界面",
+   "kind": "层次",
+   "trigger": "SYSTEM_E2E_UI",
+   "revision": "1.0",
+   "rules": [
+    {
+     "item_id": "I044",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "端到端界面",
+     "applies_when": "涉及客户端",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I020",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "端到端界面",
+     "applies_when": "需要运行环境的非性能活动",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I022",
+     "required_level": "SOFT",
+     "required_for": "EXECUTION",
+     "activity": "端到端界面",
+     "applies_when": "需准备测试数据",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I021",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "端到端界面",
+     "applies_when": "需要受限访问",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    }
+   ]
+  },
+  {
+   "id": "TPL_LVL_PRE_RELEASE",
+   "name": "发布前验证",
+   "kind": "层次",
+   "trigger": "PRE_RELEASE",
+   "revision": "1.0",
+   "rules": [
+    {
+     "item_id": "I035",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "发布前验证",
+     "applies_when": "受发布窗口约束",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I036",
+     "required_level": "HARD",
+     "required_for": "JUDGMENT",
+     "activity": "发布前验证",
+     "applies_when": "需判定配置一致性",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I037",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "发布前验证",
+     "applies_when": "包含回退要求",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I058",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "发布前验证",
+     "applies_when": "需核对部署版本",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    }
+   ]
+  },
+  {
+   "id": "TPL_QA_FUNCTIONAL",
+   "name": "功能测试",
+   "kind": "质量",
+   "trigger": "FUNCTIONAL",
+   "revision": "1.0",
+   "rules": [
+    {
+     "item_id": "I017",
+     "required_level": "HARD",
+     "required_for": "JUDGMENT",
+     "activity": "功能测试",
+     "applies_when": "判定业务功能",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I013",
+     "required_level": "HARD",
+     "required_for": "HANDOFF",
+     "activity": "功能测试",
+     "applies_when": "该活动适用",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I022",
+     "required_level": "SOFT",
+     "required_for": "EXECUTION",
+     "activity": "功能测试",
+     "applies_when": "需准备测试数据",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I059",
+     "required_level": "OPTIONAL",
+     "required_for": "PLANNING",
+     "activity": "功能测试",
+     "applies_when": "有可复用覆盖",
+     "missing_action": "留给 Leader 按需细化",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    }
+   ]
+  },
+  {
+   "id": "TPL_QA_PERFORMANCE",
+   "name": "性能测试",
+   "kind": "质量",
+   "trigger": "PERFORMANCE",
+   "revision": "1.0",
+   "rules": [
+    {
+     "item_id": "I062",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "性能测试",
+     "applies_when": "性能活动",
+     "missing_action": "性能执行等待可用环境，独立功能活动继续",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I038",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "性能测试",
+     "applies_when": "该活动适用",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I039",
+     "required_level": "HARD",
+     "required_for": "JUDGMENT",
+     "activity": "性能测试",
+     "applies_when": "适用吞吐量目标",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I040",
+     "required_level": "HARD",
+     "required_for": "JUDGMENT",
+     "activity": "性能测试",
+     "applies_when": "适用延迟目标",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I041",
+     "required_level": "HARD",
+     "required_for": "JUDGMENT",
+     "activity": "性能测试",
+     "applies_when": "适用错误率目标",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I042",
+     "required_level": "SOFT",
+     "required_for": "EXECUTION",
+     "activity": "性能测试",
+     "applies_when": "受数据规模影响",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    }
+   ]
+  },
+  {
+   "id": "TPL_QA_SECURITY",
+   "name": "安全测试",
+   "kind": "质量",
+   "trigger": "SECURITY",
+   "revision": "1.0",
+   "rules": [
+    {
+     "item_id": "I046",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "安全测试",
+     "applies_when": "该活动适用",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I047",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "安全测试",
+     "applies_when": "该活动适用",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I048",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "安全测试",
+     "applies_when": "既有政策要求授权",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I049",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "安全测试",
+     "applies_when": "既有政策要求专项授权",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    }
+   ]
+  },
+  {
+   "id": "TPL_QA_COMPATIBILITY",
+   "name": "兼容性测试",
+   "kind": "质量",
+   "trigger": "COMPATIBILITY",
+   "revision": "1.0",
+   "rules": [
+    {
+     "item_id": "I043",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "兼容性测试",
+     "applies_when": "涉及多系统",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I044",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "兼容性测试",
+     "applies_when": "涉及客户端",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I045",
+     "required_level": "OPTIONAL",
+     "required_for": "PLANNING",
+     "activity": "兼容性测试",
+     "applies_when": "涉及网络条件",
+     "missing_action": "留给 Leader 按需细化",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    }
+   ]
+  },
+  {
+   "id": "TPL_QA_RELIABILITY",
+   "name": "可靠性测试",
+   "kind": "质量",
+   "trigger": "RELIABILITY",
+   "revision": "1.0",
+   "rules": [
+    {
+     "item_id": "I050",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "可靠性测试",
+     "applies_when": "涉及故障模拟",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I051",
+     "required_level": "HARD",
+     "required_for": "JUDGMENT",
+     "activity": "可靠性测试",
+     "applies_when": "该活动适用",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I048",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "可靠性测试",
+     "applies_when": "既有政策要求授权",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    }
+   ]
+  },
+  {
+   "id": "TPL_APP_EXPLORATORY",
+   "name": "探索性测试",
+   "kind": "方法",
+   "trigger": "EXPLORATORY",
+   "revision": "1.0",
+   "rules": [
+    {
+     "item_id": "I031",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "探索性测试",
+     "applies_when": "该活动适用",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I032",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "探索性测试",
+     "applies_when": "该活动适用",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I033",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "探索性测试",
+     "applies_when": "该活动适用",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I034",
+     "required_level": "OPTIONAL",
+     "required_for": "PLANNING",
+     "activity": "探索性测试",
+     "applies_when": "该活动适用",
+     "missing_action": "留给 Leader 按需细化",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    }
+   ]
+  },
+  {
+   "id": "TPL_APP_REGRESSION",
+   "name": "回归测试",
+   "kind": "方法",
+   "trigger": "SCRIPTED_REGRESSION",
+   "revision": "1.0",
+   "rules": [
+    {
+     "item_id": "I015",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "回归测试",
+     "applies_when": "涉及变更",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I059",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "回归测试",
+     "applies_when": "有可复用覆盖",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I060",
+     "required_level": "SOFT",
+     "required_for": "PLANNING",
+     "activity": "回归测试",
+     "applies_when": "涉及已知缺陷",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I061",
+     "required_level": "OPTIONAL",
+     "required_for": "PLANNING",
+     "activity": "回归测试",
+     "applies_when": "有相关事故",
+     "missing_action": "留给 Leader 按需细化",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I064",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "回归测试",
+     "applies_when": "明确要求按原清单重测",
+     "missing_action": "按原清单重测前找回原范围，不能以新清单代替",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I052",
+     "required_level": "OPTIONAL",
+     "required_for": "PLANNING",
+     "activity": "回归测试",
+     "applies_when": "流水线触发",
+     "missing_action": "留给 Leader 按需细化",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I053",
+     "required_level": "SOFT",
+     "required_for": "EXECUTION",
+     "activity": "回归测试",
+     "applies_when": "脚本执行",
+     "missing_action": "仅可引用获准默认值，否则保留缺口",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    }
+   ]
+  },
+  {
+   "id": "TPL_APP_SMOKE",
+   "name": "冒烟测试",
+   "kind": "方法",
+   "trigger": "SMOKE_SANITY",
+   "revision": "1.0",
+   "rules": [
+    {
+     "item_id": "I013",
+     "required_level": "HARD",
+     "required_for": "HANDOFF",
+     "activity": "冒烟测试",
+     "applies_when": "该活动适用",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I017",
+     "required_level": "HARD",
+     "required_for": "JUDGMENT",
+     "activity": "冒烟测试",
+     "applies_when": "判定业务功能",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I057",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "冒烟测试",
+     "applies_when": "指定构建的动态测试",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I058",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "冒烟测试",
+     "applies_when": "需核对部署版本",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    }
+   ]
+  },
+  {
+   "id": "TPL_ART_EDM_PKG",
+   "name": "EDM安装包",
+   "kind": "载体",
+   "trigger": "EDM_PACKAGE",
+   "revision": "1.0",
+   "rules": [
+    {
+     "item_id": "I054",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "EDM安装包",
+     "applies_when": "该活动适用",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I055",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "EDM安装包",
+     "applies_when": "该活动适用",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    },
+    {
+     "item_id": "I056",
+     "required_level": "HARD",
+     "required_for": "EXECUTION",
+     "activity": "EDM安装包",
+     "applies_when": "该活动适用",
+     "missing_action": "仅标记依赖活动缺口，获准补齐后重评",
+     "resume_when": "该项已核实或条件不再适用",
+     "item_revision": "1.0"
+    }
+   ]
+  }
+ ]
+}

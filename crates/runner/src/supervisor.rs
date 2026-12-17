@@ -17,11 +17,196 @@ use serde_json::{Value, json};
 use crate::{Result, coordinator::Claim, workspace::Workspace};
 
 #[cfg(windows)]
-use crate::inspector_protocol::{Attempt, Control};
+use crate::inspector_protocol::{AppServerAttempt, Attempt, Control};
+
+#[cfg(windows)]
+use std::{
+    cell::{Cell, RefCell},
+    process::ChildStdin,
+};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_FRAME_BYTES: u64 = 1024 * 1024;
+
+pub struct AppServerContext<'a> {
+    pub workspace: &'a Workspace,
+    pub claim: &'a Claim,
+    pub runner_id: &'a str,
+    pub knowledge: &'a [Value],
+}
+
+#[cfg(windows)]
+pub fn start_inspector_replay() -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    if env::var_os("COORDINATOR_INSPECTOR_TOKEN").is_none() {
+        return Ok(());
+    }
+    let mut inspector = env::current_exe()?;
+    inspector.set_file_name("runner-inspector.exe");
+    thread::Builder::new()
+        .name("inspector-replay".into())
+        .spawn(move || {
+            loop {
+                let _ = Command::new(&inspector)
+                .arg("retry-gaps")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                thread::sleep(Duration::from_secs(5));
+            }
+        })?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub struct ManagedAppServer {
+    child: Child,
+    control: Option<RefCell<ChildStdin>>,
+    expires_at: Cell<i64>,
+}
+
+#[cfg(windows)]
+impl ManagedAppServer {
+    pub fn start(
+        context: &AppServerContext<'_>,
+        executable: std::ffi::OsString,
+        expires_at: i64,
+    ) -> Result<(Self, Receiver<io::Result<Vec<u8>>>)> {
+        let mut inspector = env::current_exe()?;
+        inspector.set_file_name("runner-inspector.exe");
+        let mut command = Command::new(inspector);
+        context.workspace.configure_process(&mut command);
+        command
+            .arg("supervise")
+            .envs(
+                [
+                    "COORDINATOR_URL",
+                    "COORDINATOR_ADDR",
+                    "COORDINATOR_INSPECTOR_TOKEN",
+                    "RUNNER_INSPECTOR_ID",
+                ]
+                .into_iter()
+                .filter_map(|name| env::var_os(name).map(|value| (name, value))),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn()?;
+        let control = child
+            .stdin
+            .take()
+            .ok_or("Inspector control pipe unavailable")?;
+        let mut supervised = Self {
+            child,
+            control: Some(RefCell::new(control)),
+            expires_at: Cell::new(expires_at),
+        };
+        let frames = read_frames(&mut supervised.child)?;
+        let claim = context.claim;
+        supervised.send(&Control::StartAppServer {
+            attempt: AppServerAttempt {
+                attempt_id: claim.attempt_id,
+                generation: claim.generation,
+                runner_id: context.runner_id.into(),
+                role_id: claim.role_id.clone(),
+                workspace_id: context.workspace.id().into(),
+                lease_expires_at: expires_at,
+                executable: executable.into(),
+                outbox: context.workspace.inspector_outbox()?,
+            },
+        })?;
+        let ready: Value = serde_json::from_slice(&frames.recv_timeout(Duration::from_secs(8))??)?;
+        if ready["type"] != "managed_ready"
+            || ready["attempt_id"] != claim.attempt_id
+            || ready["generation"] != claim.generation
+            || ready["workspace_id"] != context.workspace.id()
+        {
+            return Err("independent Inspector did not admit this App Server attempt".into());
+        }
+        Ok((supervised, frames))
+    }
+
+    fn send(&self, frame: &Control) -> Result<()> {
+        let control = self
+            .control
+            .as_ref()
+            .ok_or("Inspector control pipe closed")?;
+        write_control(&mut *control.borrow_mut(), frame)
+    }
+
+    pub fn input(&self) -> impl Write + '_ {
+        RelayedInput {
+            inspector: self,
+            pending: Vec::new(),
+        }
+    }
+
+    pub fn renew(&self, expires_at: i64) -> Result<i64> {
+        if expires_at > self.expires_at.get() {
+            self.send(&Control::Renew {
+                lease_expires_at: expires_at,
+            })?;
+            self.expires_at.set(expires_at);
+        }
+        Ok(expires_at)
+    }
+
+    pub fn wait_for_job_exit(&mut self) -> Result<()> {
+        self.send(&Control::CloseAppServerInput)?;
+        if !wait_for_exit(&mut self.child, EXIT_TIMEOUT)?.success() {
+            return Err("independent Inspector reported unsuccessful App Server exit".into());
+        }
+        Ok(())
+    }
+
+    pub fn request_stop(&mut self) {
+        // EOF is the local stop request. Only Inspector can confirm the Job discharged.
+        self.control = None;
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ManagedAppServer {
+    fn drop(&mut self) {
+        self.request_stop();
+    }
+}
+
+#[cfg(windows)]
+struct RelayedInput<'a> {
+    inspector: &'a ManagedAppServer,
+    pending: Vec<u8>,
+}
+
+#[cfg(windows)]
+impl Write for RelayedInput<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.pending.len().saturating_add(bytes.len()) as u64 > MAX_FRAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "App Server request exceeded 1 MiB",
+            ));
+        }
+        self.pending.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let frame = serde_json::from_slice(&self.pending)?;
+        self.pending.clear();
+        self.inspector
+            .send(&Control::AppServerInput { frame })
+            .map_err(|error| io::Error::other(error.to_string()))
+    }
+}
 
 pub fn codex_probe() -> Result<()> {
     let executable = env::var_os("CODEX_BIN").unwrap_or_else(|| "codex".into());
@@ -209,7 +394,7 @@ pub fn run_web_observer(
                     "COORDINATOR_URL",
                     "COORDINATOR_ADDR",
                     "COORDINATOR_INSPECTOR_TOKEN",
-                    "RUNNER_INSPECTOR_ID",
+                    "SPECUS_ENROLLED_WORKER", "RUNNER_INSPECTOR_ID",
                 ]
                 .into_iter()
                 .filter_map(|key| env::var_os(key).map(|value| (key, value))),

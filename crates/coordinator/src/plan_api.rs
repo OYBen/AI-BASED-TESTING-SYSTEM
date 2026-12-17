@@ -60,6 +60,8 @@ pub(crate) struct ProposalDocument {
     pub(crate) wait_reason: Option<WaitReason>,
     #[serde(default)]
     pub(crate) items: Vec<DraftItem>,
+    #[serde(rename = "planner_receipt")]
+    pub(crate) _planner_receipt: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]

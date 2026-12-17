@@ -7,8 +7,10 @@ use crate::{
     evidence,
     group_delivery_api::Progress,
     human_api::{AuditEntry, HumanAction, HumanActor},
+    inspector::SoftAlert,
     model::{AttemptHistory, Error, Evidence, StopReceipt, Task},
     plan_api::Plan,
+    repeat_api::RepeatQuality,
     review_api::Review,
     store::{defects::Defect, delivery::Delivery},
     work_control_api::Current,
@@ -47,6 +49,8 @@ struct TaskView {
     expectation: Option<String>,
     control: Current,
     stop_receipt: Option<StopReceipt>,
+    inspector_alerts: Vec<SoftAlert>,
+    repeat_quality: Option<RepeatQuality>,
     attempts: Vec<AttemptHistory>,
     reviews: Vec<ReviewView>,
     defects: Vec<Defect>,
@@ -202,6 +206,8 @@ impl Store {
             None
         };
         Ok(TaskView {
+            inspector_alerts: self.inspector_alerts(task.id)?,
+            repeat_quality: present(self.repeat_quality(id))?,
             task,
             expectation,
             control,

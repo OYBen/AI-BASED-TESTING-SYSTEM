@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 use crate::{
     Result, codex_fixture,
     coordinator::{Claim, WORKER_ROLE, verify_file},
-    path_from_env, supervisor,
+    path_from_env,
+    refund_rule::RefundAssertion as Expectation,
+    supervisor,
     workspace::Workspace,
 };
 
@@ -26,17 +28,6 @@ pub struct Report {
     pub outcome: &'static str,
     pub observed: bool,
     pub observations: Value,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Expectation {
-    scenario: String,
-    refund_id: String,
-    order_id: String,
-    amount_minor: i64,
-    currency: String,
-    status: String,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -74,19 +65,7 @@ impl Prepared {
             );
         }
         let expected: Expectation = serde_json::from_str(&claim.expectation)?;
-        if !matches!(
-            expected.scenario.as_str(),
-            "normal" | "violation" | "missing"
-        ) || !valid_id(&expected.refund_id)
-            || !valid_id(&expected.order_id)
-            || !valid_id(&expected.status)
-            || expected.amount_minor < 0
-            || expected.currency.len() != 3
-            || !expected
-                .currency
-                .bytes()
-                .all(|byte| byte.is_ascii_uppercase())
-        {
+        if !expected.valid() {
             return Err("invalid frozen refund expectation".into());
         }
         let exact_context = match (
@@ -132,7 +111,10 @@ impl Prepared {
             }
             Some(build.clone())
         } else {
-            None
+            claim
+                .workspace_execution
+                .as_ref()
+                .map(|execution| execution.target_build.clone())
         };
         let mut observers = claim
             .manifest
@@ -174,6 +156,7 @@ impl Prepared {
         workspace: &Workspace,
         claim: &Claim,
         runner_id: &str,
+        knowledge: &[Value],
         lease: &mut impl FnMut() -> Result<i64>,
     ) -> Report {
         let api = self.observe_api();
@@ -187,7 +170,16 @@ impl Prepared {
             "browser_observer_digest": self.web_observer_digest,
             "decision": { "outcome": outcome, "reason": reason },
         });
-        observations["codex_analysis"] = codex_mode.analyze(&observations, workspace, lease);
+        observations["codex_analysis"] = codex_mode.analyze(
+            &observations,
+            &supervisor::AppServerContext {
+                workspace,
+                claim,
+                runner_id,
+                knowledge,
+            },
+            lease,
+        );
         Report {
             outcome,
             observed,
@@ -261,7 +253,7 @@ impl Prepared {
                 "observed environment does not match the pinned target build",
             );
         }
-        if !valid_id(&api.build_id)
+        if !valid_build_id(&api.build_id)
             || api.refund_id != self.expected.refund_id
             || api.order_id != self.expected.order_id
         {
@@ -305,6 +297,15 @@ fn valid_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn valid_build_id(value: &str) -> bool {
+    valid_id(value)
+        || (!value.is_empty()
+            && value.len() <= 128
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')))
 }
 
 fn observation_evidence(observation: Result<Observation>) -> Value {

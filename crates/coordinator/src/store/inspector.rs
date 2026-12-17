@@ -2,13 +2,21 @@ use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::{
     inspector::{
-        CommandReceipt, InspectorReportIdentity, NodeRegistration, Observation, RegisterNode,
+        AppServerBinding, AppServerProgress, CommandReceipt, CommandReceiptInput,
+        InspectorReportIdentity, NodeRegistration, Observation, ObservationGap, RegisterNode,
         SoftAlert, StopCommand,
     },
     model::{Error, StopReceipt},
 };
 
 use super::{Store, fenced_attempt, require_active, transition, valid_text, valid_workspace_id};
+
+const APP_SERVER_POLICY: &str = "app-server-turn-v1";
+const MODEL_WAIT_SECONDS: i64 = 5;
+const NO_PROGRESS_SECONDS: i64 = 8;
+const MIN_SAMPLE_GAP_SECONDS: i64 = 2;
+const MAX_SAMPLE_GAP_SECONDS: i64 = 4;
+const SAMPLE_FRESHNESS_SECONDS: i64 = 3;
 
 impl Store {
     pub(crate) fn register_inspector(
@@ -82,6 +90,44 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub(crate) fn bind_inspector_app_server(
+        &mut self,
+        attempt_id: i64,
+        binding: AppServerBinding,
+        now: i64,
+    ) -> Result<(), Error> {
+        if !valid_workspace_id(&binding.workspace_id) || binding.fence.role_id.is_none() {
+            return Err(Error::BadRequest(
+                "app server binding requires workspace and role",
+            ));
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let attempt = fenced_attempt(&tx, attempt_id, &binding.fence)?;
+        if super::shared_codex_turn::is_shared(&tx, attempt_id)? {
+            return Err(Error::Conflict("shared Codex attempt requires shared turn evidence"));
+        }
+        require_active(&attempt, now, &["running"])?;
+        let valid: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM inspector_nodes i JOIN attempts a ON a.runner_id=i.runner_id
+                WHERE a.id=?1 AND i.inspector_id=?2 AND a.workspace_id=?3)",
+            params![attempt_id,binding.inspector_id,binding.workspace_id], |row|row.get(0),
+        )?;
+        if !valid {
+            return Err(Error::Conflict(
+                "app server binding does not match inspector and workspace",
+            ));
+        }
+        tx.execute(
+            "INSERT INTO inspector_app_server_bindings(attempt_id,inspector_id,workspace_id,bound_at)
+             VALUES(?1,?2,?3,?4) ON CONFLICT(attempt_id) DO NOTHING",
+            params![attempt_id,binding.inspector_id,binding.workspace_id,now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn inspector_observation(
         &mut self,
         report: Observation,
@@ -102,6 +148,7 @@ impl Store {
         let attempt = fenced_attempt(&tx, identity.attempt_id, &identity.fence)?;
         require_active(&attempt, now, &["claimed", "loaded", "running"])?;
         match_observation(&tx, identity)?;
+        let binding = app_server_binding(&tx, identity)?;
         let previous: Option<String> = tx
             .query_row(
                 "SELECT kind FROM inspector_reports WHERE attempt_id = ?1 AND kind != 'receipt'
@@ -110,9 +157,21 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?;
+        let raise = match (binding, report.app_server.as_ref()) {
+            (Some(bound_at), Some(progress)) => {
+                require_active(&attempt, now, &["running"])?;
+                app_server_alert(&tx, identity, progress, incoming_kind, bound_at, now)?
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(Error::Conflict(
+                    "app server observations require managed binding and evidence",
+                ));
+            }
+            (None, None) => previous.as_deref() == Some(incoming_kind),
+        };
         insert_report(&tx, identity, None, incoming_kind, &payload, now)?;
         if let Some(alert) = report.kind.soft_alert()
-            && previous.as_deref() == Some(incoming_kind)
+            && raise
         {
             // An alert records two consecutive observations of the same condition. It grants no authority to intervene.
             tx.execute(
@@ -125,21 +184,136 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn record_inspector_gap(
+        &mut self,
+        gap: ObservationGap,
+        now: i64,
+    ) -> Result<(), Error> {
+        let ObservationGap {
+            kind: crate::inspector::GapKind::ObservationInsufficient,
+            workload: crate::inspector::GapWorkload::AppServer,
+            inspector_id,
+            attempt_id,
+            workspace_id,
+            observed_at,
+            cause,
+            fence,
+        } = gap;
+        if observed_at <= 0 || observed_at > now + 5 || fence.role_id.is_none() {
+            return Err(Error::BadRequest("invalid inspector gap observation"));
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Validate the historical fence, without requiring a live lease.
+        fenced_attempt(&tx, attempt_id, &fence)?;
+        let valid: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM inspector_app_server_bindings b
+             JOIN inspector_nodes i ON i.inspector_id=b.inspector_id
+             WHERE b.attempt_id=?1 AND b.inspector_id=?2 AND b.workspace_id=?3
+               AND i.runner_id=?4 AND b.bound_at<=?5)",
+            params![
+                attempt_id,
+                inspector_id,
+                workspace_id,
+                fence.runner_id,
+                observed_at
+            ],
+            |row| row.get(0),
+        )?;
+        if !valid {
+            return Err(Error::Conflict(
+                "observation gap does not match a managed attempt",
+            ));
+        }
+        let prior: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT observed_at,cause FROM inspector_observation_gaps WHERE attempt_id=?1",
+                [attempt_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((first_at, first_cause)) = prior {
+            return if first_at == observed_at && first_cause == cause.as_str() {
+                Ok(())
+            } else {
+                Err(Error::Conflict(
+                    "the attempt already has a different observation gap",
+                ))
+            };
+        }
+        tx.execute(
+            "INSERT INTO inspector_observation_gaps(attempt_id,observed_at,received_at,cause) VALUES(?1,?2,?3,?4)",
+            params![attempt_id,observed_at,now,cause.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn inspector_receipt(
         &mut self,
         command_id: i64,
         report: CommandReceipt,
         now: i64,
     ) -> Result<(), Error> {
+        self.receive_inspector_receipt(
+            command_id,
+            CommandReceiptInput {
+                report,
+                receipt_state: None,
+            },
+            now,
+        )
+    }
+
+    pub(crate) fn receive_inspector_receipt(
+        &mut self,
+        command_id: i64,
+        input: CommandReceiptInput,
+        now: i64,
+    ) -> Result<(), Error> {
+        let report = input.report;
+        let mut payload = serde_json::to_string(&report)?;
+        if let Some(kind) = input.receipt_state {
+            let mut document = serde_json::to_value(&report)?;
+            document["receipt_state"] = serde_json::to_value(kind)?;
+            payload = serde_json::to_string(&document)?;
+        }
+        let result = if report.exit_observed && input.receipt_state.is_some() {
+            Err(Error::BadRequest(
+                "node receipt state conflicts with confirmed exit",
+            ))
+        } else {
+            self.apply_inspector_receipt(command_id, &report, &payload, now)
+        };
+        if let Err(
+            error @ (Error::BadRequest(_)
+            | Error::Conflict(_)
+            | Error::NotFound
+            | Error::Forbidden(_)),
+        ) = &result
+        {
+            self.record_unaccepted_receipt(command_id, &report.identity, &payload, error, now)?;
+        }
+        result
+    }
+
+    fn apply_inspector_receipt(
+        &mut self,
+        command_id: i64,
+        report: &CommandReceipt,
+        payload: &str,
+        now: i64,
+    ) -> Result<(), Error> {
         if !valid_text(&report.observation, 2_048) {
             return Err(Error::BadRequest("invalid inspector receipt detail"));
         }
-        let payload = serde_json::to_string(&report)?;
         let identity = &report.identity;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if report_is_duplicate(&tx, identity, Some(command_id), "receipt", &payload, now)? {
+        if report_is_duplicate(&tx, identity, Some(command_id), "receipt", payload, now)? {
             return Ok(());
         }
         let (attempt_id, confirmed_at): (i64, Option<i64>) = tx
@@ -162,17 +336,110 @@ impl Store {
             ));
         }
         match_observation(&tx, identity)?;
-        insert_report(&tx, identity, Some(command_id), "receipt", &payload, now)?;
+        app_server_binding(&tx, identity)?;
+        insert_report(&tx, identity, Some(command_id), "receipt", payload, now)?;
         if report.exit_observed {
             let receipt = StopReceipt {
                 fence: identity.fence.clone(),
                 inspector_id: identity.inspector_id.clone(),
                 observed_at: identity.observed_at,
-                observation: report.observation,
+                observation: report.observation.clone(),
             };
             confirm_exit(&tx, attempt_id, &receipt, now)?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    fn record_unaccepted_receipt(
+        &self,
+        command_id: i64,
+        identity: &InspectorReportIdentity,
+        payload: &str,
+        error: &Error,
+        now: i64,
+    ) -> Result<(), Error> {
+        let inspector_runner: Option<String> = self
+            .db
+            .query_row(
+                "SELECT runner_id FROM inspector_nodes WHERE inspector_id=?1",
+                [&identity.inspector_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(inspector_runner) = inspector_runner else {
+            return Ok(());
+        };
+        let command = self.db.query_row(
+            "SELECT a.id,a.generation,a.runner_id,a.status,c.confirmed_at FROM inspector_commands c
+             JOIN attempts a ON a.id=c.attempt_id WHERE c.id=?1",
+            [command_id], |row| Ok((
+                row.get::<_,i64>(0)?, row.get::<_,i64>(1)?, row.get::<_,String>(2)?,
+                row.get::<_,String>(3)?, row.get::<_,Option<i64>>(4)?,
+            )),
+        ).optional()?;
+        let (attempt, outcome, reason) = match command {
+            Some((attempt, generation, runner, status, confirmed)) => {
+                let (outcome, reason) =
+                    if inspector_runner != runner || identity.fence.runner_id != runner {
+                        ("rejected", "runner_mismatch")
+                    } else if identity.attempt_id != attempt {
+                        ("rejected", "attempt_mismatch")
+                    } else if identity.fence.generation != generation {
+                        ("wrong_generation", "generation_mismatch")
+                    } else if confirmed.is_some() {
+                        ("late", "command_already_confirmed")
+                    } else if status != "stop_pending" {
+                        ("late", "attempt_no_longer_waiting")
+                    } else {
+                        let reason = match error {
+                            Error::BadRequest(
+                                "node receipt state conflicts with confirmed exit",
+                            ) => "conflicting_receipt_state",
+                            Error::BadRequest("invalid inspector receipt detail") => {
+                                "invalid_receipt_detail"
+                            }
+                            Error::BadRequest(
+                                "invalid inspector report sequence or observation time",
+                            ) => "invalid_sequence_or_observed_at",
+                            Error::BadRequest(
+                                "observation predates this attempt"
+                                | "stop observation predates this execution",
+                            ) => "observation_predates_attempt",
+                            Error::Conflict("stale or conflicting inspector report sequence") => {
+                                "stale_or_conflicting_sequence"
+                            }
+                            Error::Conflict(
+                                "report workspace does not match the attempt"
+                                | "report does not match the managed app server binding",
+                            ) => "observation_binding_mismatch",
+                            _ => "receipt_validation_failed",
+                        };
+                        ("rejected", reason)
+                    };
+                (Some(attempt), outcome, reason)
+            }
+            None => {
+                let attempt = self
+                    .db
+                    .query_row(
+                        "SELECT id FROM attempts WHERE id=?1 AND runner_id=?2",
+                        params![identity.attempt_id, inspector_runner],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .optional()?;
+                (attempt, "unknown", "unknown_command")
+            }
+        };
+        self.db.execute(
+            "INSERT INTO inspector_receipt_exceptions(command_id,attempt_id,inspector_id,reported_attempt_id,
+                    reported_generation,sequence,observed_at,received_at,outcome,reason,payload_sha256)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+             ON CONFLICT(command_id,inspector_id,sequence,payload_sha256,outcome) DO NOTHING",
+            params![command_id,attempt,identity.inspector_id,identity.attempt_id,identity.fence.generation,
+                identity.sequence,(identity.observed_at>0).then_some(identity.observed_at),now,outcome,reason,
+                crate::evidence::digest(payload.as_bytes())],
+        )?;
         Ok(())
     }
 
@@ -214,6 +481,153 @@ impl Store {
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+fn app_server_binding(
+    tx: &Transaction<'_>,
+    identity: &InspectorReportIdentity,
+) -> Result<Option<i64>, Error> {
+    let binding = tx.query_row(
+        "SELECT inspector_id, workspace_id, bound_at FROM inspector_app_server_bindings WHERE attempt_id=?1",
+        [identity.attempt_id],
+        |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_,i64>(2)?)),
+    ).optional()?;
+    if let Some((inspector, workspace, bound_at)) = binding {
+        if inspector != identity.inspector_id
+            || identity.workspace_id.as_deref() != Some(workspace.as_str())
+            || identity.fence.role_id.is_none()
+            || identity.observed_at < bound_at
+        {
+            return Err(Error::Conflict(
+                "report does not match the managed app server binding",
+            ));
+        }
+        return Ok(Some(bound_at));
+    }
+    Ok(None)
+}
+
+fn last_app_server_observation(
+    tx: &Transaction<'_>,
+    attempt: i64,
+    kind: &str,
+) -> Result<Option<(AppServerProgress, i64, i64)>, Error> {
+    let prior: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT payload, received_at FROM inspector_reports WHERE attempt_id=?1 AND kind=?2
+         AND json_type(payload,'$.app_server')='object' ORDER BY sequence DESC LIMIT 1",
+            params![attempt, kind],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    prior
+        .map(|(json, received)| {
+            let observation: Observation = serde_json::from_str(&json)?;
+            let evidence = observation
+                .app_server
+                .ok_or_else(|| Error::Internal("missing app server evidence".into()))?;
+            Ok((evidence, observation.identity.observed_at, received))
+        })
+        .transpose()
+}
+
+fn app_server_alert(
+    tx: &Transaction<'_>,
+    identity: &InspectorReportIdentity,
+    evidence: &AppServerProgress,
+    kind: &str,
+    bound_at: i64,
+    now: i64,
+) -> Result<bool, Error> {
+    if evidence.policy_version != APP_SERVER_POLICY
+        || evidence.phase != "turn"
+        || !matches!(
+            evidence.step.as_str(),
+            "turn_started" | "item_completed" | "turn_completed"
+        )
+        || !crate::evidence::valid_digest(&evidence.marker)
+        || evidence.last_progress_at < bound_at
+        || evidence.last_progress_at > identity.observed_at
+    {
+        return Err(Error::BadRequest("invalid app server progress evidence"));
+    }
+    let attempt = identity.attempt_id;
+    let latest = last_app_server_observation(tx, attempt, "progress")?;
+    if kind == "progress" {
+        let valid_step = match latest {
+            None => evidence.step == "turn_started",
+            Some((last, ..)) => {
+                last.step != "turn_completed"
+                    && evidence.step != "turn_started"
+                    && evidence.last_progress_at >= last.last_progress_at
+            }
+        };
+        let duplicate: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM inspector_reports WHERE attempt_id=?1 AND kind='progress'
+               AND json_extract(payload,'$.app_server.marker')=?2)",
+            params![attempt, evidence.marker],
+            |row| row.get(0),
+        )?;
+        if !valid_step
+            || duplicate
+            || evidence.wait_until.is_some()
+            || evidence.last_progress_at != identity.observed_at
+        {
+            return Err(Error::Conflict(
+                "app server progress is repeated or out of order",
+            ));
+        }
+        return Ok(false);
+    }
+    let Some((last, ..)) = latest else {
+        return Err(Error::Conflict("no verified app server turn start"));
+    };
+    if last.step == "turn_completed"
+        || evidence.marker != last.marker
+        || evidence.step != last.step
+        || evidence.last_progress_at != last.last_progress_at
+    {
+        return Err(Error::Conflict(
+            "observation does not reference latest app server progress",
+        ));
+    }
+    let wait = last_app_server_observation(tx, attempt, "business_wait")?;
+    if kind == "business_wait" {
+        if evidence.step != "turn_started"
+            || wait.is_some()
+            || identity.observed_at != evidence.last_progress_at
+            || evidence.wait_until != Some(evidence.last_progress_at + MODEL_WAIT_SECONDS)
+        {
+            return Err(Error::Conflict(
+                "app server waiting window is invalid or repeated",
+            ));
+        }
+        return Ok(false);
+    }
+    if kind != "no_progress"
+        || evidence.wait_until.is_some()
+        || identity
+            .observed_at
+            .saturating_sub(evidence.last_progress_at)
+            < NO_PROGRESS_SECONDS
+        || now.saturating_sub(identity.observed_at) > SAMPLE_FRESHNESS_SECONDS
+        || wait.is_some_and(|(window, ..)| {
+            window
+                .wait_until
+                .is_some_and(|until| until > identity.observed_at)
+        })
+    {
+        return Err(Error::Conflict(
+            "app server no-progress condition is not established",
+        ));
+    }
+    let prior = last_app_server_observation(tx, attempt, "no_progress")?;
+    Ok(prior.is_some_and(|(previous, observed, received)| {
+        previous == *evidence
+            && (MIN_SAMPLE_GAP_SECONDS..=MAX_SAMPLE_GAP_SECONDS)
+                .contains(&(identity.observed_at - observed))
+            && (0..=MAX_SAMPLE_GAP_SECONDS).contains(&(now - received))
+    }))
 }
 
 pub(super) fn enqueue_stop(tx: &Transaction<'_>, attempt_id: i64, now: i64) -> Result<(), Error> {
@@ -331,6 +745,9 @@ fn confirm_exit(
     report: &StopReceipt,
     now: i64,
 ) -> Result<(), Error> {
+    if super::shared_codex_turn::is_shared(tx, attempt_id)? {
+        return Err(Error::Conflict("shared Codex attempt requires shared turn evidence"));
+    }
     if !valid_text(&report.inspector_id, 128)
         || !valid_text(&report.observation, 2_048)
         || report.observed_at <= 0

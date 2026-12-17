@@ -29,9 +29,80 @@ pub(crate) struct RunnerBinding {
     projects: Vec<String>,
     roles: Vec<RoleId>,
     expires_at: Option<i64>,
+    #[serde(default)]
+    master_planning_projects: Vec<MasterPlanningProject>,
+    #[serde(default)]
+    master_direct_planning_workspaces: Vec<String>,
+    #[serde(default)]
+    master_priority: i64,
+    #[serde(default = "default_master_capacity")]
+    master_capacity: i64,
+    #[serde(skip)]
+    enrolled_scope: Option<(String,String)>,
+}
+
+fn default_master_capacity() -> i64 { 1 }
+
+#[derive(Deserialize, serde::Serialize, Eq, Hash, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct MasterPlanningProject {
+    workspace_id: String,
+    project_id: String,
 }
 
 impl RunnerBinding {
+    pub(crate) fn enrollment(
+        token_sha256:String,runner_id:String,legacy_project:String,workspace:String,project:String,worker:bool,planner:bool,
+    )->Self{
+        let roles=[worker.then_some(RoleId::Worker),planner.then_some(RoleId::Leader)].into_iter().flatten().collect();
+        let master_planning_projects=planner.then(||MasterPlanningProject{workspace_id:workspace.clone(),project_id:project.clone()})
+            .into_iter().collect();
+        Self {token_sha256,runner_id,projects:worker.then_some(legacy_project).into_iter().collect(),roles,expires_at:None,
+            master_planning_projects,master_direct_planning_workspaces:Vec::new(),master_priority:0,
+            master_capacity:1,enrolled_scope:Some((workspace,project))}
+    }
+
+    pub(crate) fn allow_team_auditor(&mut self) {
+        if self.roles.contains(&RoleId::Worker) && !self.roles.contains(&RoleId::Auditor) { self.roles.push(RoleId::Auditor); }
+    }
+    pub(crate) fn set_enrolled_projects(&mut self,projects:Vec<(String,String)>,priority:i64,capacity:i64) {
+        let Some((workspace,_))=&self.enrolled_scope else{return};
+        self.master_capacity=capacity;
+        self.master_priority=priority;
+        if self.roles.contains(&RoleId::Leader) {
+            self.master_planning_projects=projects.iter().map(|(project,_)|MasterPlanningProject{
+                workspace_id:workspace.clone(),project_id:project.clone()}).collect();
+        }
+        if self.roles.contains(&RoleId::Worker){
+            self.projects=projects.into_iter().map(|(_,legacy)|legacy).collect();
+        }
+    }
+
+    pub(crate) fn enrolled_scope(&self)->Option<(&str,&str)>{
+        self.enrolled_scope.as_ref().map(|(space,project)|(space.as_str(),project.as_str()))
+    }
+
+    pub(crate) fn enrolled_planner(&self)->bool {
+        self.enrolled_scope().is_some() && self.roles.contains(&RoleId::Leader) && !self.master_planning_projects.is_empty()
+    }
+
+    pub(crate) fn master_node_config(&self) -> Result<(String,String,i64,i64), Error> {
+        if self.master_planning_projects.is_empty() && self.master_direct_planning_workspaces.is_empty() {
+            return Err(Error::Forbidden("runner has no Master planning scope"));
+        }
+        Ok((serde_json::to_string(&self.master_planning_projects)?,
+            serde_json::to_string(&self.master_direct_planning_workspaces)?, self.master_priority, self.master_capacity))
+    }
+    pub(crate) fn can_plan_master_direct(&self, workspace: &str) -> bool {
+        self.roles.contains(&RoleId::Leader)
+            && self.master_direct_planning_workspaces.iter().any(|id| id == workspace)
+    }
+    pub(crate) fn can_plan_master(&self, workspace: &str, project: &str) -> bool {
+        self.roles.contains(&RoleId::Leader)
+            && self.master_planning_projects.iter().any(|scope| {
+                scope.workspace_id == workspace && scope.project_id == project
+            })
+    }
     pub(crate) fn token_sha256(&self) -> &str {
         &self.token_sha256
     }
@@ -44,6 +115,9 @@ impl RunnerBinding {
         self.expires_at
     }
 
+    pub(crate) fn owns_knowledge_project(&self, project: &str) -> bool {
+        self.projects.iter().any(|id| id == project)
+    }
     pub(crate) fn owns_attempt(&self, runner_id: &str, project_id: &str, role_id: &str) -> bool {
         self.runner_id == runner_id
             && self.projects.iter().any(|project| project == project_id)
@@ -72,11 +146,14 @@ impl RunnerPrincipal {
         let Self::Scoped(binding) = self else {
             return Ok(None);
         };
+        if binding.projects.is_empty() {
+            return Err(Error::Forbidden("planning-only credential cannot claim execution work"));
+        }
         if request.runner_id != binding.runner_id
             || request
                 .role_ids
                 .iter()
-                .any(|role| !binding.roles.contains(role))
+                .any(|role| !binding.roles.contains(role) || binding.enrolled_scope().is_some() && !matches!(*role,RoleId::Worker|RoleId::Auditor))
         {
             return Err(Error::Forbidden(
                 "runner claim does not match the credential binding",
@@ -97,6 +174,12 @@ pub(crate) struct RunnerPolicy {
 }
 
 impl RunnerPolicy {
+    pub(crate) fn knowledge_binding(&self, runner_id: &str) -> Option<&RunnerBinding> {
+        let mut matches = self.scoped.values().filter(|binding| binding.runner_id() == runner_id);
+        let binding = matches.next()?;
+        matches.next().is_none().then_some(binding.as_ref())
+    }
+
     pub(crate) fn from_env(
         is_loopback: bool,
         fixture_token: Option<Arc<str>>,
@@ -167,9 +250,21 @@ impl RunnerPolicy {
             let projects: HashSet<_> = binding.projects.iter().collect();
             let roles: HashSet<_> = binding.roles.iter().collect();
             if !evidence::valid_digest(&binding.token_sha256)
+                || !(1..=32).contains(&binding.master_capacity)
+                || !(-1_000_000..=1_000_000).contains(&binding.master_priority)
                 || !valid_identity(&binding.runner_id)
                 || binding.expires_at.is_some_and(|expires_at| expires_at <= 0)
-                || binding.projects.is_empty()
+                || (binding.projects.is_empty() && binding.master_planning_projects.is_empty()
+                    && binding.master_direct_planning_workspaces.is_empty())
+                || (!binding.master_direct_planning_workspaces.is_empty()
+                    && (!binding.projects.is_empty() || !binding.roles.contains(&RoleId::Leader)))
+                || binding.master_direct_planning_workspaces.iter().collect::<HashSet<_>>().len()
+                    != binding.master_direct_planning_workspaces.len()
+                || !binding.master_direct_planning_workspaces.iter().all(|id| valid_identity(id))
+                || (!binding.master_planning_projects.is_empty() && !binding.roles.contains(&RoleId::Leader))
+                || binding.master_planning_projects.iter().collect::<HashSet<_>>().len() != binding.master_planning_projects.len()
+                || !binding.master_planning_projects.iter().all(|scope|
+                    valid_identity(&scope.workspace_id) && valid_identity(&scope.project_id))
                 || projects.len() != binding.projects.len()
                 || !binding
                     .projects
@@ -237,16 +332,44 @@ pub(crate) struct RunnerRequestGate {
     policy: Arc<RunnerPolicy>,
 }
 
+fn knowledge_route(path:&str)->bool {
+    matches!(path,"/v1/runner-knowledge/manifest"|"/v1/runner-knowledge/sync"|"/v1/runner-knowledge/receipts")
+}
+
+fn enrolled_planning_route(path:&str)->bool {
+    matches!(path,"/v1/master-planning/heartbeat"|"/v1/master-planning/available"|"/v1/master-planning/claims")
+        || path.strip_prefix("/v1/master-planning/").and_then(|tail|tail.split_once('/'))
+            .is_some_and(|(id,operation)|id.parse::<i64>().is_ok_and(|value|value>0)
+                && matches!(operation,"loaded"|"accepted"|"declined"|"result"|"scope-changes"))
+}
+
 impl RunnerRequestGate {
     pub(crate) fn new(store: SharedStore, policy: Arc<RunnerPolicy>) -> Self {
         Self { store, policy }
     }
 
-    fn resolve(&self, request: &Request) -> Result<(RunnerPrincipal, Option<i64>), Error> {
-        let bearer = human_api::bearer(request.headers())?;
-        let principal = self.policy.authenticate(&bearer)?;
-        let path = request.uri().path();
-        if path == "/v1/claims" {
+    async fn resolve(&self, path:&str,bearer:String) -> Result<(RunnerPrincipal, Option<i64>), Error> {
+        let principal = match self.policy.authenticate(&bearer){
+            Ok(principal)=>principal,
+            Err(Error::Unauthorized) if path=="/v1/claims" || path.starts_with("/v1/attempts/") || knowledge_route(path) || enrolled_planning_route(path)=>{
+                let hash=evidence::digest(bearer.as_bytes());
+                let enrolled=stored(Arc::clone(&self.store),move |db,_|db.enrolled_runner_binding(&hash)).await?;
+                RunnerPrincipal::Scoped(Arc::new(enrolled))
+            }
+            Err(error)=>return Err(error),
+        };
+        if knowledge_route(path) || path == "/v1/claims" || matches!(path, "/v1/master-planning/heartbeat" | "/v1/master-planning/available" | "/v1/master-planning/claims" | "/v1/master-direct-planning/claims")
+            || path.strip_prefix("/v1/master-planning/").or_else(|| path.strip_prefix("/v1/master-direct-planning/"))
+                .and_then(|tail| tail.split_once('/'))
+                .is_some_and(|(id, operation)| id.parse::<i64>().is_ok_and(|id| id > 0)
+                    && matches!(operation, "loaded" | "accepted" | "declined" | "result" | "scope-changes"))
+            || path.strip_prefix("/v1/master-planning/").or_else(||path.strip_prefix("/v1/master-direct-planning/"))
+                .and_then(|tail|tail.split_once('/')).is_some_and(|(id,operation)|
+                    id.parse::<i64>().is_ok_and(|id|id>0)
+                    && (matches!(operation,"questions"|"resumptions") ||
+                        operation.strip_prefix("resumptions/").and_then(|tail|tail.strip_suffix("/ack"))
+                            .is_some_and(|id|id.parse::<i64>().is_ok_and(|id|id>0))))
+        {
             return Ok((principal, None));
         }
         let attempt_id = path
@@ -265,7 +388,12 @@ pub(crate) async fn authorize(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let (principal, attempt_id) = match gate.resolve(&request) {
+    let token=match human_api::bearer(request.headers()){
+        Ok(token)=>token,
+        Err(error)=>return error.into_response(),
+    };
+    let path=request.uri().path().to_owned();
+    let (principal, attempt_id) = match gate.resolve(&path,token).await {
         Ok(value) => value,
         Err(error) => return error.into_response(),
     };

@@ -1,0 +1,158 @@
+"""Read-only, isolated observation. No inherited login, form submission or remote navigation."""
+import sys,json,hashlib,os,uuid
+from urllib.parse import urlsplit,parse_qs
+def tasks(page,task,checks):
+    search=page.locator("#test-task-query")
+    row=page.locator(f'[data-action="platform_task"][data-value="{task}"]').first
+    # Only retain facts from this task, never credentials, unrelated titles or free-form DOM text.
+    events=[]
+    page.on("pageerror",lambda _:events.append("page_error"))
+    def track(response):
+        if response.status<400:return
+        u=urlsplit(response.url)
+        import re
+        path="/".join(part if part in ("workbench","v1","tasks","projects","auth","session","summary","delegations","favicon.ico","content","workspaces","reports","agent-log","context","insights","evolution","entries","operations","evidence","cases","current","agents","task-control","preview","direct","agent-observations","account","requests","pending") else "*" for part in u.path.split("/") if part)
+        events.append(dict(http=response.status,kind=response.request.resource_type,path=path[:100]))
+    page.on("response",track)
+    salt=uuid.uuid4().hex
+    def facts(name):
+        order=page.locator(".task-created-sort").first
+        current=search.input_value(timeout=1200) if search.is_visible() else None
+        result=dict(route=urlsplit(page.url).fragment.split("?")[0] if urlsplit(page.url).fragment in ("tasks","task") else "other",
+                    errors=list(events[-5:]),visible_alerts=page.locator('[role="alert"]:visible').count(),
+                    task_count=page.locator('[data-action="platform_task"]:visible').count(),parent_visible=row.is_visible(),
+                    filter="not_visible" if current is None else "cleared" if current=="" else "parent_id" if current=="#"+str(task) else "no_match_probe")
+        events.clear()
+        if order.is_visible():
+            result["order"]=order.locator("xpath=ancestor::th").get_attribute("aria-sort",timeout=1500)
+            rows=page.locator('[data-action="platform_task"]:visible').evaluate_all("""buttons=>buttons.map(b=>[b.dataset.value,b.closest("tr").cells[4].innerText])""")
+            if rows:
+                import re
+                times=[tuple(map(int,re.findall(r"[0-9]+",r[1]))) for r in rows]
+                keys=[hashlib.sha256((salt+r[0]).encode()).hexdigest()[:10] for r in rows]
+                result.update(first=keys[0],last=keys[-1],row_sequence=hashlib.sha256(",".join(keys).encode()).hexdigest()[:16],
+                    actual_time_order="unknown" if any(len(t)!=6 for t in times) else "equal" if len(set(times))==1 else "ascending" if times==sorted(times) else "descending" if times==sorted(times,reverse=True) else "mixed")
+        if result["route"]=="task":
+            header=page.locator("#direct-header .task-page-main").first
+            result["detail"]=header.evaluate("""(h,t)=>({matches_parent:h.querySelector('.task-meta')?.innerText.trim()==='任务 #'+t,
+                has_title:!!h.querySelector('h1')?.innerText.trim(),status_present:[...h.querySelectorAll('dt')].some(d=>d.innerText==='任务状态'&&!!d.nextElementSibling?.innerText.trim()),objective_section:!!document.querySelector('#task-detail-content')})""",task)
+        if name in ("empty","search_parent"):result["submit"]="Enter"
+        if name=="empty" and page.get_by_text("当前工作空间没有符合搜索条件的任务。",exact=True).first.is_visible():
+            result["message"]="当前工作空间没有符合搜索条件的任务。"
+        if name=="open_detail":result["status_heading"]=page.locator("#direct-header").get_by_text("任务状态",exact=True).first.is_visible()
+        return result
+    scenarios=[]
+    target=sys.argv[1]
+    for req in json.loads(os.environ.pop("SPECUS_BROWSER_STEPS","[]")):
+        entries=[]
+        scenarios.append(dict(key=req["key"],events=entries))
+        for index,a in enumerate(req["actions"]):
+            event=dict(action=a,ok=False)
+            entries.append(event)
+            try:
+                if index==0:
+                    if page.url!=target:page.goto(target)
+                    page.reload()
+                    search.wait_for()
+                    page.locator(".task-created-sort").first.wait_for()
+                event["before"]=facts("")
+                if a=="observe_list":search.wait_for()
+                elif a=="sort_created":
+                    page.locator(".task-created-sort").first.click()
+                elif a in ("search_task","search_missing"):
+                    search.fill("#"+str(task) if a=="search_task" else "probe-"+uuid.uuid4().hex)
+                    search.press("Enter")
+                    if a=="search_task":row.wait_for()
+                    else:page.get_by_text("当前工作空间没有符合搜索条件的任务。",exact=True).first.wait_for()
+                elif a=="inspect_controls":
+                    buttons=page.locator('[data-action="platform_task_lifecycle"]:visible')
+                    event["controls"]=[x for x in buttons.all_inner_texts() if x in ("暂停","恢复","取消","停止")]
+                elif a in ("open_detail","observe_detail"):
+                    if a=="open_detail":row.click()
+                    page.wait_for_url(lambda url:urlsplit(url).fragment=="task")
+                    page.locator("#direct-header").get_by_text("任务状态",exact=True).first.wait_for()
+                elif a=="clear_filter":page.locator('[data-action="platform_clear_task_search"]').first.click()
+                elif a=="back":
+                    if urlsplit(page.url).fragment!="task":raise ValueError()
+                    page.go_back()
+                    search.wait_for()
+                elif a=="refresh":
+                    page.reload()
+                    (search if urlsplit(page.url).fragment=="tasks" else page.locator("#direct-header")).wait_for()
+                else:raise ValueError()
+                page.wait_for_timeout(550)
+                event["after"]=facts({"search_missing":"empty","search_task":"search_parent","observe_detail":"open_detail"}.get(a,a))
+                event["ok"]=True
+            except Exception as e:
+                event["error_type"]=type(e).__name__
+                break
+    return scenarios
+
+def observe():
+    from playwright.sync_api import sync_playwright
+    target=sys.argv[1]
+    base=urlsplit(target)
+    grant=json.loads(os.environ.pop("SPECUS_BROWSER_INTERACTIVE","null"))
+    origin=base.scheme+"://"+base.netloc
+    headers={"Origin":origin,"X-Workbench-Request":"1"}
+    signed=False
+    with sync_playwright() as pw:
+        browser=pw.chromium.launch(channel="chrome",headless=not grant)
+        try:
+            ctx=browser.new_context(service_workers="block",accept_downloads=False)
+            def guard(route):
+                r=route.request
+                u=urlsplit(r.url)
+                if grant and not signed and r.method=="POST" and r.url==origin+"/v1/workbench/auth/login":
+                    return route.continue_()
+                if r.method!="GET" or u.netloc!=base.netloc or u.scheme!=base.scheme:
+                    return route.abort()
+                if r.resource_type=="document" and u.path==base.path and parse_qs(u.query).get("workspace")==parse_qs(base.query).get("workspace"):
+                    return route.continue_()
+                if r.resource_type in ("script","stylesheet","image","font") and u.path.startswith("/workbench/"):
+                    return route.continue_()
+                if r.resource_type in ("xhr","fetch") and u.path.startswith("/v1/workbench/"):
+                    return route.continue_()
+                return route.abort()
+            ctx.route("**/*",guard)
+            ctx.route_web_socket("**/*",lambda ws:ws.close())
+            page=ctx.new_page()
+            if grant:
+                page.goto(target,timeout=15000)
+                page.locator('input[type=password]:visible').first.wait_for(timeout=15000)
+                page.bring_to_front()
+                print(json.dumps({"phase":"login_required"}),flush=True)
+                page.locator("#test-task-query").wait_for(timeout=0)
+                signed=True
+                print(json.dumps({"phase":"login_complete"}),flush=True)
+            page.set_default_timeout(7000)
+            checks=[]
+            for step in ("load","reload"):
+                resp=page.goto(target) if step=="load" and page.url!=target else page.reload()
+                if signed:page.locator("#test-task-query").wait_for()
+                if resp is None:resp=page.reload()
+                page.wait_for_timeout(700)
+                login=page.locator('input[type=password]:visible').count()>0
+                listing=page.locator('table:visible').count()>0 and page.url==target
+                checks.append(dict(step=step,status=resp.status,login=login,table_visible=listing,
+                    page_digest=hashlib.sha256(resp.body()).hexdigest(),route_preserved=page.url==target))
+            if signed and not any(x["login"] for x in checks) and base.fragment=="tasks":
+                page.set_default_timeout(5000)
+                scenarios=tasks(page,grant["task_id"],checks)
+                return dict(observed=True,authenticated=True,facts_version=2,scenarios=scenarios,checks=checks,reason="read_only_partial",
+                    uncovered=["mutation","cross_role"])
+            return dict(observed=True,checks=checks,reason="login_required" if any(x["login"] for x in checks) else
+                "read_only_partial" if all(x["table_visible"] for x in checks) else "task_list_not_visible",
+                uncovered=["authenticated_actions","mutation","permissions"])
+        finally:
+            if grant:
+                try:ctx.request.post(origin+"/v1/workbench/auth/logout",headers=headers,max_redirects=0,timeout=4000)
+                except Exception:pass
+            browser.close()
+try:
+    result=observe()
+except ImportError:
+    result=dict(observed=False,reason="playwright_unavailable")
+except Exception as e:
+    result=dict(observed=False,reason="browser_error",error_type=type(e).__name__)
+print(json.dumps(result),flush=True)

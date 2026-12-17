@@ -83,6 +83,90 @@ test('leaves failed persistence unacknowledged and classifies message conflicts'
   assert.deepEqual(events, ['coordinator_unavailable', ['delivery-4', { status: 'conflict' }]]);
 });
 
+test('workspace mode delivers verified envelope identity and honors current coordinator denial', async () => {
+  const requests = [];
+  const events = [];
+  const submit = coordinatorSubmission({
+    baseUrl: 'http://127.0.0.1:8787',
+    token: 'bridge-token',
+    workspaceMode: true,
+    fetchImpl: async (url, init) => {
+      requests.push({ url: url.pathname, authorization: init.headers.authorization, body: JSON.parse(init.body) });
+      if (requests.length === 2) return new Response(null, { status: 403 });
+      return Response.json({
+        id: 52, workspace_id: 'workspace-id', project_id: 'new-project-id',
+        role_id: 'test-leader', objective: requests[0].body.objective,
+      }, { status: 201 });
+    },
+  });
+  const callback = streamCallback({
+    bindings, submit,
+    ack: (id, result) => events.push([id, result.status]),
+    reply: async (_, id) => events.push(['reply', id]),
+  });
+  await callback(robotFrame());
+  await callback(robotFrame({ deliveryId: 'delivery-denied', msgId: 'denied-message' }));
+  assert.deepEqual(requests[0], {
+    url: '/v1/workspace-dingtalk/intake',
+    authorization: 'Bearer bridge-token',
+    body: {
+      caller: { corp_id: 'test-corp', conversation_id: 'test-conversation', sender_staff_id: 'test-staff' },
+      message_id: 'original-message-1',
+      objective: '核对退款状态',
+    },
+  });
+  assert.deepEqual(events, [
+    ['delivery-1', 'accepted'], ['reply', 52], ['delivery-denied', 'denied'],
+  ]);
+});
+
+test('accepts plain rich-text fragments and deduplicates across payload formats', async () => {
+  const requests = [];
+  const replies = [];
+  const statuses = [];
+  const callback = streamCallback({
+    bindings,
+    submit: async (request) => {
+      const created = !requests.some(prior => prior.external_id === request.external_id);
+      requests.push(request);
+      return { taskId: 1, created };
+    },
+    ack: (_id, result) => statuses.push(result.status),
+    reply: async (_message, taskId) => replies.push(taskId),
+  });
+  await callback(robotFrame({ msgtype: 'richText', text: null, content: {
+    richText: [{ type: 'text', text: ' /te' }, { text: 'st 核对退款' }, { text: '状态 ' }],
+  } }));
+  await callback(robotFrame({ deliveryId: 'delivery-replay' }));
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[0], requests[1]);
+  assert.equal(requests[0].objective, '核对退款状态');
+  assert.deepEqual(statuses, ['accepted', 'accepted']);
+  assert.deepEqual(replies, [1]);
+});
+
+test('ignores rich-text commands outside the binding or with non-text content', async () => {
+  const statuses = [];
+  const callback = streamCallback({
+    bindings,
+    submit: async () => assert.fail('an invalid message must not be submitted'),
+    ack: (_id, result) => statuses.push(result.status),
+  });
+  const plain = { text: '/test 核对退款状态' };
+  const examples = [
+    { content: { richText: [plain, { type: 'image', downloadCode: 'attachment' }] } },
+    { content: { richText: [{ ...plain, type: 'at' }] } },
+    { content: { richText: [{ ...plain, downloadCode: 'attachment' }] } },
+    { content: { richText: [{ text: '/test ' + '测'.repeat(700) }] } },
+    { content: { richText: [plain] }, senderStaffId: 'unassigned-staff' },
+    { content: { richText: [plain] }, senderCorpId: 'another-corp' },
+  ];
+  for (const fields of examples) {
+    await callback(robotFrame({ msgtype: 'richText', ...fields }));
+  }
+  assert.deepEqual(statuses, examples.map(() => 'ignored'));
+});
+
 test('container mode confines authenticated intake to the fixed Compose origin', async () => {
   const baseUrl = 'http://coordinator:8787';
   const token = 'test-token';

@@ -1,13 +1,16 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-bs-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>AI 测试工作台 · 本机开发</title>
+  <title>AI BASED TESTING HUB</title>
+  <link rel="icon" href="/workbench/brand/specus-arches-v1.ico" sizes="16x16 24x24 32x32 48x48 64x64" type="image/x-icon">
+  <meta name="workbench-revision" content="2026-12-14-checklist-r4">
+  <link rel="stylesheet" href="/workbench/tabler-1.7.4.min.css">
   <style>
-    :root { color-scheme: light; --canvas:#f1f3f5; --card:#fff; --ink:#192b38; --body:#344858; --muted:#546876; --line:#d6dfe5; --accent:#214f76; --soft:#eaf3fa; --warn:#794700; --warn-bg:#fff3da; --good:#24644e; --bad:#8a3029; }
+    :root { color-scheme: light; }
     * { box-sizing:border-box; }
-    body { margin:0; background:var(--canvas); color:var(--body); font:15px/1.55 "Segoe UI","Microsoft YaHei",system-ui,sans-serif; }
+    body { margin:0; background:var(--canvas); color:var(--body); }
     h1,h2,h3,p { margin:0; }
     h1,h2,h3 { color:var(--ink); line-height:1.35; }
     h1 { font-size:26px; letter-spacing:-.035em; }
@@ -29,17 +32,19 @@
     .between { justify-content:space-between; }
     label { color:var(--ink); font-weight:600; }
     input,select,textarea,button { font:inherit; }
-    input,select,textarea { border:1px solid #aab9c5; border-radius:6px; padding:8px 10px; color:var(--ink); background:#fff; min-height:40px; }
+    input,select,textarea { border:1px solid var(--tblr-border-color); border-radius:6px; padding:8px 10px; color:var(--ink); background:var(--card); min-height:40px; }
     input { min-width:0; }
+    select { min-width:0; max-width:100%; }
+    #branch { display:block; width:min(100%, 42rem); }
     textarea { width:100%; resize:vertical; min-height:90px; }
-    button { min-height:39px; border:1px solid #a9b9c5; border-radius:6px; padding:7px 12px; background:white; color:var(--ink); cursor:pointer; font-weight:600; }
-    button:hover { background:#f1f6fa; }
-    button:disabled { cursor:not-allowed; color:#60727e; background:#edf0f3; border-color:#d8e0e6; }
-    button.primary { background:var(--accent); border-color:var(--accent); color:white; }
-    button.primary:hover { background:#153c60; }
+    button { min-height:39px; border:1px solid var(--tblr-border-color); border-radius:6px; padding:7px 12px; background:var(--card); color:var(--ink); cursor:pointer; font-weight:600; }
+    button:hover { background:var(--soft); }
+    button:disabled { cursor:not-allowed; color:var(--muted); background:var(--tblr-bg-surface-secondary); border-color:var(--line); }
+    button.primary { background:var(--tblr-primary); border-color:var(--tblr-primary); color:var(--tblr-primary-fg); }
+    button.primary:hover { background:var(--tblr-primary-darken); }
     button.link { min-height:32px; font-weight:600; padding:1px 0; border:none; background:transparent; color:var(--accent); text-decoration:underline; text-underline-offset:3px; }
-    button.link:disabled { color:#6c7e8b; text-decoration:none; }
-    :focus-visible { outline:3px solid #2276bb; outline-offset:3px; }
+    button.link:disabled { color:var(--muted); text-decoration:none; }
+    :focus-visible { outline:3px solid var(--tblr-primary); outline-offset:3px; }
     .launch { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:9px; }
     .launch label,.launch p { grid-column:1 / -1; }
     .sample-links { margin-top:12px; font-size:13px; }
@@ -49,8 +54,8 @@
     dl { margin:0; }
     dt { color:var(--muted); font-size:13px; }
     dd { margin:3px 0 0; color:var(--ink); overflow-wrap:anywhere; }
-    .statuses { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; }
-    .status { min-width:0; background:#f8fafb; border:1px solid var(--line); border-radius:6px; padding:11px; }
+    .statuses { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; }
+    .status { min-width:0; background:var(--tblr-bg-surface-secondary); border:1px solid var(--line); border-radius:6px; padding:11px; }
     .status strong { display:block; margin-top:3px; overflow-wrap:anywhere; }
     .good { color:var(--good); } .bad { color:var(--bad); } .warn { color:var(--warn); }
     nav { display:flex; flex-wrap:wrap; gap:4px 18px; padding:0 4px; border-bottom:1px solid var(--line); }
@@ -59,24 +64,23 @@
     .scroll-table { overflow-x:auto; }
     table { border-collapse:collapse; width:100%; text-align:left; }
     th,td { padding:11px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
-    th { color:var(--muted); font-size:13px; background:#f4f7f9; font-weight:600; }
+    th { color:var(--tblr-secondary-color); font-size:13px; background:var(--tblr-bg-surface-tertiary); font-weight:600; }
     tbody tr[aria-current] { background:var(--soft); }
     tbody tr:last-child td { border-bottom:0; }
-    .attention { background:var(--warn-bg); border-color:#ead2a4; color:var(--warn); }
+    .attention { background:var(--warn-bg); border-color:var(--line); color:var(--warn); }
     .control { border-left:3px solid var(--accent); }
     .space-top { margin-top:12px; }
-    .status-box { padding:12px; border:1px solid var(--line); border-radius:6px; background:#f8fafb; }
+    .status-box { padding:12px; border:1px solid var(--line); border-radius:6px; background:var(--tblr-bg-surface-secondary); }
     .control-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px 16px; margin:12px 0; }
     .log { margin:10px 0 0; padding-left:20px; }
-    .toast { padding:10px 12px; border:1px solid #94b5ce; background:var(--soft); border-radius:6px; }
-    .toast[hidden] { display:none; }
+    .workbench-feedback { padding:10px 12px; border:1px solid var(--tblr-border-color); background:var(--soft); border-radius:6px; }
+    .workbench-feedback[hidden] { display:none; }
     dialog { max-width:min(560px, calc(100% - 32px)); width:100%; border:1px solid var(--line); border-radius:9px; padding:20px; color:var(--body); }
-    dialog::backdrop { background:#142a3b75; }
     dialog form { display:grid; gap:12px; margin-top:10px; }
     dialog label { display:block; margin-bottom:4px; }
     .check { display:flex; align-items:center; gap:8px; font-weight:400; }
     .check input { min-height:auto; }
-    pre { overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; max-height:48vh; padding:13px; background:#f3f6f8; border:1px solid var(--line); border-radius:6px; font:13px/1.5 ui-monospace,monospace; }
+    pre { overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; max-height:48vh; padding:13px; background:var(--tblr-bg-surface-secondary); border:1px solid var(--line); border-radius:6px; font:13px/1.5 ui-monospace,monospace; }
     .stack,.card,.scroll-table { min-width:0; }
     td { overflow-wrap:anywhere; }
     @media(max-width:720px) {
@@ -91,29 +95,162 @@
       .status { padding:8px; }
     }
   </style>
+  <link rel="stylesheet" href="/workbench/platform.css?v=2026-12-14-master-observations">
 </head>
-<body>
-  <header>
-    <div class="top">
-      <div class="brand"><strong>AI 测试工作台</strong><span class="secondary">本机开发</span></div>
-      <div class="cluster"><span id="actor" class="secondary"></span><button id="disconnect" type="button" hidden>结束本机会话</button></div>
+<body data-auth-mode="__WORKBENCH_AUTH_MODE__" class="anonymous">
+  <section id="account-entry" aria-label="账户入口" hidden>
+    <div class="auth-layout">
+      <div class="auth-main">
+        <div class="auth-brand"><img src="/workbench/brand/specus-wordmark.svg" alt="SPECUS" width="156" height="40"><strong>AI BASED TESTING HUB</strong></div>
+        <div class="auth-fields">
+          <p id="account-feedback" class="alert alert-info" role="status" hidden></p>
+          <form id="account-login" class="auth-form">
+            <h1>登录</h1>
+            <p class="auth-intro">使用管理员提供的账号与密码。</p>
+            <div><label class="form-label" for="account-username">账号</label>
+              <input class="form-control" id="account-username" name="username" required maxlength="64" autocomplete="username" autocapitalize="none"></div>
+            <div><label class="form-label" for="account-password">密码</label>
+              <div class="auth-password"><input class="form-control" id="account-password" name="password" type="password" required maxlength="1024" autocomplete="current-password">
+                <button type="button" class="btn btn-link auth-reveal" aria-controls="account-password" aria-pressed="false" aria-label="显示密码">显示</button></div>
+              <div class="auth-recovery-link"><button type="button" class="btn btn-link p-0 auth-link" data-account-view="recover">找回密码</button></div></div>
+            <button type="submit" class="btn btn-primary">登录</button>
+          </form>
+          <form id="account-recover" class="auth-form" hidden>
+            <h1>找回密码</h1>
+            <p class="text-secondary">输入账号已验证的邮箱。尚未绑定邮箱时，请联系账户管理员重置。</p>
+            <div><label class="form-label" for="recover-email">已验证邮箱</label>
+              <input class="form-control" id="recover-email" name="email" type="email" required maxlength="254" autocomplete="email"></div>
+            <button type="submit" class="btn btn-primary" id="recover-send" disabled>发送重置链接</button>
+            <p id="mail-status-help" class="form-hint">正在检查邮件服务。</p>
+          </form>
+          <form id="account-reset" class="auth-form" hidden>
+            <h1>设置新密码</h1>
+            <p class="auth-intro">设置后，请使用新密码重新登录。</p>
+            <div><label class="form-label" for="reset-password">新密码（至少 15 个字符）</label>
+              <input class="form-control" id="reset-password" name="password" type="password" required minlength="15" maxlength="1024" autocomplete="new-password"></div>
+            <div><label class="form-label" for="reset-confirm">确认新密码</label>
+              <input class="form-control" id="reset-confirm" type="password" required maxlength="1024" autocomplete="new-password"></div>
+            <button type="submit" class="btn btn-primary">重置密码</button>
+          </form>
+          <form id="account-verify" class="auth-form" hidden>
+            <h1>确认账户邮箱</h1>
+            <p class="text-secondary">确认此邮箱后可以用它重置本账号的密码。</p>
+            <button type="submit" class="btn btn-primary">确认绑定邮箱</button>
+          </form>
+          <form id="account-change" class="auth-form" hidden>
+            <h1>更换临时密码</h1>
+            <p class="text-secondary">请设置新密码，再使用新密码登录。</p>
+            <div><label class="form-label" for="change-password">新密码（至少 15 个字符）</label>
+              <input class="form-control" id="change-password" name="password" type="password" required minlength="15" maxlength="1024" autocomplete="new-password"></div>
+            <div><label class="form-label" for="change-confirm">确认新密码</label>
+              <input class="form-control" id="change-confirm" type="password" required maxlength="1024" autocomplete="new-password"></div>
+            <button type="submit" class="btn btn-primary">保存新密码</button>
+            <button type="button" class="btn btn-link" id="cancel-temporary">结束临时会话</button>
+          </form>
+          <form id="account-activate" class="auth-form" hidden>
+            <h1>接受账户邀请</h1>
+            <p class="auth-intro">使用管理员发放的一次性开通码设置密码。</p>
+            <div><label class="form-label" for="account-code">管理员发放的一次性开通码</label>
+              <input class="form-control" id="account-code" name="activation_code" type="password" required maxlength="64" autocomplete="off"></div>
+            <div><label class="form-label" for="account-new-password">新密码（至少 15 个字符）</label>
+              <input class="form-control" id="account-new-password" name="password" type="password" required minlength="15" maxlength="1024" autocomplete="new-password"></div>
+            <button type="submit" class="btn btn-primary">设置密码</button>
+          </form>
+          <div class="auth-bottom" id="invite-footer"><span>收到开通码？</span>
+            <button type="button" class="btn btn-link p-0 auth-link" data-account-view="activate" id="show-activation">接受邀请</button>
+          </div>
+          <div class="auth-bottom"><button type="button" class="btn btn-link p-0 auth-link" data-account-view="login" id="show-login" hidden>返回登录</button></div>
+        </div>
+      </div>
+      <aside class="auth-visual" aria-hidden="true">
+        <img src="/workbench/brand/specus-auth-workstation.webp?v=arches-1" alt="" decoding="async" fetchpriority="high">
+      </aside>
     </div>
-  </header>
-  <main class="stack">
-    <section class="card" aria-label="打开任务">
-      <form id="launch" class="launch">
-        <label for="receipt">钉钉受理回执或任务编号</label>
-        <input id="receipt" autocomplete="off" placeholder="测试任务已受理：123" required>
-        <button type="submit" class="primary">打开任务</button>
-        <label for="credential">项目凭据</label>
-        <input id="credential" type="password" autocomplete="off" placeholder="输入本机开发凭据">
+  </section>
+  <div id="workbench-shell" class="page">
+    <header id="workbench-header" class="navbar" aria-label="工作台顶栏">
+      <div class="topbar-inner">
+        <a class="navbar-brand topbar-brand" href="#workspaces" aria-label="AI BASED TESTING HUB · 工作概览">
+          <img class="topbar-wordmark" src="/workbench/brand/specus-wordmark.svg" alt="" width="156" height="40">
+          <img class="topbar-symbol" src="/workbench/brand/specus-symbol.svg" alt="" width="30" height="30">
+          <span class="specus-brand-lockup" aria-hidden="true"><span></span><b>SPECUS</b></span>
+        </a>
+        <button id="sidebar-desktop-toggle" type="button" aria-controls="platform-nav" aria-expanded="false" aria-label="展开侧栏">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3 5 5-5 5"/></svg>
+        </button>
+        <span id="sidebar-desktop-toggle-label" aria-hidden="true">展开侧栏</span>
+        <button id="platform-nav-toggle" class="navbar-toggler" type="button" aria-controls="platform-nav" aria-expanded="false" aria-label="打开工作台导航">
+          <span class="topbar-nav-icon" aria-hidden="true"></span>
+        </button>
+        <div id="topbar-compact-path"></div>
+        <div id="workspace-context" hidden>
+            <details id="workspace-picker" class="dropdown topbar-dropdown" hidden>
+              <summary id="workspace-switch" class="topbar-control" aria-haspopup="menu" aria-expanded="false" aria-controls="workspace-menu-actions" aria-label="切换工作空间">
+                <svg class="platform-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7l3.5-3h11L21 7v13H3z M3 7h18"/></svg>
+                <span id="workspace-current-name" class="topbar-ellipsis"></span><span class="topbar-chevron" aria-hidden="true"></span>
+              </summary>
+              <div id="workspace-menu-actions" class="dropdown-menu topbar-menu" role="menu" aria-label="切换工作空间">
+                <div class="topbar-menu-heading">切换工作空间</div>
+                <div id="workspace-options" class="topbar-menu-group" role="group" aria-label="有权访问的工作空间"></div>
+              </div>
+            </details>
+            <span id="workspace-empty-state" class="small topbar-ellipsis" hidden></span>
+        </div>
+        <div id="account-actions">
+          <details id="account-menu" class="dropdown topbar-dropdown" hidden>
+            <summary class="topbar-control" aria-label="账号菜单" aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu-actions">
+              <span id="account-avatar" class="avatar avatar-sm" aria-hidden="true">账</span>
+              <span class="topbar-account-label"><span id="actor" class="topbar-ellipsis"></span><span id="topbar-role" class="topbar-ellipsis small"></span></span>
+              <span class="topbar-chevron" aria-hidden="true"></span>
+            </summary>
+            <div class="dropdown-menu topbar-menu" id="account-menu-actions" role="menu" aria-label="账号菜单">
+              <div class="topbar-menu-heading"><strong id="topbar-account-name"></strong><small id="topbar-account-role"></small></div>
+              <div class="topbar-menu-group" role="group" aria-label="个人账户">
+                <div class="topbar-menu-label">个人账户</div>
+                <button class="dropdown-item" id="account-email" type="button" role="menuitem" tabindex="-1" hidden>账户邮箱</button>
+                <button class="dropdown-item text-danger" id="disconnect" type="button" role="menuitem" tabindex="-1" hidden>退出登录</button>
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+    </header>
+    <aside id="platform-sidebar" class="navbar navbar-vertical navbar-expand-md" aria-label="平台导航">
+      <div id="sidebar-scroll" class="container-fluid">
+        <p id="sidebar-current" hidden></p>
+        <nav id="platform-nav" class="navbar-nav" aria-label="工作台页面"></nav>
+      </div>
+    </aside>
+    <div id="sidebar-tooltip" role="tooltip" aria-hidden="true" hidden></div>
+    <div id="sidebar-admin-panel" class="card" hidden>
+      <h2 class="sidebar-admin-heading">系统管理</h2>
+      <nav id="sidebar-admin-links" aria-label="系统管理菜单"></nav>
+    </div>
+    <div class="page-wrapper">
+      <main id="workbench-main" class="page-body">
+        <div class="container-xl stack">
+    <nav class="header-breadcrumb" aria-label="当前位置">
+      <ol class="breadcrumb m-0" id="topbar-crumbs"></ol>
+    </nav>
+    <details id="task-entry" class="card" aria-label="打开任务" open><summary class="task-search-toggle">查询其他任务</summary>
+      <form id="launch" class="card-body launch">
+        <label class="form-label" for="receipt">钉钉受理回执或任务编号</label>
+        <input id="receipt" class="form-control" autocomplete="off" placeholder="测试任务已受理：123">
+        <div class="cluster"><button type="submit" class="btn btn-primary">打开任务</button><button id="load-overview" class="btn btn-outline-secondary" type="button">打开工作空间</button></div>
+        <label class="engineering-field" for="credential">访问凭据</label>
+        <input class="engineering-field" id="credential" type="password" autocomplete="off" placeholder="输入本机开发凭据" aria-describedby="credential-help">
+        <p id="credential-help" class="secondary engineering-field">工程模式使用已登记的本机演练凭据。</p>
       </form>
-    </section>
-    <p id="feedback" class="toast" role="status" hidden></p>
+    </details>
+    <p id="feedback" class="workbench-feedback" role="status" hidden></p>
+    <section id="platform-page" class="stack" aria-label="当前页面" hidden></section>
     <div id="app" class="stack"></div>
-  </main>
+        </div>
+      </main>
+    </div>
+  </div>
   <dialog id="dialog" aria-labelledby="dialog-title">
-    <h2 id="dialog-title"></h2>
+    <h2 id="dialog-title" tabindex="-1"></h2>
     <div id="dialog-body"></div>
   </dialog>
   <script>
@@ -121,13 +258,32 @@
     const $ = selector => document.querySelector(selector);
     const app = $("#app");
     const dialog = $("#dialog");
+    const engineeringMode = document.body.dataset.authMode === "engineering";
+    if (engineeringMode) document.body.classList.remove("anonymous");
+    let accountIdentity = null;
+    let emailLink = null;
+    function readEmailLink() {
+      const incoming = location.hash.match(/^#(reset-email|verify-email)=([a-f0-9]{64})$/);
+      if (engineeringMode || !incoming) return false;
+      emailLink = {view:incoming[1]==="reset-email"?"reset":"verify",token:incoming[2]};
+      history.replaceState(null,"",location.pathname+location.search);
+      return true;
+    }
+    readEmailLink();
+    const isSignedIn = () => engineeringMode ? Boolean(bearer) :
+      Boolean(accountIdentity && !accountIdentity.password_change_required && !emailLink);
     const views = { flow:"计划与执行", evidence:"证据与缺陷", review:"审核与验收", delivery:"报告与同步", repeats:"周期复测" };
     const labels = {
-      received:"已受理", ready:"待领取", claimed:"已领取", loaded:"已装载", running:"运行中",
+      case_completed:"已完成", execution_submitted:"执行结果已提交", leader_accepted:"已承接", received:"已受理", ready:"待领取", claimed:"已领取", loaded:"已装载", running:"运行中",
       blocked:"阻塞", stop_pending:"停跑待确认", stopped:"已停止", submitted:"已提交", expired:"已到期",
       manual:"人工接管", automation:"自动模式", review_pending:"待审核", awaiting_acceptance:"待验收",
+      acceptance_blocked:"验收受阻", defect_missing:"失败结果尚未登记缺陷", defect_unresolved:"缺陷尚未处置",
+      fix_impact_pending:"等待修复影响回归", closed:"已关闭", legacy_handoff:"已授权遗留移交",
+      no_neighbors:"无须回归的相邻场景", incomplete:"待完成",
       rework_requested:"返工待处理", archived:"已归档", proposed:"待采纳", accepted:"已采纳",
       needs_clarification:"待澄清", pending:"待投递", unknown:"待核对", failed:"失败", delivered:"已送达",
+      leader_planning:"Leader 正在处理", leader_planner_unavailable:"Leader 规划服务不可用", formal_rule_target_unsupported:"没有与规则变更匹配的已授权测试目标",
+      leader_planner_output_invalid:"Leader 规划结果未通过校验",
       dispatching:"已领取，待回执", passed:"通过", inconclusive:"待核实", leader:"Leader / 值守",
       reviewer:"Auditor 审核人", acceptor:"项目验收人", physical_stop_unconfirmed:"等待物理停跑回执",
       external_effect_unknown:"存在尚待核对的外部副作用", dingtalk:"钉钉", tapd:"TAPD",
@@ -151,16 +307,45 @@
       ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" })[char]);
     const tr = value => Object.hasOwn(labels,value) ? labels[value] : value;
     const btn = (label, action, value = "", primary = false, disabled = false) =>
-      '<button type="button" class="' + (primary ? "primary" : "") + '" data-action="' + esc(action) +
+      '<button type="button" class="' + (primary ? "btn btn-primary btn-sm" : "btn btn-outline-secondary btn-sm") + '" data-action="' + esc(action) +
       '" data-value="' + esc(value) + '"' + (disabled ? " disabled" : "") + '>' + esc(label) + '</button>';
     const terms = rows => '<dl class="control-grid">' + rows.map(([key,value]) =>
       '<div><dt>' + esc(key) + '</dt><dd>' + esc(value) + '</dd></div>').join("") + '</dl>';
-    const panel = (title, body) => '<section class="card"><h2>' + esc(title) +
-      '</h2><div class="space-top">' + body + '</div></section>';
-    const table = (heads, rows) => '<div class="scroll-table"><table><thead><tr>' +
-      heads.map(head => '<th scope="col">' + esc(head) + '</th>').join("") + '</tr></thead><tbody>' +
+    const panel = (title, body, headerActions="") => '<section class="card"><header class="card-header"><h2 class="card-title">' +
+      esc(title) + '</h2>'+(headerActions.trim()?'<div class="card-actions cluster">'+headerActions+'</div>':'')+
+      '</header><div class="card-body">' + body + '</div></section>';
+    const table = (heads, rows, scrollLabel, renderHeader) => '<div class="table-responsive scroll-table"'+
+      (scrollLabel?' role="region" aria-label="'+esc(scrollLabel)+'" tabindex="0"':'')+
+      '><table class="table card-table table-vcenter table-hover"><thead><tr>' +
+      heads.map(head => renderHeader?.(head) ?? ('<th scope="col">' + esc(head) + '</th>')).join("") + '</tr></thead><tbody>' +
       rows.map(row => '<tr>' + row.map(cell => '<td>' + cell + '</td>').join("") + '</tr>').join("") + '</tbody></table></div>';
+    const workspaceTaskHeader = (task, phase, pending, actions="", navigation="") =>
+      '<header class="page-header task-page-header workbench-task-heading"><div class="task-page-main"><p class="task-meta">任务 #'+esc(task.id)+'</p>'+
+       '<h1 class="page-title">'+esc(task.objective)+'</h1><dl class="task-page-summary">'+
+      (task.workspace_id?'<div><dt>归属</dt><dd>'+esc([task.workspace_id,task.project_id].filter(Boolean).join(" / "))+'</dd></div>':"")+
+      '<div><dt>任务状态</dt><dd>'+esc(tr(task.status))+'</dd></div>'+
+      '<div><dt>当前阶段</dt><dd>'+esc(phase)+'</dd></div>'+
+      (pending?'<div><dt>待处理</dt><dd>'+esc(pending)+'</dd></div>':'')+
+      '</dl>'+navigation+'</div>'+(actions.trim()?'<div class="task-page-actions cluster">'+actions+'</div>':'')+'</header>';
     const empty = message => '<p class="secondary">' + esc(message) + '</p>';
+    const canPreviewDemand = demand => Boolean(demand?.document &&
+      ["awaiting_acceptance","acceptance_blocked"].includes(demand.state));
+    function demandBlockers(demand) {
+      const blockers = demand.blockers ?? [];
+      return blockers.length ? '<ul class="log">' + blockers.map(blocker =>
+        '<li>' + esc(blocker.item_key) + ' · ' + esc(tr(blocker.code)) +
+        (blocker.defect_id == null ? "" : ' · 缺陷 #' + esc(blocker.defect_id)) + '</li>'
+      ).join("") + '</ul>' : empty("当前归档条件尚未齐备。");
+    }
+    function fixProgress(demand) {
+      const rows = demand.defect_progress ?? [];
+      return rows.length ? panel("修复验证与影响回归", table(
+        ["工作项 / 缺陷","缺陷状态","目标构建","修复验证","影响回归"],
+        rows.map(row => [esc(row.item_key + " / " + row.external_id),esc(tr(row.status)),
+          esc(row.fix_verification?.target_build_id),esc(tr(row.fix_verification?.outcome)),
+          esc(tr(row.fix_impact?.state))])
+      )) : "";
+    }
     const jsonView = data => '<pre>' + esc(JSON.stringify(data,null,2)) + '</pre>';
     const timestamp = value => value == null ? null : new Date(value * 1000).toLocaleString("zh-CN", { hour12:false });
     const section = () => [active.task,...active.children].find(row => row.task.id === selected) || active.task;
@@ -173,16 +358,23 @@
       const id = match && Number(match[1]);
       return Number.isSafeInteger(id) ? id : null;
     };
-    function notice(message = "") {
-      $("#feedback").textContent = message;
-      $("#feedback").hidden = !message;
+    function notice(message = "", tone = "info") {
+      const feedback = $(engineeringMode || isSignedIn() ? "#feedback" : "#account-feedback");
+      feedback.textContent = message;
+      feedback.hidden = !message;
+      if (feedback.id==="account-feedback") feedback.dataset.tone=tone;
     }
-    async function request(path, body, credential = bearer) {
-      const headers = { Authorization:"Bearer " + credential };
-      if (body !== undefined) headers["Content-Type"] = "application/json";
+    async function request(path, body, credential = bearer, signal, method = body === undefined ? "GET" : "POST") {
+      const headers = engineeringMode ? { Authorization:"Bearer " + credential } : {};
+      if (body !== undefined) {
+        headers["Content-Type"] = "application/json";
+        if (!engineeringMode) headers["X-Workbench-Request"] = "1";
+      }
+      const waitMs=path.endsWith("/evolution/insights") && body?.op==="manual" ? 130000 : 15000;
       const response = await fetch(path, {
-        method:body === undefined ? "GET" : "POST", headers, cache:"no-store",
-        credentials:"omit", redirect:"error", signal:AbortSignal.timeout(15000),
+        method, headers, cache:"no-store",
+        credentials:engineeringMode ? "omit" : "same-origin", redirect:"error",
+        signal:signal?AbortSignal.any([signal,AbortSignal.timeout(waitMs)]):AbortSignal.timeout(waitMs),
         body:body === undefined ? undefined : JSON.stringify(body)
       });
       if (!response.ok) {
@@ -190,16 +382,40 @@
         const reason = typeof problem.error === "string" ? " · " + problem.error : "";
         const error = new Error("协调端返回 HTTP " + response.status + reason);
         error.status = response.status;
+        if(typeof problem.code==="string") error.code=problem.code;
+        if (!engineeringMode && response.status === 401 && accountIdentity && !path.startsWith("/v1/workbench/auth/")) {
+          resetSession("登录已失效，请重新登录。");
+        }
         throw error;
       }
-      return response.json();
+      return response.status === 204 || (response.status === 202 && !response.headers.has('Content-Type')) ? null : response.json();
     }
     function render() {
-      $("#actor").textContent = active ? active.actor.id + " · " + tr(active.actor.role) : "";
-      $("#disconnect").hidden = !bearer;
+      const focused = document.activeElement;
+      const focusedView = focused?.dataset.action === "view" ? focused.dataset.value : null;
+      const focusedBranch = focused?.id === "branch";
+      $("#actor").textContent = accountIdentity?.display_name || (active?.workspaceTask
+        ? active.principal_id
+        : active ? active.actor.id + " · " + tr(active.actor.role) : "");
+      $("#disconnect").hidden = !isSignedIn();
+      $("#account-email").hidden = !accountIdentity;
+      if (!engineeringMode) {
+        document.body.classList.toggle("anonymous",!isSignedIn());
+        $("#account-entry").hidden = isSignedIn();
+        $("#workbench-header").hidden = !isSignedIn();
+        $("#workbench-main").hidden = !isSignedIn();
+        $("#platform-sidebar").hidden = !isSignedIn();
+        if (!isSignedIn()) { app.replaceChildren(); return; }
+      }
       $("#credential").placeholder = bearer ? "凭据保留在本页内存，可留空" : "输入本机开发凭据";
       if (!active) {
-        app.innerHTML = panel("打开已有任务", empty("可从钉钉回执打开任务。请使用已登记且属于该项目的本机开发凭据。"));
+        app.replaceChildren();
+        return;
+      }
+      if (active.workspaceTask) {
+        const task = active.workspaceTask;
+        app.innerHTML = '<div id="direct-header" class="stack">'+workspaceTaskHeader(task,tr(task.status),null,
+          btn("刷新","refresh",task.id))+'</div>';
         return;
       }
       const row = section();
@@ -209,12 +425,17 @@
       const isDemand = demand?.task_id === task.id;
       const sync = effectiveDeliveries(row).map(item => item.state);
       const deliveryState = ["unknown","failed","dispatching","pending","delivered"].find(state => sync.includes(state));
+      const planningTask = active.children.find(child => child.task.id === active.plan?.followup_leader_task_id)?.task;
+      const planningBlock = [planningTask?.blocked_reason,task.blocked_reason].find(reason => reason?.startsWith("leader_planner_"));
+      const planningState = planningBlock || (active.plan?.clarification_state === "supplemented" &&
+        ["ready","claimed","loaded","running"].includes(planningTask?.status) ? "leader_planning" : active.plan?.status);
       const lifecycle = isDemand ? demand.state :
-        review?.status || (task.id === active.source.task_id && active.plan?.status === "needs_clarification" ? active.plan.status : task.status);
-      const quality = isDemand ? demand.document?.business_outcome : task.outcome;
+        review?.status || (task.id === active.source.task_id && planningState ? planningState : task.status);
+      const quality = isDemand ? demand.document?.business_outcome : task.role_id === "test-leader" ? null : task.outcome;
       const cards = [
-        ["任务生命周期",tr(lifecycle)], ["质量结论",tr(quality) || "待判定"],
-        ["发布决定","暂无记录"], ["外部同步",tr(deliveryState) || "暂无投递"]
+        ["当前阶段",tr(lifecycle)], ["质量结论",tr(quality) || "待判定"],
+        ["验收决定",review?.acceptance_resolution?.decision === "return" ? "已退回" : (demand?.state === "done" || review?.status === "archived") ? "已归档" : "待登记"],
+        ["发布决定","未登记"], ["外部同步",tr(deliveryState) || "暂无投递"]
       ].map(([key,value]) => '<div class="status"><span class="secondary">' + esc(key) + '</span><strong>' + esc(value) + '</strong></div>').join("");
       const related = [active.task,...active.children];
       const picker = related.length > 1 ? terms([["当前工作项","任务 " + task.id]]) +
@@ -230,12 +451,21 @@
         ["工作角色",task.role_id], ["控制决策人",row.control.decided_by]
       ]) + picker + '<div class="cluster space-top">' + btn("刷新任务","refresh",active.task.task.id) +
         (active.task.task.id !== active.source.task_id ? btn("返回受理任务","open_related",active.source.task_id) : "") + '</div>');
-      const nav = '<nav aria-label="任务详情">' + Object.entries(views)
+      const nav = '<nav class="nav nav-tabs" aria-label="任务详情">' + Object.entries(views)
         .filter(([id]) => id !== "repeats" || demand?.state === "done").map(([id,label]) =>
-        '<button type="button" class="link" data-action="view" data-value="' + id + '"' +
+        '<button type="button" class="link nav-link" data-action="view" data-value="' + id + '"' +
         (id === currentView ? ' aria-current="page"' : "") + '>' + label + '</button>').join("") + '</nav>';
       const tabs = { flow:flowView, evidence:evidenceView, review:reviewView, delivery:deliveryView, repeats:repeatView };
-      app.innerHTML = scope + '<div class="statuses">' + cards + '</div>' + nav + tabs[currentView](row);
+      const blocked = isDemand && demand.state === "acceptance_blocked"
+        ? panel("归档受阻", demandBlockers(demand)) : "";
+      const next = review?.status === "rework_requested" ? ["返工原因",review.acceptance_resolution?.note || review.review_note] :
+        active.plan?.question && active.plan.clarification_state === "open" ? ["待补依据",active.plan.question] : null;
+      const pending = next ? '<div class="alert alert-warning">'+terms([next,
+        ["责任人",review?.acceptance_resolution?.actor_id || row.control.decided_by || "按项目角色办理"],
+        ["下一步",review?.status === "rework_requested" ? "查看返工任务或补齐证据" : "提交澄清依据"]])+'</div>' : "";
+      app.innerHTML = scope + '<div class="statuses">' + cards + '</div>' + pending + blocked + nav + tabs[currentView](row);
+      if (focusedView) app.querySelector('[data-action="view"][data-value="' + CSS.escape(focusedView) + '"]')?.focus();
+      else if (focusedBranch) $("#branch")?.focus();
     }
     function flowView(row) {
       const plan = active.plan;
@@ -252,7 +482,7 @@
             esc(tr(groupItem?.state || child?.task.status))
         ];
       })) : empty("尚无计划工作项。");
-      const clarification = plan?.question ? panel("需要澄清的依据", terms([
+      const clarification = plan?.question ? panel(plan.clarification_state === "open" ? "需要澄清的依据" : "澄清记录", terms([
         ["计划版本",plan.version],["问题",plan.question],["原因",tr(plan.wait_reason)],
         ["材料引用",plan.clarification?.basis_reference],["答复",plan.clarification?.note],["处理人",plan.clarification?.resolver_id]
       ]) + (active.actor.can_clarify && plan.clarification_state === "open" ?
@@ -269,7 +499,7 @@
         btn("交还","hand_back",row.task.id,false,control.state !== "manual" || !!blockers) + '</div>' : "";
       return panel(plan ? "计划 v" + plan.version + " · " + tr(plan.status) : "计划", items) + clarification +
         panel("执行控制 · 任务 " + row.task.id, terms([
-          ["控制状态",tr(control.state)], ["工作项状态",tr(control.task_status)], ["原因",row.task.blocked_reason],
+          ["控制状态",tr(control.state)], ["工作项状态",tr(control.task_status)], ["原因",tr(row.task.blocked_reason)],
           ["尝试 / 代次",attempt && (attempt.attempt_id + " / " + attempt.generation)], ["节点",attempt?.runner_id],
           ["租约截止",timestamp(attempt?.lease_expires_at)], ["控制版本",control.version],
           ["停跑",stopNote], ["退出观察",row.stop_receipt?.observation],
@@ -290,23 +520,43 @@
       const audit = row.audit.length ? table(["操作","主体","时间"],row.audit.map(entry => [
         esc(entry.action),esc(entry.actor_id + " · " + tr(entry.role)),esc(timestamp(entry.at))
       ])) : empty("暂无人工决策记录。");
-      return panel("执行尝试与证据",attempts) + panel("关联缺陷",defects) + panel("人工决策记录",audit);
+      const frozenAndObserved = row.attempts.length ? row.attempts.map(attempt => {
+        const actual = attempt.load_provenance || [];
+        const versions = (attempt.manifest?.assets || []).map(asset => {
+          const observed = actual.find(item => item.id === asset.id && item.kind === asset.kind) ||
+            actual.find(item => item.id === asset.id);
+          return [
+            esc(asset.id),esc(asset.version + " · " + asset.digest),
+            esc(observed && (observed.version + " · " + observed.digest + " · " + observed.disposition)),
+            esc(observed ? (observed.version === asset.version && observed.digest === asset.digest ?
+              "版本一致" : "存在差异") : "缺实际装载回执")
+          ];
+        });
+        return panel("放行依据与实际尝试 #" + attempt.id, terms([
+          ["冻结判定依据",row.expectation],["派发清单摘要",attempt.manifest?.digest],
+          ["Runner",attempt.runner_id],["实际工作区",attempt.workspace_id],
+          ["装载失败原因",attempt.load_failure],["尝试结论",tr(attempt.outcome)]
+        ]) + (versions.length ? table(["资产","放行版本","实际装载","比对"],versions) :
+          empty("此尝试没有已登记的清单资产版本。")) + evidenceButtons(row.task.id,attempt));
+      }).join("") : "";
+      return panel("执行尝试与证据",attempts) + frozenAndObserved + (row.defects.length ? panel("关联缺陷",defects) : "") + (row.audit.length ? panel("人工决策记录",audit) : "");
     }
-    function evidenceButtons(taskId, attempt) {
-      return attempt?.evidence.map(item => '<div class="space-top">' + btn(
-        "查看证据","evidence_read",taskId + "/" + attempt.id + "/" + item.digest
-      ) + '<br>' + esc(item.reference) + '</div>').join("") || "—";
+    function evidenceButtons(taskId, attempt, label = "执行证据") {
+      return attempt?.evidence.map((item,index) => '<div class="space-top">' + btn(
+        label + (attempt.evidence.length > 1 ? " " + (index + 1) : ""),
+        "evidence_read",taskId + "/" + attempt.id + "/" + item.digest
+      ) + '</div>').join("") || "—";
     }
     function reviewView(row) {
       const demand = active.demand_delivery;
       const group = demand ? panel("需求验收 · " + tr(demand.state),terms([
         ["需求任务",demand.task_id],["计划版本",demand.plan_version],
-        ["质量",tr(demand.document?.business_outcome)],["报告摘要",demand.report_digest]
+        ["报告收录的测试结论",tr(demand.document?.business_outcome)],["报告摘要",demand.report_digest]
       ]) + table(["工作项","当前任务","进展","审核"],demand.items.map(item => [
         esc(item.item_key),btn("查看任务 " + item.current_task_id,"branch",item.current_task_id),
         esc(tr(item.state)),esc(item.review_id)
-      ])) + (demand.state === "awaiting_acceptance" && active.actor.can_accept ?
-        '<div class="space-top">' + btn("预览需求报告","group_preview",demand.task_id,true) + '</div>' : "")) : "";
+      ])) + (canPreviewDemand(demand) && active.actor.can_accept ?
+        '<div class="space-top">' + btn("预览需求报告","group_preview",demand.task_id,true) + '</div>' : "")) + fixProgress(demand) : "";
       if (!row.reviews.length) return group + panel("审核与验收",empty("当前任务尚未登记独立审核。"));
       return group + row.reviews.map(item => {
         const review = item.review;
@@ -324,15 +574,15 @@
           ["验收说明",resolution?.note || review.acceptance_note],["验收人",resolution?.actor_id],
           ["报告标识",resolution?.report_identity],["验收版本",resolution?.acceptance_version]
         ]) + (auditor?.evidence.length ? '<p class="secondary">Auditor 已提交证据</p>' +
-          evidenceButtons(review.auditor_task_id,auditor) : "") + related);
+          evidenceButtons(review.auditor_task_id,auditor,"独立审核证据") : "") + related);
       }).join("");
     }
     function deliveryView(row) {
       const demand = active.demand_delivery;
       const frozen = demand?.state === "done" ? panel("需求归档报告",terms([
-        ["需求任务",demand.task_id],["质量",tr(demand.document.business_outcome)],
+        ["需求任务",demand.task_id],["报告收录的测试结论",tr(demand.document.business_outcome)],
         ["报告摘要",demand.report_digest],["外发事件",demand.document.outbox_event_id]
-      ]) + btn("查看需求报告","group_report",demand.task_id)) : "";
+      ]) + btn("查看需求报告","group_report",demand.task_id)) + fixProgress(demand) : "";
       const reports = row.reviews.filter(item => item.report);
       const reportList = reports.length ? reports.map(item => panel("归档报告 " + item.review.id,terms([
         ["报告标识",item.review.acceptance_resolution?.report_identity || item.report.document?.report_identity],
@@ -343,10 +593,17 @@
       const deliveries = rows.length ? table(["原投递","渠道","当前状态","外部回执 / 说明","操作"],rows.map(item => [
         esc(item.id + " / " + item.generation),esc(tr(item.channel)),esc(tr(item.state)),
         esc(item.external_reference || item.detail || (item.state === "unknown" ? "等待核对外部结果" : null)),
-        item.state === "unknown" ? empty("外部结果待核对") : item.state === "failed" && active.actor.can_control ?
+        item.state === "unknown" ? (active.actor.can_control ? btn("登记查证结果","platform_reconcile",item.id) : empty("外部结果待核对")) : item.state === "failed" && active.actor.can_control ?
           btn("补发原投递","retry",item.id) : ""
       ])) : empty("暂无外发记录。");
-      return frozen + reportList + panel("外发状态",deliveries);
+      const repeat = row.repeat_quality;
+      const replay = repeat ? panel("归档后的独立重测",terms([
+        ["原归档质量",tr(repeat.original_outcome)], ["原执行尝试",repeat.source_attempt_id],
+        ["最近重测任务",repeat.latest_replay?.task_id], ["重测执行尝试",repeat.latest_replay?.attempt_id],
+        ["最近重测结论",tr(repeat.latest_replay?.outcome)], ["重测周期",timestamp(repeat.latest_replay?.due_at)]
+      ]) + (repeat.latest_replay ? btn("查看独立重测任务","open_related",repeat.latest_replay.task_id) :
+        empty("当前没有已提交的独立重测结果。"))) : "";
+      return frozen + reportList + replay + panel("外发状态",deliveries);
     }
     function effectiveDeliveries(row) {
       const demand = active.demand_delivery;
@@ -355,10 +612,12 @@
       return [...row.deliveries,...demandRows.filter(item => item.event_id === demand.document?.outbox_event_id)];
     }
     function repeatView() {
-      if (!repeatSummary) return panel("周期复测",empty("正在读取复测计划……"));
-      if (repeatSummary.error) return panel("周期复测",empty(repeatSummary.error));
-      if (!repeatSummary.plans.length) return panel("周期复测",empty("当前需求尚未建立周期复测计划。"));
-      return repeatSummary.plans.map(plan => panel("周期计划 " + plan.plan_key,terms([
+      const schedule = active.actor.can_accept ? panel("归档后的独立重测",
+        btn("安排重测","platform_schedule",active.demand_delivery.task_id,true)) : "";
+      if (!repeatSummary) return schedule + panel("周期复测",empty("正在读取复测计划……"));
+      if (repeatSummary.error) return schedule + panel("周期复测",empty(repeatSummary.error));
+      if (!repeatSummary.plans.length) return schedule + panel("周期复测",empty("当前需求尚未建立周期复测计划。"));
+      return schedule + repeatSummary.plans.map(plan => panel("周期计划 " + plan.plan_key,terms([
         ["首个到期时间",timestamp(plan.first_due_at)],["间隔",plan.interval_seconds + " 秒"],
         ["需求归档摘要",plan.report_digest]
       ]) + table(["工作项","最近周期","等待或执行状态","原质量 / 最近复测","下一周期"],plan.members.map(member => {
@@ -387,41 +646,109 @@
       }
       if (ticket === epoch && currentView === "repeats") render();
     }
+    async function readTaskView(id, credential) {
+      if (!engineeringMode) {
+        const view = await request("/v1/workbench/workspace-tasks/" + id);
+        return { workspaceTask:view.task, principal_id:view.principal_id };
+      }
+      try {
+        return await request(workbenchUrl(id),undefined,credential);
+      } catch (legacyError) {
+        if (![401,403,404].includes(legacyError.status)) throw legacyError;
+        try {
+          const view = await request("/v1/workbench/workspace-tasks/" + id,undefined,credential);
+          return { workspaceTask:view.task, principal_id:view.principal_id };
+        } catch (error) {
+          if (error.status === 404) throw legacyError;
+          throw error;
+        }
+      }
+    }
     async function load(id, replace) {
       const ticket = ++epoch;
       const credential = bearer;
       try {
-        const view = await request(workbenchUrl(id),undefined,credential);
+        const view = await readTaskView(id,credential);
         if (ticket !== epoch) return;
         active = view;
         repeatSummary = null;
         if (currentView === "repeats" && view.demand_delivery?.state !== "done") currentView = "flow";
         if (replace) selected = id;
-        history.replaceState(null,"","/workbench?task=" + id);
+        const target=new URL(location.href);
+        target.searchParams.set("task",id);
+        target.searchParams.delete("record");
+        history.replaceState(null,"",target);
         render();
+        document.dispatchEvent(new Event("workbench-task-loaded"));
         if (currentView === "repeats") await loadRepeats();
       } catch (error) {
         if (ticket !== epoch) return;
-        if (error.status === 401 || error.status === 403) {
+        if ([401,403,404].includes(error.status)) {
           active = null;
           render();
         }
         throw error;
       }
     }
+    let dialogOpener = null;
     function dialogContent(title, contents, operation = null) {
+      if (!dialog.open) {
+        const element=document.activeElement;
+        dialogOpener={element,id:element?.id,action:element?.dataset.action,value:element?.dataset.value,route:location.href};
+      }
       modal = operation;
       $("#dialog-title").textContent = title;
+      dialog.classList.toggle("account-table-dialog",["平台管理","账户管理"].includes(title));
       $("#dialog-body").innerHTML = contents;
       if (!dialog.open) dialog.showModal();
+      else if (!dialog.contains(document.activeElement)) $("#dialog-title").focus({preventScroll:true});
     }
+    dialog.addEventListener("close",()=>{
+      const opener=dialogOpener;
+      dialogOpener=null;
+      requestAnimationFrame(()=>{
+        if(!opener || dialog.open || opener.route!==location.href) return;
+        const focus=opener.element?.isConnected?opener.element:
+          (opener.id?document.getElementById(opener.id):null)||
+          (opener.action?[...document.querySelectorAll("[data-action]")].find(item=>
+            !dialog.contains(item)&&item.dataset.action===opener.action&&item.dataset.value===opener.value):null);
+        focus?.focus({preventScroll:true});
+      });
+    });
     const close = () => btn("关闭","dialog_close");
-    const noteInput = label => '<div><label for="dialog-note">' + esc(label) +
-      '</label><textarea id="dialog-note" name="note" required maxlength="500"></textarea></div>';
-    function inputForm(body, submit) {
-      return '<form>' + body + '<div class="cluster"><button class="primary" type="submit">' +
-        esc(submit) + '</button>' + close() + '</div><p id="dialog-error" class="bad" role="status"></p></form>';
+    const noteInput = label => '<div><label class="form-label required" for="dialog-note">' + esc(label) +
+      '</label><textarea class="form-control" id="dialog-note" name="note" required maxlength="500"></textarea></div>';
+    function inputForm(body, submit, {cancelLabel = "关闭"} = {}) {
+      return '<form>' + body + '<p id="dialog-error" class="text-danger" role="status"></p>'+
+        '<div class="form-footer d-flex gap-2 justify-content-end">'+btn(cancelLabel,"dialog_close")+
+        '<button class="btn btn-primary" type="submit">'+esc(submit)+'</button></div></form>';
     }
+    document.addEventListener("invalid",event=>{
+      const field=event.target;
+      if (!field.id || !field.matches(".form-control,.form-select")) return;
+      const id=field.id+"-validation";
+      let feedback=document.getElementById(id);
+      if (!feedback) {
+        feedback=document.createElement("div");
+        feedback.className="invalid-feedback";
+        feedback.id=id;
+        field.after(feedback);
+      }
+      field.classList.add("is-invalid");
+      field.setAttribute("aria-invalid","true");
+      const descriptions=(field.getAttribute("aria-describedby")||"").split(" ").filter(Boolean);
+      field.setAttribute("aria-describedby",[...new Set([...descriptions,id])].join(" "));
+      feedback.textContent=field.validity.valueMissing ? "请填写此项。" : field.validationMessage;
+    },true);
+    document.addEventListener("input",event=>{
+      const field=event.target;
+      if (field.matches(".is-invalid") && field.validity.valid) {
+        field.classList.remove("is-invalid");
+        field.removeAttribute("aria-invalid");
+        const feedback=document.getElementById(field.id+"-validation");
+        if (feedback) feedback.textContent="";
+      }
+    });
     function preview(id, value) {
       const draft = value.draft;
       const actions = '<div class="cluster">' +
@@ -434,16 +761,16 @@
         (!value.can_archive ? empty("当前证据未满足归档条件，可退回补齐。") : "") + actions, { preview:value });
     }
     function groupPreview(id, value) {
-      if (value.state !== "awaiting_acceptance" || !value.document) {
-        throw new Error("当前需求尚无待验收报告。");
+      if (!canPreviewDemand(value)) {
+        throw new Error("当前需求尚无可预览的报告。");
       }
       const actions = '<div class="cluster">' +
         (value.can_archive ? btn("确认需求验收","group_archive",id,true) : "") +
         (value.returnable_review_ids.length ? btn("退回需求工作项","group_return",id) : "") + close() + '</div>';
-      dialogContent("待验收需求报告",terms([
-        ["报告摘要",value.report_digest],["计划版本",value.plan_version],["质量",tr(value.document.business_outcome)]
+      dialogContent(value.can_archive ? "待验收需求报告" : "需求报告预览 · 归档受阻",terms([
+        ["报告摘要",value.report_digest],["计划版本",value.plan_version],["报告收录的测试结论",tr(value.document.business_outcome)]
       ]) + '<details><summary>查看冻结报告</summary>' + jsonView(value.document) + '</details>' +
-        (!value.can_archive ? empty("证据或未处理缺陷阻塞归档。") : "") + actions,{ groupPreview:value });
+        (!value.can_archive ? demandBlockers(value) : "") + actions,{ groupPreview:value });
     }
     async function open(action, id) {
       const row = section();
@@ -559,10 +886,15 @@
             (archive ? !value.can_archive : !value.returnable_review_ids.includes(review))) {
           throw new Error("需求报告或办理条件已变化，请重新打开预览。");
         }
-        return request(groupUrl(id) + "/decision",{
-          expected_plan_version:value.plan_version,report_digest:value.report_digest,
-          disposition:archive ? { kind:"archive",note } : { kind:"return",note,review_id:review }
-        });
+        try {
+          return await request(groupUrl(id) + "/decision",{
+            expected_plan_version:value.plan_version,report_digest:value.report_digest,
+            disposition:archive ? { kind:"archive",note } : { kind:"return",note,review_id:review }
+          });
+        } catch (error) {
+          if (error.status === undefined || error.status >= 500) error.groupReceiptUnknown = true;
+          throw error;
+        }
       }
       if (action === "waiting_release") {
         const latest = await request(workbenchUrl(active.task.task.id));
@@ -617,13 +949,20 @@
       if (writePending) return;
       const id = existingId($("#receipt").value);
       const input = $("#credential");
-      if (!id) return notice("请输入有效的钉钉受理回执或任务编号。");
-      if (input.value) {
+      if (!id) {
+        $("#receipt").focus();
+        return notice("请输入有效的钉钉受理回执或任务编号。");
+      }
+      if (engineeringMode && input.value) {
         bearer = input.value.trim();
         input.value = "";
         active = null;
       }
-      if (!bearer) return notice("请输入属于该项目的本机开发凭据。");
+      if (!isSignedIn()) {
+        if (!engineeringMode) return notice("请登录后打开任务。");
+        input.focus();
+        return notice("请输入演练凭据，或管理员发放的访问凭据。");
+      }
       if (dialog.open) dialog.close();
       currentView = "flow";
       notice("正在读取任务……");
@@ -632,18 +971,33 @@
         await load(id,true);
         notice();
       } catch (error) {
-        notice(error.message);
+        if (engineeringMode && (error.status === 401 || error.status === 403)) {
+          bearer = "";
+          render();
+          input.focus();
+          notice("凭据无效或当前身份无权查看该任务。请核对凭据和任务编号。");
+        } else {
+          notice(error.message);
+        }
       }
     });
-    $("#disconnect").addEventListener("click", () => {
-      if (writePending) return;
+    function resetSession(message) {
       ++epoch;
       bearer = "";
+      accountIdentity = null;
       active = null;
       selected = null;
       if (dialog.open) dialog.close();
-      notice("已结束本机会话。");
+      notice(message);
       render();
+      document.dispatchEvent(new Event("workbench-disconnected"));
+    }
+    $("#disconnect").addEventListener("click", async () => {
+      if (writePending) return;
+      try {
+        if (!engineeringMode) await request("/v1/workbench/auth/logout",{});
+        resetSession("已退出登录。");
+      } catch(error) { notice(error.message); }
     });
     app.addEventListener("change", event => {
       if (event.target.id === "branch") {
@@ -653,7 +1007,7 @@
     });
     document.body.addEventListener("click", async event => {
       const control = event.target.closest("[data-action]");
-      if (!control || writePending) return;
+      if (!control || writePending || control.dataset.action.startsWith("platform_")) return;
       const action = control.dataset.action;
       const value = control.dataset.value;
       if (action === "dialog_close") return dialog.close();
@@ -697,13 +1051,27 @@
       try {
         await submit(operation,new FormData(event.target));
       } catch (error) {
+        if (error.groupReceiptUnknown) {
+          try {
+            await load(taskId,false);
+            const demand = active?.demand_delivery;
+            const archived = operation.action === "group_archive" && demand?.state === "done" &&
+              demand.report_digest === operation.groupPreview.report_digest;
+            notice(archived ? "已从协调端读回归档结果。" : "未收到操作回执，已重新读取需求状态，请核对后再办理。");
+          } catch {
+            notice("未收到操作回执，暂时无法核对结果。请刷新任务状态后再办理。");
+          } finally {
+            writePending = false;
+            dialog.close();
+          }
+          return;
+        }
         $("#dialog-error").textContent = error.message;
         await load(taskId,false).catch(() => {});
         button.disabled = false;
         writePending = false;
         return;
       }
-      dialog.close();
       try {
         await load(taskId,false);
         notice("协调端已记录操作。");
@@ -711,6 +1079,7 @@
         notice("协调端已接收操作，刷新状态时出错。 " + error.message);
       } finally {
         writePending = false;
+        dialog.close();
       }
     });
     dialog.addEventListener("cancel", event => {
@@ -720,5 +1089,6 @@
     if (initialId) $("#receipt").value = initialId;
     render();
   </script>
+  <script src="/workbench/platform.js?v=2026-12-14-master-observations"></script>
 </body>
 </html>

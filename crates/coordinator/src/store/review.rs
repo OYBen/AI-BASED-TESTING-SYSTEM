@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde_json::{Value, json};
 
 use crate::{
     evidence,
@@ -12,7 +13,14 @@ use crate::{
     },
 };
 
-use super::{Store, event, fenced_attempt, get_task, report, require_active, valid_text};
+use super::{
+    Store, event, fenced_attempt, get_task, report, require_active, valid_text,
+    workspace_auth::require_workspace_permission,
+    workspace_business_duties::{BusinessDutyTarget, consume_business_duty, require_business_duty},
+    workspace_direct::evidence_scope,
+    workspace_memberships::is_authoritative,
+    workspace_scope::task_scope,
+};
 
 pub(super) const INTERNAL_SOURCE: &str = "coordinator-review-workflow";
 
@@ -26,7 +34,93 @@ struct FinishedAttempt {
     evidence: Vec<Evidence>,
 }
 
+pub(super) fn workbench_review_summary(
+    db: &Connection, evidence_dir: &Path, principal: &str, review: &Review,
+) -> Result<Value, Error> {
+    let scope = evidence_scope(db, review.source_task_id, review.source_attempt_id)?;
+    let object = review.source_task_id.to_string();
+    let target: Option<String> = db.query_row(
+        "SELECT target_build FROM workspace_task_baselines WHERE task_id=?1 AND scope_version=?2",
+        params![review.source_task_id, scope.scope_version], |row| row.get(0),
+    ).optional()?;
+    let may_read_builds = ["workspace.evidence.summary.read", "task.evidence.read"].into_iter().any(|action|
+        require_workspace_permission(db,principal,action,&scope.workspace_id,scope.delivery_project_id.as_deref(),"task",&object)
+            .is_ok());
+    let mut builds = Vec::new();
+    if may_read_builds {
+        for proof in review.source_evidence.iter().take(16) {
+            let size: Option<i64> = db.query_row(
+                "SELECT size_bytes FROM evidence_uploads WHERE attempt_id=?1 AND digest=?2 AND size_bytes<=65536",
+                params![review.source_attempt_id,proof.digest], |row| row.get(0),
+            ).optional()?;
+            let Some(size) = size.and_then(|size| usize::try_from(size).ok()) else { continue; };
+            let Some(source) = evidence::read(evidence_dir,review.source_attempt_id,proof,size)
+                .ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else { continue; };
+            if let Some(build) = super::projects::observed_build(&source) {
+                if !builds.iter().any(|existing| existing == build) { builds.push(build.to_owned()); }
+            }
+        }
+    }
+    let task = get_task(db, review.source_task_id)?;
+    Ok(json!({"task_id":review.source_task_id,"objective":task.objective,
+        "workspace_id":scope.workspace_id,"project_id":scope.delivery_project_id,
+        "scope_version":scope.scope_version,"review_id":review.id,"status":review.status,
+        "quality":review.source_outcome,"target_build":target,"observed_builds":builds,
+        "attempt_id":review.source_attempt_id,"auditor_task_id":review.auditor_task_id,
+        "auditor_attempt_id":review.auditor_attempt_id,"review_note":review.review_note,
+        "returned_note":review.acceptance_resolution.as_ref().filter(|r|r.decision=="return").map(|r|&r.note),
+        "rework_task_id":review.rework_task_id}))
+}
+
 impl Store {
+    pub(crate) fn workbench_single_acceptance(
+        &self, id: i64, principal: &str, now: i64,
+    ) -> Result<Value, Error> {
+        self.require_workspace_direct()?;
+        let tx=self.db.unchecked_transaction()?;
+        let current=read_review(&tx,id)?;
+        let scope=task_scope(&tx,current.source_task_id)?.ok_or(Error::NotFound)?;
+        let project=scope.delivery_project_id.as_deref();
+        let object=current.source_task_id.to_string();
+        require_workspace_permission(&tx,principal,"task.read",&scope.workspace_id,project,"task",&object)?;
+        if evidence_scope(&tx,current.source_task_id,current.source_attempt_id)?!=scope {
+            return Err(Error::Conflict("the review belongs to a historical task scope"));
+        }
+        let summary=workbench_review_summary(&tx,&self.evidence_dir,principal,&current)?;
+        let grouped=super::group_delivery::is_grouped_worker(&tx,current.source_task_id)?;
+        let actor=HumanActor::workspace(principal,"acceptor",scope.scope_version);
+        let auditor=awaiting_acceptance(&current).ok();
+        let draft=auditor.map(|_|report::draft(&tx,&current)).transpose()?;
+        let report_identity=draft.as_ref().map(report::identity).transpose()?;
+        let separated=separate_acceptor(&tx,&current,&actor).is_ok();
+        let can_decide=if let (Some(auditor),Some(digest))=(auditor,report_identity.as_deref()) {
+            !grouped && separated && if is_authoritative(&tx)? {
+                separate_worker(&tx,&current,&actor).is_ok() && acceptance_target(&tx,&current,auditor,digest)
+                    .and_then(|target|require_business_duty(&tx,principal,"task.accept",&target,now)).is_ok()
+            } else {
+                require_workspace_permission(&tx,principal,"task.accept",&scope.workspace_id,project,"task",&object).is_ok()
+            }
+        } else {
+            false
+        };
+        let verified=auditor.map(|attempt|validate_review_proofs(&tx,&self.evidence_dir,&current,attempt).is_ok());
+        let blocker=match (current.status.as_str(),verified) {
+            ("awaiting_acceptance",Some(false))=>Some("review_evidence_unverified"),
+            ("review_pending",_)=>Some("waiting_review"),
+            ("rework_requested",_)=>Some("rework_requested"),
+            _=>None,
+        };
+        let visible_draft=if can_decide {draft.as_ref()} else {None};
+        let unverified_scope=draft.as_ref().and_then(|d|d.get("unverified_scope"))
+            .and_then(Value::as_array).map(|values|values.iter().filter_map(Value::as_str).collect::<Vec<_>>());
+        Ok(json!({"review_id":id,"acceptance_version":report::ACCEPTANCE_VERSION,
+            "report_identity":report_identity,"status":current.status,"can_decide":can_decide,
+            "can_archive":can_decide && verified==Some(true),"can_return":can_decide,
+            "draft":visible_draft,"summary":summary,"blocker":blocker,
+            "task_control":super::task_lifecycle::projection(&tx,principal,current.source_task_id,now)?,
+            "unverified_scope":unverified_scope,"group_managed":grouped}))
+    }
+
     pub(crate) fn create_review(
         &mut self,
         task_id: i64,
@@ -79,6 +173,13 @@ impl Store {
             RoleId::Auditor,
             now,
         )?;
+        if task.project_id.is_empty() {
+            tx.execute(
+                "INSERT INTO task_scopes(task_id,workspace_id,delivery_project_id,scope_version,origin_workspace_id,origin_delivery_project_id)
+                 SELECT ?1,workspace_id,delivery_project_id,1,workspace_id,delivery_project_id FROM task_scopes WHERE task_id=?2",
+                params![auditor_task_id,task_id],
+            )?;
+        }
         tx.execute(
             "INSERT INTO reviews (project_id, source_task_id, source_attempt_id, source_evidence, source_outcome,
               source_workspace_id, auditor_task_id, created_at, status)
@@ -120,10 +221,17 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = read_review(&tx, id)?;
+        let member_flow = member_review_flow(&tx, &current, actor)?;
         if current.status != "review_pending" {
             if current.auditor_attempt_id == Some(decision.auditor_attempt_id)
                 && current.decision.as_deref() == Some(decision.decision.as_str())
                 && current.review_note.as_deref() == Some(decision.note.as_str())
+                && (!member_flow
+                    || actor.signed_review(
+                        &tx,
+                        current.source_task_id,
+                        current.source_attempt_id,
+                    )?)
             {
                 return Ok(current);
             }
@@ -138,12 +246,32 @@ impl Store {
                 "a worker result awaiting verification cannot be approved",
             ));
         }
+        let duty = if member_flow {
+            separate_worker(&tx, &current, actor)?;
+            let audit = current_auditor_attempt(&tx, &current)?;
+            if audit.id != decision.auditor_attempt_id {
+                return Err(Error::Conflict("审核尝试已变化，请打开当前独立审核尝试"));
+            }
+            let target = review_decision_target(&tx, &current, audit)?;
+            Some(require_business_duty(
+                &tx,
+                actor.actor_id(),
+                "task.review.decide",
+                &target,
+                now,
+            )?)
+        } else {
+            None
+        };
         validate_review_proofs(
             &tx,
             &self.evidence_dir,
             &current,
             decision.auditor_attempt_id,
         )?;
+        if let Some(duty) = duty {
+            consume_business_duty(&tx, duty, now)?;
+        }
         tx.execute(
             "UPDATE reviews SET auditor_attempt_id = ?1, status = ?2, decision = ?3, review_note = ?4, reviewed_at = ?5
              WHERE id = ?6",
@@ -219,6 +347,17 @@ impl Store {
         let auditor_attempt_id = awaiting_acceptance(&current)?;
         let draft = report::draft(&tx, &current)?;
         let report_identity = report::identity(&draft)?;
+        if member_review_flow(&tx, &current, actor)? {
+            separate_worker(&tx, &current, actor)?;
+            let target = acceptance_target(&tx, &current, auditor_attempt_id, &report_identity)?;
+            require_business_duty(
+                &tx,
+                actor.actor_id(),
+                "task.accept",
+                &target,
+                crate::unix_seconds()?,
+            )?;
+        }
         let can_archive =
             validate_review_proofs(&tx, &self.evidence_dir, &current, auditor_attempt_id).is_ok();
         tx.commit()?;
@@ -255,6 +394,7 @@ impl Store {
         let current = read_review(&tx, id)?;
         require_single_acceptance(&tx, &current)?;
         separate_acceptor(&tx, &current, actor)?;
+        let member_flow = member_review_flow(&tx, &current, actor)?;
         if let Some(prior) = current.acceptance_resolution.as_ref() {
             if prior.acceptance_version == request.expected_version
                 && prior.report_identity == request.report_identity
@@ -277,8 +417,25 @@ impl Store {
                 "acceptance decision does not match the current report preview",
             ));
         }
+        let duty = if member_flow {
+            separate_worker(&tx, &current, actor)?;
+            let target =
+                acceptance_target(&tx, &current, auditor_attempt_id, &request.report_identity)?;
+            Some(require_business_duty(
+                &tx,
+                actor.actor_id(),
+                "task.accept",
+                &target,
+                now,
+            )?)
+        } else {
+            None
+        };
         if matches!(request.decision, AcceptanceChoice::Archive) {
             validate_review_proofs(&tx, &self.evidence_dir, &current, auditor_attempt_id)?;
+        }
+        if let Some(duty) = duty {
+            consume_business_duty(&tx, duty, now)?;
         }
         tx.execute(
             "INSERT INTO report_acceptance_decisions (review_id, acceptance_version, report_identity, decision, note, actor_id, decided_at)
@@ -471,7 +628,7 @@ fn create_internal_task(
 ) -> Result<i64, Error> {
     tx.execute(
         "INSERT INTO tasks (project_id, source, external_id, objective, status, created_at, role_id)
-         VALUES (?1, ?2, ?3, ?4, 'received', ?5, ?6)",
+         VALUES (NULLIF(?1,''), ?2, ?3, ?4, 'received', ?5, ?6)",
         params![project, INTERNAL_SOURCE, key, objective, now, role.as_str()],
     )?;
     let task = tx.last_insert_rowid();
@@ -508,6 +665,152 @@ pub(super) fn read_review(db: &Connection, id: i64) -> Result<Review, Error> {
         rework_task_id: row.get(16)?,
         acceptance_resolution: report::acceptance_resolution(db, id)?,
     })
+}
+
+struct ReviewAttempt {
+    id: i64,
+    generation: i64,
+}
+
+fn current_auditor_attempt(db: &Connection, review: &Review) -> Result<ReviewAttempt, Error> {
+    let latest = db
+        .query_row(
+            "SELECT id,generation,status,role_id FROM attempts WHERE task_id=?1
+         ORDER BY generation DESC,id DESC LIMIT 1",
+            [review.auditor_task_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    match latest {
+        Some((id, generation, status, role))
+            if status == "submitted" && role == RoleId::Auditor.as_str() =>
+        {
+            Ok(ReviewAttempt { id, generation })
+        }
+        _ => Err(Error::Conflict("当前独立审核尝试尚未提交")),
+    }
+}
+
+fn review_decision_target(
+    db: &Connection,
+    review: &Review,
+    audit: ReviewAttempt,
+) -> Result<BusinessDutyTarget, Error> {
+    let source_generation = db.query_row(
+        "SELECT generation FROM attempts WHERE id=?1 AND task_id=?2 AND status='submitted' AND role_id=?3",
+        params![review.source_attempt_id, review.source_task_id, RoleId::Worker.as_str()],
+        |row| row.get::<_,i64>(0),
+    ).optional()?.ok_or(Error::Conflict("源执行尝试尚未提交"))?;
+    check_review_scopes(db, review, audit.id)?;
+    Ok(BusinessDutyTarget {
+        task_id: review.source_task_id,
+        object_kind: "review",
+        object_id: review.id,
+        binding_digest: report::identity(&serde_json::json!({
+            "review_id":review.id, "worker_task_id":review.source_task_id,
+            "worker_attempt_id":review.source_attempt_id, "worker_generation":source_generation,
+            "auditor_task_id":review.auditor_task_id, "auditor_attempt_id":audit.id,
+            "auditor_generation":audit.generation,
+        }))?,
+    })
+}
+
+fn acceptance_target(
+    db: &Connection,
+    review: &Review,
+    auditor_attempt: i64,
+    report_identity: &str,
+) -> Result<BusinessDutyTarget, Error> {
+    check_review_scopes(db, review, auditor_attempt)?;
+    Ok(BusinessDutyTarget {
+        task_id: review.source_task_id,
+        object_kind: "acceptance_report",
+        object_id: review.id,
+        binding_digest: report::identity(&serde_json::json!({
+            "review_id":review.id, "acceptance_version":report::ACCEPTANCE_VERSION,
+            "report_identity":report_identity,
+        }))?,
+    })
+}
+
+pub(super) fn review_duty_target(
+    db: &Connection,
+    review_id: i64,
+    action: &str,
+) -> Result<BusinessDutyTarget, Error> {
+    let review = read_review(db, review_id)?;
+    match action {
+        "task.review.decide" => {
+            if review.status != "review_pending" {
+                return Err(Error::Conflict("当前审核已办理"));
+            }
+            let audit = current_auditor_attempt(db, &review)?;
+            review_decision_target(db, &review, audit)
+        }
+        "task.accept" => {
+            require_single_acceptance(db, &review)?;
+            let audit = awaiting_acceptance(&review)?;
+            let report_identity = report::identity(&report::draft(db, &review)?)?;
+            acceptance_target(db, &review, audit, &report_identity)
+        }
+        _ => Err(Error::BadRequest("未知审核或验收职责")),
+    }
+}
+
+pub(super) fn check_review_scopes(
+    db: &Connection,
+    review: &Review,
+    auditor_attempt: i64,
+) -> Result<(), Error> {
+    let source = evidence_scope(db, review.source_task_id, review.source_attempt_id)?;
+    let audit = evidence_scope(db, review.auditor_task_id, auditor_attempt)?;
+    // Auditor and Worker have different execution workspaces in evidence but must share
+    // the frozen delivery workspace and project.
+    if task_scope(db, review.source_task_id)? != Some(source.clone())
+        || task_scope(db, review.auditor_task_id)? != Some(audit.clone())
+        || audit.workspace_id != source.workspace_id
+        || audit.delivery_project_id != source.delivery_project_id
+    {
+        return Err(Error::Conflict("审核尝试或源尝试不再属于当前交付范围"));
+    }
+    Ok(())
+}
+
+fn member_review_flow(db: &Connection, review: &Review, actor: &HumanActor) -> Result<bool, Error> {
+    let Some(version) = actor.workspace_scope_version() else {
+        return Ok(false);
+    };
+    if !is_authoritative(db)? {
+        return Ok(false);
+    }
+    if task_scope(db, review.source_task_id)?.map(|scope| scope.scope_version) != Some(version) {
+        return Err(Error::Conflict("任务范围已变化，请刷新后重新办理"));
+    }
+    Ok(true)
+}
+
+fn separate_worker(db: &Connection, review: &Review, actor: &HumanActor) -> Result<(), Error> {
+    let participated: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workspace_manual_artifacts
+         WHERE task_id=?1 AND attempt_id=?2 AND submitter_id=?3)",
+        params![
+            review.source_task_id,
+            review.source_attempt_id,
+            actor.actor_id()
+        ],
+        |row| row.get(0),
+    )?;
+    if participated {
+        return Err(Error::Forbidden("执行人员不得审核或验收自己提交的执行结果"));
+    }
+    Ok(())
 }
 
 fn require_single_acceptance(db: &Connection, review: &Review) -> Result<(), Error> {
@@ -649,7 +952,7 @@ fn require_independent_evidence(review: &Review, evidence: &[Evidence]) -> Resul
     Ok(())
 }
 
-fn read_registered_evidence(
+pub(super) fn read_registered_evidence(
     tx: &Transaction<'_>,
     root: &Path,
     attempt_id: i64,

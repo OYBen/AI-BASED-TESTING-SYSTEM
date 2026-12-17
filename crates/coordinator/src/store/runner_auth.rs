@@ -27,6 +27,9 @@ impl Store {
         binding: &RunnerBinding,
         now: i64,
     ) -> Result<(), Error> {
+        if binding.enrolled_scope().is_some(){
+            self.enrolled_runner_binding(binding.token_sha256())?;
+        }
         if binding.expires_at().is_some_and(|expires_at| now >= expires_at)
             || self.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM runner_credential_revocations WHERE token_sha256 = ?1)",
@@ -44,6 +47,15 @@ impl Store {
         id: i64,
         binding: &RunnerBinding,
     ) -> Result<(), Error> {
+        if let Some((ws,_))=binding.enrolled_scope() {
+            let direct:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id
+                JOIN task_scopes s ON s.task_id=t.id JOIN execution_nodes n ON n.id=a.runner_id AND n.workspace_id=s.workspace_id
+                JOIN attempt_delivery_scopes d ON d.attempt_id=a.id AND d.scope_version=s.scope_version AND d.workspace_id=s.workspace_id
+                WHERE a.id=? AND a.runner_token_sha256=? AND a.runner_id=? AND s.workspace_id=? AND n.registration_scope='workspace'
+                AND t.project_id IS NULL AND s.delivery_project_id IS NULL AND d.project_id IS NULL AND t.role_id=a.role_id AND a.role_id='test-worker')",
+                params![id,binding.token_sha256(),binding.runner_id(),ws],|r|r.get(0))?;
+            if direct{return Ok(())}
+        }
         let stored: Option<(String, String, String)> = self
             .db
             .query_row(

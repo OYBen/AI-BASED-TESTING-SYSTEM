@@ -8,21 +8,38 @@ mod group_delivery_api;
 mod group_repeat_api;
 mod human_api;
 mod inspector;
+#[path = "../../refund_rule.rs"]
+mod refund_rule;
 mod manifest_contract;
+mod execution_node_api;
+mod enrolled_inspector_api;
+mod execution_node_release;
+mod master_process;
+mod dingtalk_host;
+mod master_case_resume_api;
+mod master_worker;
+mod master_project_planning_api;
 mod mcp_api;
 mod model;
+mod pilot_refund_fixture;
 mod plan_api;
 mod repeat_api;
 mod review_api;
 mod role_assets;
 mod rule_change_api;
 mod runner_auth;
+mod knowledge_runner_api;
 mod runner_revocation_api;
 mod seal_api;
 mod store;
 mod tool_broker_api;
 mod work_control_api;
 mod workbench_api;
+mod workbench_mail;
+mod workbench_session_api;
+mod workspace_auth_api;
+mod workspace_delivery_api;
+mod workspace_direct_api;
 
 use std::{
     env,
@@ -46,16 +63,32 @@ use tokio::net::TcpListener;
 
 use crate::{
     human_api::{HumanAction, HumanPolicy},
-    inspector::{CommandReceipt, Observation, RegisterNode},
+    inspector::{RegisterNode},
     model::{
         AssetRevision, Checkpoint, ClaimRequest, Error, EvidenceUpload, Fence, Intake, LoadFailed,
         Loaded, OutboxQuery, Release, Requeue, Revoke, StopReceipt, Submission,
     },
     runner_auth::{RunnerPolicy, RunnerPrincipal, RunnerRequestGate},
-    store::Store,
+    store::{
+        Store,
+        workspace_scope::{ConfirmWorkspaceMapping, WorkspaceIntake},
+    },
 };
 
 type SharedStore = Arc<Mutex<Store>>;
+
+#[derive(Clone)]
+struct TaskIntakePolicy {
+    engineering_token: Arc<str>,
+    workspace_enabled: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum TaskIntake {
+    Workspace(WorkspaceIntake),
+    Legacy(Intake),
+}
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
@@ -64,6 +97,7 @@ impl IntoResponse for Error {
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "invalid bearer token"),
             Self::Forbidden(message) => (StatusCode::FORBIDDEN, message),
             Self::NotFound => (StatusCode::NOT_FOUND, "task or attempt not found"),
+            Self::Unavailable(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
             Self::Conflict(message) => (StatusCode::CONFLICT, message),
             Self::Internal(details) => {
                 eprintln!("coordinator error: {details}");
@@ -76,6 +110,17 @@ impl IntoResponse for Error {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn StdError>> {
+    if let [_,mode,kind]=env::args().collect::<Vec<_>>().as_slice() && matches!(mode.as_str(),"--shadow-propose"|"--shadow-score"){
+        println!("{}",store::evolution::isolated(mode,kind));return Ok(())
+    }
+    let mut arguments = env::args_os().skip(1);
+    if arguments.next().as_deref() == Some(std::ffi::OsStr::new("--verify-pilot-refund-fixture"))
+        && arguments.next().is_none()
+    {
+        pilot_refund_fixture::verify_without_listener().await;
+        println!("refund pilot verification passed: same router, valid window, closed window, expiry, no listener");
+        return Ok(());
+    }
     let address: SocketAddr = env::var("COORDINATOR_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:8787".to_string())
         .parse()?;
@@ -85,10 +130,21 @@ async fn main() -> Result<(), Box<dyn StdError>> {
         Err(error) => return Err(error.into()),
     };
     validate_listen_scope(address, &listen_scope)?;
+    let refund_fixture_mode = match env::var("COORDINATOR_PILOT_REFUND_FIXTURE") {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let refund_fixture_enabled = pilot_refund_fixture::enabled(refund_fixture_mode.as_deref(), address)?;
     let workbench = match env::var("COORDINATOR_ENABLE_WORKBENCH").as_deref() {
         Ok("1") if address.ip().is_loopback() => true,
         Ok("0") | Err(env::VarError::NotPresent) => false,
         _ => return Err("workbench can only be enabled on a loopback listener".into()),
+    };
+    let workbench_engineering = match env::var("COORDINATOR_WORKBENCH_ENGINEERING").as_deref() {
+        Ok("1") if workbench && address.ip().is_loopback() => true,
+        Ok("0") | Err(env::VarError::NotPresent) => false,
+        _ => return Err("workbench engineering mode requires the loopback workbench".into()),
     };
     let intake_token = token("COORDINATOR_INTAKE_TOKEN")?;
     let runner_token = optional_token("COORDINATOR_RUNNER_TOKEN")?;
@@ -128,6 +184,27 @@ async fn main() -> Result<(), Box<dyn StdError>> {
     let mcp_token = optional_token("COORDINATOR_MCP_TOKEN")?;
     let human_admin_token = optional_token("COORDINATOR_HUMAN_ADMIN_TOKEN")?;
     let runner_admin_token = optional_token("COORDINATOR_RUNNER_ADMIN_TOKEN")?;
+    let workspace_admin_token = optional_token("COORDINATOR_WORKSPACE_AUTH_ADMIN_TOKEN")?;
+    let product_bootstrap = if workbench && !workbench_engineering {
+        Some(
+            workspace_admin_token
+                .clone()
+                .ok_or("product workbench setup requires COORDINATOR_WORKSPACE_AUTH_ADMIN_TOKEN")?,
+        )
+    } else {
+        None
+    };
+    let workspace_direct = match env::var("COORDINATOR_ENABLE_WORKSPACE_DIRECT").as_deref() {
+        Ok("1") if address.ip().is_loopback() && workspace_admin_token.is_some() => true,
+        Ok("0") | Err(env::VarError::NotPresent) => false,
+        _ => return Err(
+            "Workspace direct mode requires a loopback listener and local workspace authorization"
+                .into(),
+        ),
+    };
+    if workspace_admin_token.is_some() && !address.ip().is_loopback() {
+        return Err("synthetic workspace authorization requires a loopback listener".into());
+    }
     let project_required = match env::var("COORDINATOR_HUMAN_AUTH_MODE").as_deref() {
         Ok("local-fixture") if address.ip().is_loopback() => false,
         Ok("project-required") => true,
@@ -160,6 +237,7 @@ async fn main() -> Result<(), Box<dyn StdError>> {
         mcp_token.as_ref(),
         human_admin_token.as_ref(),
         runner_admin_token.as_ref(),
+        workspace_admin_token.as_ref(),
     ];
     let mut unique = std::collections::HashSet::new();
     if credentials
@@ -176,7 +254,89 @@ async fn main() -> Result<(), Box<dyn StdError>> {
     )?);
     let database = env_path("COORDINATOR_DB", "coordinator.sqlite");
     let evidence = env_path("COORDINATOR_EVIDENCE_DIR", "artifacts/evidence");
-    let store = Store::open(&database, evidence).map_err(|error| format!("database: {error:?}"))?;
+    let mut store =
+        Store::open(&database, evidence).map_err(|error| format!("database: {error:?}"))?;
+    let fence_path = env::var_os("COORDINATOR_CONVERSATION_FENCE_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| database.with_extension("conversation-fence.sqlite"));
+    let allow_adoption = match env::var("COORDINATOR_INITIALIZE_CONVERSATION_FENCE").as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(env::VarError::NotPresent) => false,
+        _ => return Err("COORDINATOR_INITIALIZE_CONVERSATION_FENCE must be 0 or 1".into()),
+    };
+    store
+        .enable_conversation_recovery_fence(&database, &fence_path, allow_adoption)
+        .map_err(|error| format!("conversation recovery fence: {error:?}"))?;
+    let allow_fixture_body = match env::var("COORDINATOR_CONVERSATION_BODY_MODE").as_deref() {
+        Ok("synthetic-fixture") if address.ip().is_loopback() => true,
+        Ok("disabled") | Err(env::VarError::NotPresent) => false,
+        _ => return Err("conversation fixture bodies require a loopback listener".into()),
+    };
+    store.set_conversation_body_enabled(allow_fixture_body);
+    store.prepare_managed_dingtalk_restart().map_err(|error| format!("managed integration startup: {error:?}"))?;
+    let mut master_process = master_process::ProcessConfig::from_env(address.ip().is_loopback())?;
+    let (managed_master, managed_status) = match master_process::ProcessConfig::managed_from_env() {
+        Ok(Some(process)) => (Some(process), "running"),
+        Ok(None) => (None, "disabled: driver not configured"),
+        Err(_) => (None, "unavailable: invalid driver configuration"),
+    };
+    if managed_master.is_some() && master_process.is_some() {
+        return Err("managed Master and trial Master cannot run together".into());
+    }
+    if managed_master.is_some() {
+        master_process = managed_master;
+    }
+    let master_tick=workbench_session_seconds("COORDINATOR_MASTER_TICK_MS", 250)?;
+    let master_trial=env::var_os("COORDINATOR_MASTER_TRIAL_PROFILE").map(PathBuf::from);
+    if master_process.is_none() && master_trial.is_some() {
+        return Err("Master trial requires the configured model driver".into());
+    }
+    if let Some(process)=master_process.as_ref() {
+        if !(1..=5000).contains(&master_tick) {return Err("invalid Master queue tick".into());}
+        if process.is_managed() {
+            if master_trial.is_some() || env::var_os("COORDINATOR_MASTER_APP").is_some() {
+                return Err("managed Master cannot use a trial scope".into());
+            }
+            store.resume_managed_master_supervision()
+                .map_err(|error| format!("managed Master recovery: {error:?}"))?;
+        } else if let Some(profile)=master_trial {
+            if !process.uses_model() || env::var_os("COORDINATOR_MASTER_APP").is_some() || !address.ip().is_loopback() {
+                return Err("Master trial requires the isolated model driver and one exact source profile".into());
+            }
+            let metadata=std::fs::metadata(&profile)?;
+            if !metadata.is_file() || metadata.len()>8192 {
+                return Err("invalid Master trial profile file".into());
+            }
+            let scope=serde_json::from_slice(&std::fs::read(profile)?)
+                .map_err(|_| "invalid Master trial profile structure")?;
+            let now=unix_seconds().map_err(|error|format!("Master trial clock: {error:?}"))?;
+            store.enable_master_trial(scope,now)
+                .map_err(|error|format!("Master trial configuration: {error:?}"))?;
+        } else {
+            if address.port()==8791 { return Err("Master simulator and development model mode require an isolated listener".into()); }
+            store.enable_master_fixture(env::var("COORDINATOR_MASTER_APP")?)
+                .map_err(|error|format!("Master fixture configuration: {error:?}"))?;
+        }
+        let group_window = workbench_session_seconds("COORDINATOR_MASTER_GROUP_WINDOW_SECONDS", 60)?;
+        if process.is_managed() {
+            store.set_master_group_window(group_window)
+        } else {
+            store.configure_master_scheduler(group_window)
+        }
+        .map_err(|error| format!("Master scheduler configuration: {error:?}"))?;
+    }
+    store.set_workspace_direct(workspace_direct);
+    store.set_workspace_product_session(product_bootstrap.is_some());
+    if product_bootstrap.is_some() {
+        store
+            .ensure_workbench_superadmin(unix_seconds().map_err(|error| format!("{error:?}"))?)
+            .map_err(|error| format!("workbench superadmin: {error:?}"))?;
+    }
+    if let Ok(project) = env::var("COORDINATOR_AUTOMATIC_LEADER_PROJECT") {
+        store
+            .set_automatic_leader_project(project)
+            .map_err(|error| format!("automatic Leader: {error:?}"))?;
+    }
     let mut human_policy = HumanPolicy::new(
         project_required,
         Arc::clone(&intake_token),
@@ -191,11 +351,26 @@ async fn main() -> Result<(), Box<dyn StdError>> {
     store
         .reject_human_engineering_overlap(&human_policy)
         .map_err(|error| format!("human authorization: {error:?}"))?;
+    store
+        .reject_workspace_token_overlap(&human_policy)
+        .map_err(|error| format!("workspace authorization: {error:?}"))?;
+    let execution_node_release = execution_node_release::ExecutionNodeRelease::load()?.map(Arc::new);
     let human_policy = Arc::new(human_policy);
+    let start_event = store::checklist_provider::watermark(&store)?;
     let store = Arc::new(Mutex::new(store));
+    tokio::spawn(store::checklist_provider::watch(store.clone(),start_event));
     let listener = TcpListener::bind(address).await?;
     println!("coordinator listening on {}", listener.local_addr()?);
     let lease_sweep = tokio::spawn(sweep_leases(Arc::clone(&store)));
+    #[cfg(windows)]
+    let managed_dingtalk = tokio::spawn(dingtalk_host::supervise(
+        Arc::clone(&store), format!("http://{}",listener.local_addr()?),
+    ));
+    eprintln!("managed Master: {managed_status}");
+    let master_worker = master_process.map(|process| tokio::spawn(
+        master_worker::run(Arc::clone(&store),process,Duration::from_millis(master_tick as u64))
+    ));
+    let workspace_workbench_enabled = workspace_admin_token.is_some();
     let mut app = router(
         Arc::clone(&store),
         intake_token,
@@ -207,24 +382,64 @@ async fn main() -> Result<(), Box<dyn StdError>> {
         mcp_project,
         Arc::clone(&human_policy),
         human_admin_token,
+        workspace_admin_token,
     );
+    app=app.layer(Extension(execution_node_release.clone()));
+    if refund_fixture_enabled {
+        app = app.merge(pilot_refund_fixture::routes(Arc::clone(&store)));
+    }
     if let Some(token) = runner_admin_token {
         app = app.merge(
-            runner_revocation_api::routes(token, runner_policy).with_state(Arc::clone(&store)),
+            runner_revocation_api::routes(token, Arc::clone(&runner_policy)).with_state(Arc::clone(&store)),
         );
     }
     if workbench {
+        if workspace_workbench_enabled && std::env::var_os("COORDINATOR_DB").is_some(){workbench_api::supervise_inspector();tokio::spawn(workbench_api::insight_watch());}
         app = app.merge(
-            workbench_api::routes()
+            workbench_api::routes(workspace_workbench_enabled, workbench_engineering)
+                .merge(master_case_resume_api::workbench_routes())
                 .layer(Extension(human_policy))
-                .with_state(store),
+                .layer(Extension(execution_node_release))
+                .layer(Extension(runner_policy))
+                .with_state(Arc::clone(&store)),
         );
     }
-    let server = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await;
+    if let Some(bootstrap) = product_bootstrap {
+        let policy = workbench_session_api::SessionPolicy::new(
+            listener.local_addr()?,
+            env::var("COORDINATOR_WORKBENCH_ORIGIN").ok(),
+            bootstrap,
+            workbench_session_seconds("COORDINATOR_WORKBENCH_IDLE_SECONDS", 1800)?,
+            workbench_session_seconds("COORDINATOR_WORKBENCH_MAX_SECONDS", 28800)?,
+        )?
+        .with_mail(workbench_mail::MailRelay::from_env()?);
+        app = app
+            .merge(workbench_session_api::routes(policy.clone()).with_state(Arc::clone(&store)))
+            .layer(middleware::from_fn_with_state(
+                (store, policy),
+                workbench_session_api::attach_session,
+            ));
+    }
+    let server = axum::serve(
+        listener,
+        app.layer(middleware::from_fn(
+            workbench_session_api::reject_internal_session,
+        )),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await;
     lease_sweep.abort();
+    #[cfg(windows)] { managed_dingtalk.abort(); let _ = managed_dingtalk.await; }
+    if let Some(worker)=master_worker { worker.abort(); }
     server.map_err(Into::into)
+}
+
+fn workbench_session_seconds(name: &str, default: i64) -> Result<i64, Box<dyn StdError>> {
+    match env::var(name) {
+        Ok(value) => Ok(value.parse()?),
+        Err(env::VarError::NotPresent) => Ok(default),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn validate_listen_scope(address: SocketAddr, scope: &str) -> Result<(), &'static str> {
@@ -240,11 +455,18 @@ fn validate_listen_scope(address: SocketAddr, scope: &str) -> Result<(), &'stati
 async fn sweep_leases(store: SharedStore) {
     let mut ticker = tokio::time::interval(Duration::from_secs(2));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_retention_sweep=None;
     loop {
         ticker.tick().await;
         // This also runs without client traffic. Reconcile still requires a stop receipt.
         if let Err(error) = stored(Arc::clone(&store), |db, now| db.tick_repeats(now)).await {
             eprintln!("lease and repeat sweep failed: {error:?}");
+        }
+        if last_retention_sweep.is_none_or(|started:tokio::time::Instant|started.elapsed()>=Duration::from_secs(60)) {
+            if let Err(error)=stored(Arc::clone(&store),|db,now|db.sweep_conversation_retention(now)).await {
+                eprintln!("conversation retention sweep failed: {error:?}");
+            }
+            last_retention_sweep=Some(tokio::time::Instant::now());
         }
     }
 }
@@ -311,10 +533,16 @@ fn router(
     mcp_project: Option<String>,
     human_policy: Arc<HumanPolicy>,
     human_admin_token: Option<Arc<str>>,
+    workspace_admin_token: Option<Arc<str>>,
 ) -> Router {
-    let intake = Router::new()
+    let task_intake = Router::new()
         .route("/v1/tasks", post(intake_task))
         .route("/v1/tasks/{id}", get(task_status))
+        .layer(Extension(TaskIntakePolicy {
+            engineering_token: Arc::clone(&intake_token),
+            workspace_enabled: workspace_admin_token.is_some(),
+        }));
+    let intake = Router::new()
         .route("/v1/tasks/{id}/attempts", get(attempt_history))
         .route("/v1/tasks/{id}/alerts", get(inspector_alerts))
         .route("/v1/tasks/{id}/revoke", post(revoke))
@@ -343,6 +571,8 @@ fn router(
             post(review_api::review_input),
         )
         .merge(asset_tasks_api::runner_routes())
+        .merge(master_project_planning_api::routes())
+        .merge(knowledge_runner_api::routes())
         .merge(tool_broker_api::runner_routes())
         .route_layer(middleware::from_fn_with_state(
             RunnerRequestGate::new(Arc::clone(&store), runner_policy),
@@ -352,6 +582,7 @@ fn router(
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .route("/v1/tasks/{id}/release", post(release_task))
         .route("/v1/tasks/{id}/waiting-release", post(release_waiting_task))
+        .merge(task_intake)
         .merge(intake)
         .merge(runner)
         .merge(asset_catalog_api::project_routes());
@@ -365,6 +596,8 @@ fn router(
                     get(inspector_commands),
                 )
                 .route("/v1/inspector/observations", post(inspector_observation))
+                .merge(master_project_planning_api::inspector_routes())
+                .route("/v1/inspector/attempts/{id}/binding", post(inspector_app_server_binding))
                 .route(
                     "/v1/inspector/commands/{id}/receipt",
                     post(inspector_receipt),
@@ -376,6 +609,26 @@ fn router(
     };
     let app = if let Some(token) = delivery_token {
         app.merge(delivery_api::adapter_routes(token))
+    } else {
+        app
+    };
+    let app = if let Some(token) = workspace_admin_token {
+        app.merge(
+            Router::new()
+                .route(
+                    "/v1/workspace-admin/legacy-mappings",
+                    post(confirm_workspace_mapping),
+                )
+                .route_layer(middleware::from_fn_with_state(
+                    Arc::clone(&token),
+                    authorize,
+                )),
+        )
+        .merge(workspace_auth_api::routes(Some(token)))
+        .merge(master_case_resume_api::bridge_routes())
+        .merge(workspace_delivery_api::routes())
+        .merge(workspace_direct_api::routes())
+        .merge(mcp_api::workspace_routes(Arc::clone(&store)))
     } else {
         app
     };
@@ -393,6 +646,8 @@ fn router(
         .merge(group_repeat_api::routes())
         .merge(fix_impact_api::routes())
         .merge(seal_api::routes())
+        .merge(execution_node_api::routes())
+        .merge(enrolled_inspector_api::routes())
         .layer(Extension(human_policy))
         .layer(DefaultBodyLimit::max(96 * 1024))
         .with_state(store)
@@ -430,6 +685,7 @@ async fn stored<T: Send + 'static>(
     operation: impl FnOnce(&mut Store, i64) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
     tokio::task::spawn_blocking(move || {
+        let _browser_authority=store::workbench_accounts::BrowserAuthority::begin();
         let mut store = store
             .lock()
             .map_err(|_| Error::Internal("store lock poisoned".to_string()))?;
@@ -451,26 +707,80 @@ fn unix_seconds() -> Result<i64, Error> {
 
 async fn intake_task(
     State(store): State<SharedStore>,
-    Json(request): Json<Intake>,
+    Extension(policy): Extension<TaskIntakePolicy>,
+    headers: HeaderMap,
+    Json(request): Json<TaskIntake>,
 ) -> Result<Response, Error> {
-    if request.source == mcp_api::INTERNAL_SOURCE {
-        return Err(Error::BadRequest("source is reserved for MCP"));
+    let bearer = human_api::bearer(&headers)?;
+    match request {
+        TaskIntake::Legacy(request) => {
+            if !same_token(&bearer, &policy.engineering_token) {
+                return Err(Error::Unauthorized);
+            }
+            if request.source == mcp_api::INTERNAL_SOURCE {
+                return Err(Error::BadRequest("source is reserved for MCP"));
+            }
+            let (task, created) = stored(store, move |db, now| db.intake(request, now)).await?;
+            Ok((intake_status(created), Json(task)).into_response())
+        }
+        TaskIntake::Workspace(request) => {
+            if !policy.workspace_enabled || same_token(&bearer, &policy.engineering_token) {
+                return Err(Error::Unauthorized);
+            }
+            let (task, created) = stored(store, move |db, now| {
+                let principal = db.authenticate_workspace(&bearer)?;
+                db.workbench_intake_workspace(&principal,request,now)
+            })
+            .await?;
+            Ok((
+                intake_status(created),
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(task),
+            )
+                .into_response())
+        }
     }
-    let (task, created) = stored(store, move |db, now| db.intake(request, now)).await?;
-    let status = if created {
+}
+
+fn intake_status(created: bool) -> StatusCode {
+    if created {
         StatusCode::CREATED
     } else {
         StatusCode::OK
-    };
-    Ok((status, Json(task)).into_response())
+    }
 }
 
 async fn task_status(
     State(store): State<SharedStore>,
+    Extension(policy): Extension<TaskIntakePolicy>,
     Path(id): Path<i64>,
+    headers: HeaderMap,
 ) -> Result<Response, Error> {
-    let task = stored(store, move |db, _| db.get(id)).await?;
-    Ok(Json(task).into_response())
+    let bearer = human_api::bearer(&headers)?;
+    if same_token(&bearer, &policy.engineering_token) {
+        let task = stored(store, move |db, _| db.get(id)).await?;
+        return Ok(Json(task).into_response());
+    }
+    if !policy.workspace_enabled {
+        return Err(Error::Unauthorized);
+    }
+    let task = stored(store, move |db, _| {
+        let principal = db.authenticate_workspace(&bearer)?;
+        db.get_workspace_task(&principal, id)
+    })
+    .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(task)).into_response())
+}
+
+async fn confirm_workspace_mapping(
+    State(store): State<SharedStore>,
+    Json(mapping): Json<ConfirmWorkspaceMapping>,
+) -> Result<Json<serde_json::Value>, Error> {
+    let count = stored(store, move |db, now| {
+        db.confirm_workspace_mapping(mapping, now)
+    })
+    .await?;
+    Ok(Json(json!({"backfilled_tasks": count})))
 }
 
 async fn attempt_history(
@@ -664,7 +974,10 @@ async fn stop_confirmed(
     Path(id): Path<i64>,
     Json(report): Json<StopReceipt>,
 ) -> Result<StatusCode, Error> {
-    stored(store, move |db, now| db.stopped(id, report, now)).await?;
+    stored(store, move |db, now| {
+        db.require_legacy_inspector_attempt(id)?;
+        db.stopped(id, report, now)
+    }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -673,6 +986,7 @@ async fn register_inspector(
     Json(registration): Json<RegisterNode>,
 ) -> Result<Response, Error> {
     let (registration, created) = stored(store, move |db, now| {
+        db.require_legacy_inspector_registration(&registration.runner_id, &registration.inspector_id)?;
         db.register_inspector(registration, now)
     })
     .await?;
@@ -688,24 +1002,48 @@ async fn inspector_commands(
     State(store): State<SharedStore>,
     Path(inspector_id): Path<String>,
 ) -> Result<Response, Error> {
-    let commands = stored(store, move |db, _| db.inspector_commands(&inspector_id)).await?;
+    let commands = stored(store, move |db, _| db.legacy_inspector_commands(&inspector_id)).await?;
     Ok(Json(commands).into_response())
 }
 
 async fn inspector_observation(
     State(store): State<SharedStore>,
-    Json(report): Json<Observation>,
+    Json(report): Json<inspector::ObservationReport>,
 ) -> Result<StatusCode, Error> {
-    stored(store, move |db, now| db.inspector_observation(report, now)).await?;
+    stored(store, move |db, now| match report {
+        inspector::ObservationReport::Sample(sample) => {
+            db.require_legacy_inspector_attempt(sample.identity.attempt_id)?;
+            db.inspector_observation(sample, now)
+        }
+        inspector::ObservationReport::Gap(gap) => {
+            db.require_legacy_inspector_attempt(gap.attempt_id)?;
+            db.record_inspector_gap(gap, now)
+        }
+    }).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn inspector_app_server_binding(
+    State(store): State<SharedStore>,
+    Path(id): Path<i64>,
+    Json(binding): Json<inspector::AppServerBinding>,
+) -> Result<StatusCode, Error> {
+    stored(store, move |db, now| {
+        db.require_legacy_inspector_attempt(id)?;
+        db.bind_inspector_app_server(id,binding,now)
+    }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn inspector_receipt(
     State(store): State<SharedStore>,
     Path(id): Path<i64>,
-    Json(report): Json<CommandReceipt>,
+    Json(input): Json<inspector::CommandReceiptInput>,
 ) -> Result<StatusCode, Error> {
-    stored(store, move |db, now| db.inspector_receipt(id, report, now)).await?;
+    stored(store, move |db, now| {
+        db.require_legacy_inspector_attempt(input.report.identity.attempt_id)?;
+        db.receive_inspector_receipt(id,input,now)
+    }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

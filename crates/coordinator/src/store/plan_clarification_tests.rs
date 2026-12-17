@@ -6,8 +6,12 @@ use serde_json::json;
 use crate::{
     evidence::digest,
     human_api::{HumanAction, HumanPolicy},
-    model::Error,
-    plan_api::{ClarificationDecision, Clarify, Propose},
+    model::{
+        Claim, ClaimRequest, Error, Evidence, EvidenceUpload, Fence, Intake, Loaded, Outcome,
+        RoleId, Submission,
+    },
+    plan_api::{Approve, ClarificationDecision, Clarify, Propose},
+    runner_auth::RunnerPrincipal,
     store::Store,
 };
 
@@ -221,4 +225,191 @@ fn decline_closes_a_wait_without_issuing_a_task_or_authorizing_a_new_plan() {
         .query_row("SELECT count(*) FROM tasks", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 1);
+}
+
+fn claim_leader(store: &mut Store, now: i64) -> Option<Claim> {
+    store
+        .claim(
+            ClaimRequest {
+                runner_id: "planning-runner".into(),
+                role_ids: vec![RoleId::Leader],
+                manifest_envelope_version: None,
+                defect_verification: false,
+                seal_verification: false,
+                impact_verification: false,
+            },
+            now,
+            &RunnerPrincipal::Fixture,
+        )
+        .unwrap()
+}
+
+fn submit_leader(
+    store: &mut Store,
+    claim: &Claim,
+    now: i64,
+    content: serde_json::Value,
+    outcome: Outcome,
+) {
+    let fence = Fence {
+        runner_id: "planning-runner".into(),
+        generation: claim.generation,
+        role_id: Some(RoleId::Leader),
+    };
+    store
+        .loaded(
+            claim.attempt_id,
+            Loaded {
+                fence: fence.clone(),
+                manifest_digest: digest(b"[]"),
+                assets: Vec::new(),
+                workspace_id: Some(format!("planning-{}", claim.attempt_id)),
+                load_provenance: Vec::new(),
+                manifest_id: None,
+                manifest_envelope_digest: None,
+            },
+            now,
+        )
+        .unwrap();
+    store.start(claim.attempt_id, fence.clone(), now).unwrap();
+    let content = content.to_string();
+    let hash = digest(content.as_bytes());
+    store
+        .upload_evidence(
+            claim.attempt_id,
+            EvidenceUpload {
+                fence: fence.clone(),
+                digest: hash.clone(),
+                content,
+            },
+            now,
+        )
+        .unwrap();
+    let submission = Submission {
+        fence,
+        outcome,
+        evidence: vec![Evidence {
+            reference: format!("{hash}.json"),
+            digest: hash,
+        }],
+    };
+    store.submit(claim.attempt_id, submission, now).unwrap();
+}
+
+#[test]
+fn automatic_leader_schedules_initial_and_answered_rounds_without_releasing_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("auto-planning.sqlite");
+    let proof = tmp.path().join("evidence");
+    let now = crate::unix_seconds().unwrap();
+    let mut store = Store::open(&db, proof.clone()).unwrap();
+    store
+        .set_automatic_leader_project("synthetic-refunds".into())
+        .unwrap();
+    let policy = seed_resolver(&store);
+    let intake = |project: &str, key: &str| Intake {
+        project_id: project.into(),
+        source: "direct-intake".into(),
+        external_id: key.into(),
+        objective: "Check the refund record against the approved rule".into(),
+        role_id: RoleId::Leader,
+    };
+    let (outside, _) = store
+        .intake(intake("other-project", "outside"), now)
+        .unwrap();
+    assert_eq!(outside.status, "received");
+    let (root, created) = store
+        .intake(intake("synthetic-refunds", "first"), now)
+        .unwrap();
+    assert!(created);
+    assert_eq!(root.status, "ready");
+    let (replay, created) = store
+        .intake(intake("synthetic-refunds", "first"), now)
+        .unwrap();
+    assert_eq!((replay.id, created), (root.id, false));
+    let round = claim_leader(&mut store, now).unwrap();
+    assert_eq!(round.task_id, root.id);
+    let input = serde_json::from_str::<serde_json::Value>(&round.expectation).unwrap();
+    assert_eq!(input["objective"], root.objective);
+    assert_eq!(input["clarifications"], json!([]));
+    submit_leader(
+        &mut store,
+        &round,
+        now,
+        json!({"kind":"leader_plan","disposition":"needs_clarification",
+        "question":"Which approved rule applies?", "wait_reason":"missing_expectation", "items":[]}),
+        Outcome::Inconclusive,
+    );
+    let waiting = store.plan(root.id, None).unwrap();
+    assert_eq!(waiting.clarification_state.as_deref(), Some("open"));
+    assert!(claim_leader(&mut store, now).is_none());
+    assert!(
+        store
+            .authorize_human_task(root.id, WRONG_ROLE_TOKEN, &policy, HumanAction::Plan)
+            .is_err()
+    );
+    let actor = store
+        .authorize_human_task(root.id, RESOLVER_TOKEN, &policy, HumanAction::Plan)
+        .unwrap();
+    let (answered, created) = store
+        .clarify_plan(root.id, supplement(1, "actual-answer"), now, &actor)
+        .unwrap();
+    assert!(created);
+    let child = answered.followup_leader_task_id.unwrap();
+    drop(store);
+
+    let mut store = Store::open(&db, proof).unwrap();
+    let (replayed, created) = store
+        .clarify_plan(root.id, supplement(1, "actual-answer"), now, &actor)
+        .unwrap();
+    assert_eq!(
+        (replayed.followup_leader_task_id, created),
+        (Some(child), false)
+    );
+    let round = claim_leader(&mut store, now).unwrap();
+    assert_eq!(round.task_id, child);
+    let input = serde_json::from_str::<serde_json::Value>(&round.expectation).unwrap();
+    assert_eq!(input["objective"], root.objective);
+    assert_eq!(
+        input["clarifications"][0]["basis_reference"],
+        "fixture-rule:refund-r2"
+    );
+    submit_leader(
+        &mut store,
+        &round,
+        now,
+        json!({"kind":"leader_plan","disposition":"ready",
+        "items":[{"key":"verify-r2", "objective":"Check rule r2", "expectation":"Record matches the approved amount",
+            "manifest":{"assets":[],"digest":digest(b"[]")}}]}),
+        Outcome::Passed,
+    );
+    let candidate = store.plan(root.id, None).unwrap();
+    assert_eq!(
+        (candidate.version, candidate.status.as_str()),
+        (2, "proposed")
+    );
+    assert!(candidate.items[0].worker_task_id.is_none());
+    assert_eq!(
+        store
+            .plan(root.id, Some(1))
+            .unwrap()
+            .clarification_state
+            .as_deref(),
+        Some("supplemented")
+    );
+    let approved = store
+        .approve_plan(
+            root.id,
+            Approve {
+                expected_version: 2,
+                leader_attempt_id: candidate.leader_attempt_id,
+                proposal_digest: candidate.proposal_digest,
+                note: "Approve the new plan explicitly".into(),
+                demand_delivery: false,
+            },
+            now,
+            &actor,
+        )
+        .unwrap();
+    assert!(approved.items[0].worker_task_id.is_some());
 }

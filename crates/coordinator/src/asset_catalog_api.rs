@@ -10,8 +10,9 @@ use crate::{
     SharedStore,
     model::Error,
     store::asset_catalog::{
-        Content, Grant, Project, ProjectRevision, Publish, RegisterProject, RegisterRevision,
-        Revision, Select, Selection, Validate, Verification, Verify, Withdraw,
+        Content, CrossSpaceAdopt, CrossSpacePublish, Grant, Project, ProjectRevision, Publish,
+        RegisterProject, RegisterRevision, Revision, Select, Selection, Validate, Verification,
+        Verify, Withdraw,
     },
     stored,
 };
@@ -27,6 +28,10 @@ pub(crate) fn engineering_routes() -> Router<SharedStore> {
 
 pub(crate) fn project_routes() -> Router<SharedStore> {
     Router::new()
+        .route(
+            "/v1/asset-catalog/projects/{project}/revisions",
+            get(list_revisions),
+        )
         .route(
             "/v1/asset-catalog/projects/{project}/revisions/{id}",
             get(visible_revision),
@@ -47,6 +52,61 @@ pub(crate) fn project_routes() -> Router<SharedStore> {
             "/v1/asset-catalog/projects/{project}/selections/{id}",
             get(visible_selection),
         )
+}
+
+pub(crate) fn workspace_routes() -> Router<SharedStore> {
+    Router::new()
+        .route(
+            "/v1/workspaces/{workspace}/asset-revisions/{id}/cross-space-publications",
+            post(publish_cross_space),
+        )
+        .route(
+            "/v1/workspaces/{workspace}/projects/{project}/asset-revisions/{id}/adopt",
+            post(adopt_cross_space),
+        )
+}
+
+async fn publish_cross_space(
+    State(store): State<SharedStore>,
+    Path((workspace, id)): Path<(String, i64)>,
+    headers: HeaderMap,
+    Json(input): Json<CrossSpacePublish>,
+) -> Result<(StatusCode, Json<Grant>), Error> {
+    let token = crate::human_api::bearer(&headers)?;
+    let result = stored(store, move |db, now| {
+        let actor = db.authenticate_workspace(&token)?;
+        db.publish_cross_space_asset(&actor, &workspace, id, input, now)
+    })
+    .await?;
+    Ok(created_json(result.0, result.1))
+}
+
+async fn adopt_cross_space(
+    State(store): State<SharedStore>,
+    Path((workspace, project, id)): Path<(String, String, i64)>,
+    headers: HeaderMap,
+    Json(input): Json<CrossSpaceAdopt>,
+) -> Result<(StatusCode, Json<Selection>), Error> {
+    let token = crate::human_api::bearer(&headers)?;
+    let result = stored(store, move |db, now| {
+        let actor = db.authenticate_workspace(&token)?;
+        db.adopt_cross_space_asset(&actor, &workspace, &project, id, input, now)
+    })
+    .await?;
+    Ok(created_json(result.0, result.1))
+}
+
+async fn list_revisions(
+    State(store): State<SharedStore>,
+    Path(project): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ProjectRevision>>, Error> {
+    let token = crate::human_api::bearer(&headers)?;
+    stored(store, move |db, _| {
+        db.catalog_project_revisions(&project, &token)
+    })
+    .await
+    .map(Json)
 }
 
 async fn register_project(

@@ -3,13 +3,17 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::{
     evidence::digest,
     human_api::HumanActor,
-    model::Error,
-    work_control_api::{Action, AttemptSnapshot, Current, Decision, Recovery},
+    model::{Error, StopReceipt},
+    work_control_api::{Action, AttemptSnapshot, ControlDutyAction, Current, Decision, Recovery},
 };
 
 use super::{
     Store, block_withdrawn_ready_tasks, event, get_task, inspector, set_task_status, transition,
     valid_text, valid_workspace_id,
+    workspace_business_duties::{BusinessDutyTarget, consume_business_duty, require_business_duty},
+    workspace_direct::evidence_scope,
+    workspace_memberships::is_authoritative,
+    workspace_scope::task_scope,
 };
 
 impl Store {
@@ -37,7 +41,18 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        super::task_lifecycle::ensure_dispatch(&tx,task)?;
         let current = snapshot(&tx, task)?;
+        let member_scope = if is_authoritative(&tx)? {
+            actor.workspace_scope_version()
+        } else {
+            None
+        };
+        if let Some(version) = member_scope {
+            if task_scope(&tx, task)?.map(|scope| scope.scope_version) != Some(version) {
+                return Err(Error::Conflict("任务范围已变化，请刷新后重新办理"));
+            }
+        }
         let previous: Option<(String, String)> = tx.query_row(
             "SELECT actor_id, request FROM task_control_decisions WHERE task_id = ?1 AND request_key = ?2",
             params![task, decision.request_key], |r| Ok((r.get(0)?, r.get(1)?)),
@@ -55,11 +70,19 @@ impl Store {
         }
         let attempt = current
             .attempt
+            .as_ref()
             .ok_or(Error::Conflict("task has no execution attempt to control"))?;
         if (attempt.attempt_id, attempt.generation) != (decision.attempt_id, decision.generation) {
             return Err(Error::Conflict(
                 "execution attempt or generation has changed",
             ));
+        }
+        if member_scope.is_some() {
+            let action = decision.action.duty_action();
+            let target = control_target(&tx, &current, action)?;
+            let duty =
+                require_business_duty(&tx, actor.actor_id(), action.action_key(), &target, now)?;
+            consume_business_duty(&tx, duty, now)?;
         }
         let (desired, kind) = match &decision.action {
             Action::Pause { reason } | Action::TakeOver { reason } => {
@@ -147,6 +170,107 @@ impl Store {
     }
 }
 
+pub(super) fn control_duty_target(
+    db: &Connection,
+    task_id: i64,
+    action: ControlDutyAction,
+) -> Result<BusinessDutyTarget, Error> {
+    let current = snapshot(db, task_id)?;
+    control_target(db, &current, action)
+}
+
+fn control_target(
+    db: &Connection,
+    current: &Current,
+    action: ControlDutyAction,
+) -> Result<BusinessDutyTarget, Error> {
+    let task = current.task_id;
+    let attempt = current
+        .attempt
+        .as_ref()
+        .ok_or(Error::Conflict("任务没有可办理的执行尝试"))?;
+    let scope = task_scope(db, task)?.ok_or(Error::NotFound)?;
+    if evidence_scope(db, task, attempt.attempt_id)? != scope {
+        return Err(Error::Conflict("执行尝试不属于任务当前范围"));
+    }
+    let stopped = current.task_status == "stopped" && attempt.status == "stopped";
+    let exit_receipt = if stopped {
+        Some(confirmed_exit(db, attempt)?)
+    } else {
+        None
+    };
+    if action == ControlDutyAction::HandBack {
+        if !stopped {
+            return Err(Error::Conflict("交还前须收到当前代次的实际退出回执"));
+        }
+        let controlled_same_attempt: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_control_decisions WHERE task_id=?1 AND version=?2
+                 AND attempt_id=?3 AND generation=?4 AND desired IN ('paused','manual'))",
+            params![
+                task,
+                current.version,
+                attempt.attempt_id,
+                attempt.generation
+            ],
+            |row| row.get(0),
+        )?;
+        if !controlled_same_attempt {
+            return Err(Error::Conflict("当前代次没有可交还的暂停或接管决定"));
+        }
+        ensure_reconciled(db, task)?;
+    } else {
+        if !matches!(
+            current.task_status.as_str(),
+            "claimed" | "loaded" | "running" | "stop_pending" | "stopped"
+        ) || !matches!(
+            attempt.status.as_str(),
+            "claimed" | "loaded" | "running" | "stop_pending" | "stopped"
+        ) || ((current.task_status == "stopped" || attempt.status == "stopped") && !stopped)
+        {
+            return Err(Error::Conflict("当前任务与尝试状态不允许请求停止"));
+        }
+        if desired_mode(db, task)?.as_deref() == Some(action.target_mode()) {
+            return Err(Error::Conflict("当前已采用所请求的运行控制方式"));
+        }
+    }
+    let evidence = serde_json::json!({
+        "task_id":task, "scope":scope, "attempt_id":attempt.attempt_id, "generation":attempt.generation,
+        "control_version":current.version, "task_status":current.task_status, "attempt_status":attempt.status,
+        "action":action.action_key(), "target_mode":action.target_mode(),
+        "observed_exit_digest":exit_receipt,
+        "recovery":(action==ControlDutyAction::HandBack).then(||serde_json::json!({
+            "mode":current.recovery_mode,"checkpoint_digest":attempt.checkpoint_digest,
+        })),
+    });
+    Ok(BusinessDutyTarget {
+        task_id: task,
+        object_kind: "execution_control",
+        object_id: attempt.attempt_id,
+        binding_digest: digest(&serde_json::to_vec(&evidence)?),
+    })
+}
+
+fn confirmed_exit(db: &Connection, attempt: &AttemptSnapshot) -> Result<String, Error> {
+    let stored: Option<String> = db
+        .query_row(
+            "SELECT a.stop_receipt FROM attempts a JOIN inspector_commands c ON c.attempt_id=a.id
+         WHERE a.id=?1 AND a.status='stopped' AND c.confirmed_at IS NOT NULL",
+            [attempt.attempt_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let stored = stored.ok_or(Error::Conflict("当前代次尚无已确认的实际退出回执"))?;
+    let receipt: StopReceipt =
+        serde_json::from_str(&stored).map_err(|_| Error::Conflict("当前代次的退出回执无法核对"))?;
+    if receipt.fence.runner_id != attempt.runner_id
+        || receipt.fence.generation != attempt.generation
+    {
+        return Err(Error::Conflict("退出回执与当前节点或代次不一致"));
+    }
+    Ok(digest(stored.as_bytes()))
+}
+
 pub(super) fn is_controlled(db: &Connection, task: i64) -> Result<bool, Error> {
     Ok(matches!(
         desired_mode(db, task)?.as_deref(),
@@ -179,7 +303,7 @@ fn desired_mode(db: &Connection, task: i64) -> Result<Option<String>, Error> {
     ).optional()?)
 }
 
-fn snapshot(db: &Connection, task_id: i64) -> Result<Current, Error> {
+pub(super) fn snapshot(db: &Connection, task_id: i64) -> Result<Current, Error> {
     let task = get_task(db, task_id)?;
     let decision: Option<(i64, String, String)> = db.query_row(
         "SELECT version, desired, actor_id FROM task_control_decisions WHERE task_id = ?1 ORDER BY version DESC LIMIT 1",
@@ -235,3 +359,7 @@ fn snapshot(db: &Connection, task_id: i64) -> Result<Current, Error> {
         recovery_mode: "restart_from_frozen_manifest",
     })
 }
+
+#[cfg(test)]
+#[path = "work_control_tests.rs"]
+mod work_control_tests;

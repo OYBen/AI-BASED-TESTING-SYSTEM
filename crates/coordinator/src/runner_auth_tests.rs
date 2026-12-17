@@ -81,6 +81,7 @@ impl Fixture {
             None,
             Arc::new(HumanPolicy::new(true, intake, None, None, None, &[])),
             None,
+            None,
         )
         .merge(crate::runner_revocation_api::routes(ADMIN.into(), policy).with_state(store));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

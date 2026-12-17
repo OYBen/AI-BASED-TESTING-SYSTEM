@@ -1,4 +1,5 @@
 import { chromium } from 'playwright-core';
+import { existsSync } from 'node:fs';
 
 const [rawOrigin, scenario, ...extra] = process.argv.slice(2);
 const url = new URL(rawOrigin);
@@ -10,7 +11,10 @@ if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port ||
   throw new Error('refund sample must use a loopback HTTP origin and an explicit port');
 }
 
-const browser = await chromium.launch({ headless: true, timeout: 7_000 });
+const browser = await chromium.launch({
+  headless: true, timeout: 7_000,
+  ...(!existsSync(chromium.executablePath()) && process.platform === 'win32' ? { channel: 'chrome' } : {}),
+});
 try {
   const ctx = await browser.newContext({ acceptDownloads: false, serviceWorkers: 'block' });
   await ctx.route('**/*', (route) => (

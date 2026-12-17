@@ -1,5 +1,9 @@
+#[path = "app_server_relay.rs"]
+mod app_server_relay;
 #[path = "browser.rs"]
 mod browser;
+#[path = "master_planning_inspector.rs"]
+mod master_planning_inspector;
 #[path = "inspector_protocol.rs"]
 mod protocol;
 #[path = "windows_job.rs"]
@@ -62,6 +66,21 @@ struct StopRecord {
     sequence: Option<i64>,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct GapRecord {
+    kind: String,
+    workload: String,
+    inspector_id: String,
+    runner_id: String,
+    attempt_id: i64,
+    generation: i64,
+    role_id: String,
+    workspace_id: String,
+    observed_at: i64,
+    cause: String,
+}
+
 #[derive(Deserialize)]
 struct StopCommand {
     id: i64,
@@ -88,18 +107,47 @@ struct Coordinator {
 pub fn run() -> Result<()> {
     match env::args().nth(1).as_deref() {
         Some("supervise") => supervise(),
-        Some("retry") => retry(),
+        Some("worker-ready") if enrolled_worker() => {
+            let runner=env::var("RUNNER_ID")?;
+            Coordinator::from_env()?.ok_or("Inspector credential missing")?.register_worker(&runner)
+        }
+        Some("admit-worker"|"admit-auditor") if enrolled_worker() => {
+            let args=env::args().collect::<Vec<_>>();
+            if args.len()!=5 {return Err("worker admission requires runner, attempt and generation".into())}
+            let c=Coordinator::from_env()?.ok_or("missing Inspector credential")?;
+            c.admit_worker(&args[2],args[3].parse()?,args[4].parse()?)
+        },
+        Some("retry") => retry(false),
+        Some("retry-gaps") => retry(true),
+        Some("master-supervise") => master_planning_inspector::supervise(),
+        Some("master-watch") => master_planning_inspector::watch(),
+        Some("master-retry") => master_planning_inspector::retry(),
+        Some("app-server-child") => app_server_relay::run_child(),
         _ => Err("usage: runner-inspector supervise | retry".into()),
     }
+}
+
+fn enrolled_worker()->bool {
+    env::var("SPECUS_ENROLLED_WORKER").as_deref()==Ok("1")
 }
 
 fn supervise() -> Result<()> {
     let (events, incoming) = mpsc::sync_channel(16);
     control_pipe(events.clone());
-    let attempt = match incoming.recv_timeout(Duration::from_secs(8))? {
-        Event::Control(Control::Start { attempt }) => attempt,
-        _ => return Err("Inspector did not receive a start request".into()),
-    };
+    match incoming.recv_timeout(Duration::from_secs(8))? {
+        Event::Control(Control::Start { attempt }) => supervise_observer(attempt, events, incoming),
+        Event::Control(Control::StartAppServer { attempt }) => {
+            app_server_relay::supervise(attempt, events, incoming)
+        }
+        _ => Err("Inspector did not receive a start request".into()),
+    }
+}
+
+fn supervise_observer(
+    attempt: Attempt,
+    events: SyncSender<Event>,
+    incoming: mpsc::Receiver<Event>,
+) -> Result<()> {
     validate_attempt(&attempt)?;
     let mut expiry = attempt.lease_expires_at;
     let mut deadline = lease_deadline(expiry)?;
@@ -107,6 +155,10 @@ fn supervise() -> Result<()> {
         return Err("Inspector received an expired lease before observer startup".into());
     }
     let coordinator = Coordinator::from_env()?;
+    if enrolled_worker() {
+        coordinator.as_ref().ok_or("missing Inspector credential")?
+            .admit_worker(&attempt.runner_id,attempt.attempt_id,attempt.generation)?;
+    }
     let mut record = StopRecord {
         inspector_id: inspector_id(&attempt.runner_id)?,
         runner_id: attempt.runner_id.clone(),
@@ -179,7 +231,7 @@ fn supervise() -> Result<()> {
                 deadline = lease_deadline(expiry)?;
             }
             Ok(Event::Control(Control::Renew { .. })) => {}
-            Ok(Event::Control(Control::Start { .. })) => break "invalid_control_message",
+            Ok(Event::Control(_)) => break "invalid_control_message",
             Ok(Event::RunnerClosed) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 break "runner_control_pipe_closed";
             }
@@ -285,9 +337,13 @@ fn inspector_id(runner_id: &str) -> Result<String> {
 }
 
 fn read_line(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
+    read_bounded_line(reader, MAX_FRAME)
+}
+
+fn read_bounded_line(reader: &mut impl BufRead, limit: u64) -> Result<Option<Vec<u8>>> {
     let mut buffer = Vec::new();
-    let bytes = reader.take(MAX_FRAME + 1).read_until(b'\n', &mut buffer)?;
-    if bytes as u64 > MAX_FRAME || (bytes > 0 && buffer.last() != Some(&b'\n')) {
+    let bytes = reader.take(limit + 1).read_until(b'\n', &mut buffer)?;
+    if bytes as u64 > limit || (bytes > 0 && buffer.last() != Some(&b'\n')) {
         return Err("unexpected Inspector frame size or framing".into());
     }
     Ok((bytes != 0).then_some(buffer))
@@ -297,7 +353,7 @@ fn control_pipe(events: SyncSender<Event>) {
     thread::spawn(move || {
         let mut input = io::stdin().lock();
         loop {
-            let Ok(Some(frame)) = read_line(&mut input) else {
+            let Ok(Some(frame)) = read_bounded_line(&mut input, MAX_FRAME + 512) else {
                 break;
             };
             let Ok(message) = serde_json::from_slice(&frame) else {
@@ -418,6 +474,10 @@ fn watch_commands(client: Coordinator, record: &StopRecord, events: SyncSender<E
             if !registered {
                 registered = client.register(&record).is_ok();
             }
+            if enrolled_worker() && client.worker_ready().is_err() {
+                let _ = events.send(Event::StopCommand);
+                return;
+            }
             if registered && client.command(&record).ok().flatten().is_some() {
                 let _ = events.send(Event::StopCommand);
                 return;
@@ -446,7 +506,7 @@ fn write_record(path: &Path, record: &StopRecord) -> Result<tempfile::NamedTempF
     Ok(file)
 }
 
-fn retry() -> Result<()> {
+fn retry(gaps_only: bool) -> Result<()> {
     let coordinator = Coordinator::from_env()?.ok_or("COORDINATOR_INSPECTOR_TOKEN is required")?;
     let root = env::var_os("RUNNER_DATA_DIR")
         .map_or_else(|| PathBuf::from("artifacts/runner"), PathBuf::from);
@@ -458,7 +518,12 @@ fn retry() -> Result<()> {
     if directory.canonicalize()? != expected {
         return Err("Inspector outbox does not resolve to its controlled state directory".into());
     }
-    deliver_outbox(&coordinator, &expected, None)
+    if gaps_only {
+        let _lock = lock_delivery(&expected)?;
+        deliver_gaps(&coordinator, &expected, None)
+    } else {
+        deliver_outbox(&coordinator, &expected, None)
+    }
 }
 
 fn deliver_outbox(
@@ -466,11 +531,74 @@ fn deliver_outbox(
     directory: &Path,
     inspector: Option<&str>,
 ) -> Result<()> {
+    let _lock = lock_delivery(directory)?;
+    let stops = deliver_pending(coordinator, directory, inspector);
+    let gaps = deliver_gaps(coordinator, directory, inspector);
+    stops.and(gaps)
+}
+
+fn deliver_gaps(
+    coordinator: &Coordinator,
+    directory: &Path,
+    inspector: Option<&str>,
+) -> Result<()> {
+    let mut result = Ok(());
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let filename = entry.file_name();
+        let Some(workspace) = filename.to_str().and_then(|name| {
+            name.strip_prefix("observation-gap-")?
+                .strip_suffix(".jsonl")
+        }) else {
+            continue;
+        };
+        if !entry.file_type()?.is_file() || !valid_id(workspace) {
+            continue;
+        }
+        result = (|| -> Result<()> {
+            let record: GapRecord =
+                serde_json::from_reader(fs::File::open(entry.path())?.take(4096))?;
+            if record.workspace_id != workspace
+                || !valid_id(&record.inspector_id)
+                || record.kind != "observation_insufficient"
+                || record.workload != "app_server"
+                || !matches!(
+                    record.cause.as_str(),
+                    "report_queue_unavailable"
+                        | "terminal_report_drain_unavailable"
+                        | "coordinator_observation_delivery_unavailable"
+                )
+            {
+                return Err("invalid persisted observation gap".into());
+            }
+            if inspector.is_some_and(|expected| record.inspector_id != expected) {
+                return Ok(());
+            }
+            let status = coordinator
+                .client
+                .post(coordinator.url(&["v1", "inspector", "observations"])?)
+                .bearer_auth(&coordinator.token)
+                .json(&record)
+                .send()
+                .map_err(|error| error.without_url())?
+                .status();
+            if status != StatusCode::NO_CONTENT {
+                return Err(format!("Inspector observation gap returned HTTP {status}").into());
+            }
+            fs::remove_file(entry.path())?;
+            Ok(())
+        })()
+        .and(result);
+    }
+    result
+}
+
+fn lock_delivery(directory: &Path) -> Result<fs::File> {
     // Windows denies competing opens while held. A later retry handles records
     // created during delivery by another attempt on the same node.
     let lock_path = directory.join("delivery.lock");
     let deadline = Instant::now() + Duration::from_secs(3);
-    let _lock = loop {
+    loop {
         match fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -478,13 +606,20 @@ fn deliver_outbox(
             .share_mode(0)
             .open(&lock_path)
         {
-            Ok(lock) => break lock,
+            Ok(lock) => return Ok(lock),
             Err(error) if error.raw_os_error() == Some(32) && Instant::now() < deadline => {
                 thread::sleep(POLL);
             }
             Err(error) => return Err(error.into()),
         }
-    };
+    }
+}
+
+fn deliver_pending(
+    coordinator: &Coordinator,
+    directory: &Path,
+    inspector: Option<&str>,
+) -> Result<()> {
     let mut pending = Vec::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -597,7 +732,39 @@ impl Coordinator {
         }))
     }
 
+    fn worker_ready(&self)->Result<()> {
+        let response=master_planning_inspector::workspace_proof(self.client.post(self.url(&["v1","enrolled-inspector","readiness"])?))
+            .bearer_auth(&self.token).send().map_err(|e|e.without_url())?;
+        if response.status()!=StatusCode::NO_CONTENT {return Err("Inspector readiness rejected".into())}
+        Ok(())
+    }
+    fn register_worker(&self, runner:&str)->Result<()> {
+        let registration=self.client.post(self.url(&["v1","enrolled-inspector","register"])?)
+            .bearer_auth(&self.token).send().map_err(|e|e.without_url())?;
+        if !registration.status().is_success(){return Err("Inspector registration refused".into())}
+        let identity:serde_json::Value=serde_json::from_reader(registration.take(4096))?;
+        if identity["runner_id"]!=runner || identity["inspector_id"]!=inspector_id(runner)? {
+            return Err("Inspector binding mismatch".into())
+        }
+        self.worker_ready()
+    }
+    fn admit_worker(&self, runner:&str, attempt:i64, generation:i64)->Result<()> {
+        self.register_worker(runner)?;
+        let r=self.client.post(self.url(&["v1","enrolled-inspector","attempts",&attempt.to_string(),"admit"])?)
+            .bearer_auth(&self.token).json(&json!({"runner_id":runner,"generation":generation,"role_id":if env::args().nth(1).as_deref()==Some("admit-auditor"){"test-auditor"}else{"test-worker"}}))
+            .send().map_err(|e|e.without_url())?;
+        if r.status()!=StatusCode::NO_CONTENT {return Err(format!("Worker admission HTTP {}",r.status()).into())}
+        Ok(())
+    }
     fn url(&self, path: &[&str]) -> Result<Url> {
+        if enrolled_worker() {
+            match path {
+                ["v1","inspector","nodes"] => return self.url(&["v1","enrolled-inspector","register"]),
+                ["v1","inspector","nodes",_,"commands"] => return self.url(&["v1","enrolled-inspector","commands"]),
+                ["v1","inspector","commands",id,"receipt"] => return self.url(&["v1","enrolled-inspector","commands",id,"receipt"]),
+                _=>()
+            }
+        }
         let mut url = self.origin.clone();
         url.path_segments_mut()
             .map_err(|_| "invalid Inspector coordinator path")?

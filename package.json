@@ -4,6 +4,9 @@
   "engines": {
     "node": ">=22"
   },
+  "scripts": {
+    "walkthrough": "node examples/local-walkthrough/start.mjs"
+  },
   "devDependencies": {
     "playwright-core": "1.58.0"
   }

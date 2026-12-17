@@ -3,7 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -16,6 +16,8 @@ import { localCoordinator } from '../adapters/business/backends.mjs';
 
 const execute = promisify(execFile);
 const root = fileURLToPath(new URL('../', import.meta.url));
+const workbenchSmoke = process.argv.includes('--workbench');
+const workbenchEvidence = process.env.ABTS_WORKBENCH_EVIDENCE;
 const localCodexOption = process.argv.find((argument) => argument.startsWith('--local-codex'));
 const localCodexParameters = localCodexOption && /^--local-codex(-interrupt)?=([1-9]\d?|100)$/.exec(localCodexOption);
 const localCodexTrial = localCodexParameters?.[2];
@@ -24,7 +26,8 @@ if (localCodexOption && (!localCodexTrial || !process.argv.includes('--refund'))
   throw new Error('Use --refund with --local-codex=<authorized trial number> or --local-codex-interrupt=<authorized trial number>');
 }
 const suffix = process.platform === 'win32' ? '.exe' : '';
-const binary = (name) => join(root, 'target', 'debug', name + suffix);
+const binaryDir = resolve(root, process.env.ABTS_SMOKE_BIN_DIR || 'target/debug');
+const binary = (name) => join(binaryDir, name + suffix);
 const directory = await mkdtemp(join(tmpdir(), 'ai-testing-smoke-'));
 const evidence = join(directory, 'evidence');
 const intakeToken = randomUUID();
@@ -38,6 +41,7 @@ const humanAdminToken = randomUUID();
 const coordinatorEnv = {
   ...process.env,
   COORDINATOR_ADDR: '127.0.0.1:0',
+  COORDINATOR_RUNNER_AUTH_MODE: 'local-fixture',
   COORDINATOR_DB: join(directory, 'smoke.sqlite'),
   COORDINATOR_EVIDENCE_DIR: evidence,
   COORDINATOR_INTAKE_TOKEN: intakeToken,
@@ -48,14 +52,18 @@ const coordinatorEnv = {
   COORDINATOR_ACCEPTANCE_TOKEN: acceptanceToken,
   COORDINATOR_PLAN_TOKEN: planToken,
   COORDINATOR_HUMAN_ADMIN_TOKEN: humanAdminToken,
+  ...(workbenchSmoke ? {
+    COORDINATOR_ENABLE_WORKBENCH: '1', COORDINATOR_WORKBENCH_ENGINEERING: '1', COORDINATOR_WORKSPACE_AUTH_ADMIN_TOKEN: randomUUID(),
+  } : {}),
 };
+delete coordinatorEnv.COORDINATOR_RUNNER_BINDINGS;
 
 let coordinator;
 let baseUrl;
 
-async function startCoordinator() {
+async function startCoordinator(env = coordinatorEnv) {
   coordinator = spawn(binary('coordinator'), [], {
-    cwd: root, env: coordinatorEnv, stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true,
+    cwd: root, env, stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true,
   });
   const lines = createInterface({ input: coordinator.stdout });
   const timeout = AbortSignal.timeout(8_000);
@@ -90,6 +98,160 @@ const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const project = 'smoke-project';
 const expectation = '本地样例只验证协议回传，不对退款作业务判定。';
 const release = { expectation, manifest: { digest: digest('[]'), assets: [] } };
+
+async function withWorkbench(token, id, route, verify) {
+  const { chromium } = await import('playwright-core');
+  const browser = await chromium.launch({
+    headless: true, timeout: 12_000,
+    ...process.platform === 'win32' ? { channel: 'chrome' } : {},
+  });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1380, height: 960 } });
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.setDefaultTimeout(5000);
+    await page.goto(baseUrl + '/workbench' + (id ? '?task=' + id : '') + '#' + route);
+    await page.locator('#credential').fill(token);
+    await page.getByRole('button', { name: id ? '打开任务' : '打开工作空间', exact: true }).click();
+    await verify(page);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+}
+
+async function browserPost(page, path, submit) {
+  const responsePromise = page.waitForResponse(
+    response => response.request().method() === 'POST' && new URL(response.url()).pathname === path,
+  );
+  await page.getByRole('dialog').getByRole('button', { name: submit, exact: true }).click();
+  const response = await responsePromise;
+  assert.ok(response.ok(), await response.text());
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  return { status: response.status(), body: await response.json() };
+}
+
+async function verifyWorkbenchViews() {
+  const project = 'workbench-tabler-smoke';
+  const leader = randomUUID();
+  const stable = randomUUID();
+  const workspaceAdmin = coordinatorEnv.COORDINATOR_WORKSPACE_AUTH_ADMIN_TOKEN;
+  const fixture = {source:'tabler-fixture', external_id:'tabler-receipt', objective:'工作台回执与权限冒烟'};
+  const create = await request('/v1/tasks', intakeToken, {project_id:project,...fixture});
+  assert.equal(create.status, 201);
+  const task = await create.json();
+  const enroll = await request('/v1/human-auth/projects/' + project + '/credentials', humanAdminToken,
+    {actor_id:'tabler-fixture-leader',role:'leader',token_sha256:digest(leader)});
+  assert.equal(enroll.status, 201);
+  const outbox = await (await request('/v1/outbox?limit=100',intakeToken)).json();
+  const event = outbox.find(row => row.task_id === task.id && row.kind === 'received');
+  assert.ok(event);
+  const target = {channel:'dingtalk',destination_ref:'local-synthetic-receipt'};
+  const queued = await request('/v1/outbox/' + event.id + '/deliveries',intakeToken,target);
+  assert.equal(queued.status,201);
+  const delivery = await queued.json();
+  const path = '/v1/deliveries/' + delivery.id;
+  const claim = await (await request(path + '/claim', deliveryToken, {channel:target.channel})).json();
+  assert.equal((await request(path + '/report',deliveryToken,{channel:target.channel,
+    generation:claim.generation,state:'unknown',detail:'本机发送夹具未返回状态'})).status,200);
+  assert.equal((await request(path + '/request-retry',leader,{expected_generation:claim.generation})).status,409);
+  await withWorkbench(leader, task.id, 'task', async page => {
+    await page.getByRole('heading',{name:fixture.objective,exact:true}).waitFor();
+    const routes = [
+      ['工作空间','01-工作空间'],['迭代项目','02-迭代项目'],['知识与资产','04-知识与资产'],
+      ['成员与角色','05-成员与角色'],['运行监督','07-运行监督'],['接入与交付','08-接入与交付'],
+    ];
+    for (const [name,file] of routes) {
+      await page.getByRole('navigation',{name:'工作台页面'}).getByRole('link',{name,exact:true}).click();
+      await page.getByRole('heading',{name,exact:true}).waitFor();
+      if (name === '工作空间') {
+        const taskRow = page.getByRole('row').filter({hasText:fixture.objective});
+        await taskRow.getByRole('button',{name:'查看任务 #'+task.id,exact:true}).waitFor();
+      }
+      if (workbenchEvidence) await page.screenshot({path:join(workbenchEvidence,file + '.png')});
+    }
+    await page.getByRole('button',{name:'登记查证结果',exact:true}).click();
+    await page.getByLabel('查证结论').selectOption('failed');
+    await page.getByLabel('外部查询记录或证据引用').fill('synthetic-lookup/no-delivery/1');
+    await browserPost(page,path + '/record-reconciliation','保存查证结果');
+    await page.getByRole('button',{name:'补发原投递',exact:true}).click();
+    await browserPost(page,path + '/request-retry','登记补发');
+  });
+  const retry = await (await request(path + '/claim',deliveryToken,{channel:target.channel})).json();
+  assert.equal(retry.generation,claim.generation+1);
+  const receipted = await request(path + '/report',deliveryToken,{
+    channel:target.channel,generation:retry.generation,state:'delivered',
+    detail:'本机接收端已返回确认',external_reference:'local-receipt-verified',
+  });
+  assert.equal(receipted.status,200);
+  assert.equal((await receipted.json()).external_reference,'local-receipt-verified');
+
+  const workspace = 'tabler-smoke';
+  const mapping = {workspace_id:workspace,organization_id:'synthetic-org',project_id:'refund-iteration',
+    legacy_project_id:project,delivery_type:'iteration'};
+  assert.equal((await request('/v1/workspace-admin/legacy-mappings',workspaceAdmin,mapping)).status,200);
+  const enrollWorkspace = async enrollment => {
+    const response = await request('/v1/workspace-auth/local-enrollment',workspaceAdmin,{
+      reason:'本机工作台权限验证',enrollment,
+    });
+    assert.equal(response.status,204,await response.clone().text());
+  };
+  const principal = 'tabler-user';
+  const identity = {channel:'workbench',issuer:'tabler-fixture',tenant:'synthetic-org',subject:'tabler-person'};
+  const expiry = Math.floor(Date.now()/1000)+3600;
+  await enrollWorkspace({operation:'principal',principal_id:principal,kind:'person'});
+  await enrollWorkspace({operation:'identity',principal_id:principal,...identity});
+  await enrollWorkspace({operation:'token',...identity,audience:'abts-workbench-local',token_sha256:digest(stable),expires_at:expiry});
+  await enrollWorkspace({operation:'permission',principal_id:principal,workspace_id:workspace,project_id:mapping.project_id,
+    action:'task.read',object_kind:'task',object_id:String(task.id)});
+  await enrollWorkspace({operation:'delegation',principal_id:principal,workspace_id:workspace,project_id:mapping.project_id,
+    client_id:'local-mcp-test',grant_id:'tabler-grant',expires_at:expiry,actions:['task.read','task.evidence.read']});
+  await withWorkbench(stable,null,'workspaces',async page => {
+    const taskRow = page.getByRole('row').filter({hasText:fixture.objective});
+    await taskRow.getByRole('button',{name:'查看任务 #'+task.id,exact:true}).waitFor();
+    await page.getByRole('navigation',{name:'工作台页面'}).getByRole('link',{name:'MCP 授权',exact:true}).click();
+    await page.getByRole('button',{name:'缩减为仅查询',exact:true}).click();
+    await page.getByLabel('缩减原因').fill('本次试用仅保留查询');
+    const restricted = await browserPost(page,'/v1/mcp/delegations/tabler-grant/restrict-to-query','确认缩减');
+    assert.equal(restricted.body.version,2);
+    await page.getByRole('button',{name:'撤销此委托',exact:true}).click();
+    await page.getByLabel('撤销原因').fill('本机撤销实测');
+    await browserPost(page,'/v1/mcp/delegations/tabler-grant/revoke','确认撤销');
+    await page.getByText('已撤销',{exact:true}).waitFor();
+    if (workbenchEvidence) await page.screenshot({path:join(workbenchEvidence,'06-MCP授权.png')});
+  });
+  const overview = await (await request('/v1/workbench/overview',stable)).json();
+  assert.deepEqual(overview.tasks.map(row => row.id),[task.id]);
+  assert.equal(overview.grants[0].version,3);
+  assert.deepEqual(overview.grants[0].actions,['task.read']);
+  assert.equal(overview.grants[0].status,'revoked');
+  console.log('Tabler 工作台：八页导航、权限过滤、浏览器撤销及查证后原投递补发通过。');
+}
+
+function scopedRunner(runnerId, projectId, expiresAt) {
+  const token = randomUUID();
+  return {
+    token,
+    binding: { token_sha256: digest(token), runner_id: runnerId, projects: [projectId],
+      roles: ['test-worker'], expires_at: expiresAt },
+  };
+}
+
+async function withScopedRunners(runners, verify) {
+  const address = new URL(baseUrl).host;
+  await stopCoordinator();
+  await startCoordinator({
+    ...coordinatorEnv, COORDINATOR_ADDR: address, COORDINATOR_RUNNER_AUTH_MODE: 'project-required',
+    COORDINATOR_RUNNER_BINDINGS: JSON.stringify(runners.map(({ binding }) => binding)),
+  });
+  await verify();
+  await stopCoordinator();
+  await startCoordinator({ ...coordinatorEnv, COORDINATOR_ADDR: address });
+}
+
+function claimAs({ token, binding }) {
+  return request('/v1/claims', token, { runner_id: binding.runner_id, manifest_envelope_version: 1 });
+}
 
 async function verifyDelivery(eventId, taskPath, submitted) {
   const route = `/v1/outbox/${eventId}/deliveries`;
@@ -198,35 +360,50 @@ async function verifyRoleDispatch() {
   assert.equal(attempt.role_id, 'test-leader');
   assert.equal(attempt.manifest.role_id, attempt.role_id);
   assert.equal(attempt.workspace_id, 'leader-contract-workspace');
+  assert.equal((await request(taskPath + '/revoke', intakeToken, { attempt_id: claim.attempt_id })).status, 200);
+  assert.equal((await request(attemptPath + '/stop-confirmed', inspectorToken, {
+    ...fence, inspector_id: 'smoke-inspector-fixture', observed_at: Math.floor(Date.now() / 1000),
+    observation: '角色装载协议夹具未启动业务进程',
+  })).status, 204);
   console.log('角色派发：旧客户端只领取 Worker，Leader 按角色领取，错误角色回报被拒绝，工作区标识可审计。');
 }
 
 async function verifyAssetWithdrawal(assets) {
   const assetRelease = { expectation, manifest: { digest: digest(JSON.stringify(assets)), assets } };
+  const assetProject = 'ordinary-asset-withdrawal-fixture';
   const [issuedPath, waitingPath] = await Promise.all(['issued', 'waiting'].map(async (name) => {
     const intake = await request('/v1/tasks', intakeToken, {
-      project_id: project, source: 'asset-smoke', external_id: name, objective: '验证资产撤回范围',
+      project_id: assetProject, source: 'asset-smoke', external_id: name, objective: '验证资产撤回范围',
     });
     assert.equal(intake.status, 201);
     return `/v1/tasks/${(await intake.json()).id}`;
   }));
-  assert.equal((await request(issuedPath + '/release', intakeToken, assetRelease)).status, 200);
-  const runner_id = 'asset-smoke-runner';
-  const claim = await (await request('/v1/claims', runnerToken, { runner_id })).json();
-  assert.equal((await request(waitingPath + '/release', intakeToken, assetRelease)).status, 200);
-  const [asset] = assets;
-  const withdrawal = { project_id: project, asset_id: asset.id, version: asset.version, digest: asset.digest };
-  assert.equal((await request('/v1/assets/withdrawals', intakeToken, withdrawal)).status, 201);
-  assert.equal((await request('/v1/assets/withdrawals', intakeToken, withdrawal)).status, 200);
-  const waiting = await (await request(waitingPath, intakeToken)).json();
-  assert.equal(waiting.status, 'blocked');
-  assert.equal(waiting.blocked_reason, 'asset_withdrawn');
-  assert.equal((await request('/v1/claims', runnerToken, { runner_id: 'asset-second-runner' })).status, 204);
-  assert.equal((await request(waitingPath + '/release', intakeToken, assetRelease)).status, 409);
-  assert.equal((await request(`/v1/attempts/${claim.attempt_id}/loaded`, runnerToken, {
-    runner_id, generation: claim.generation, manifest_digest: assetRelease.manifest.digest, assets,
-  })).status, 204);
-  assert.equal((await request(waitingPath + '/release', intakeToken, release)).status, 200);
+  const runner = scopedRunner('asset-smoke-runner', assetProject);
+  await withScopedRunners([runner], async () => {
+    assert.equal((await request(issuedPath + '/release', intakeToken, assetRelease)).status, 200);
+    const assigned = await claimAs(runner);
+    assert.equal(assigned.status, 200);
+    const claim = await assigned.json();
+    assert.equal(issuedPath, `/v1/tasks/${claim.task_id}`);
+    assert.equal((await request(waitingPath + '/release', intakeToken, assetRelease)).status, 200);
+    const [asset] = assets;
+    const withdrawal = { project_id: assetProject, asset_id: asset.id, version: asset.version, digest: asset.digest };
+    assert.equal((await request('/v1/assets/withdrawals', intakeToken, withdrawal)).status, 201);
+    assert.equal((await request('/v1/assets/withdrawals', intakeToken, withdrawal)).status, 200);
+    const waiting = await (await request(waitingPath, intakeToken)).json();
+    assert.equal(waiting.status, 'blocked');
+    assert.equal(waiting.blocked_reason, 'asset_withdrawn');
+    assert.equal((await claimAs(runner)).status, 204);
+    assert.deepEqual(await (await request(waitingPath + '/attempts', intakeToken)).json(), []);
+    assert.equal((await request(waitingPath + '/release', intakeToken, assetRelease)).status, 409);
+    const { manifest_id, integrity_digest } = claim.manifest.envelope;
+    const loaded = await request(`/v1/attempts/${claim.attempt_id}/loaded`, runner.token, {
+      runner_id: runner.binding.runner_id, generation: claim.generation, workspace_id: 'ordinary-withdrawal-smoke',
+      manifest_digest: assetRelease.manifest.digest, assets, manifest_id, manifest_envelope_digest: integrity_digest,
+    });
+    assert.equal(loaded.status, 204, await loaded.clone().text());
+    assert.equal((await request(waitingPath + '/release', intakeToken, release)).status, 200);
+  });
   console.log('普通资产撤回：拒绝后续派发，已签发的尝试保留冻结清单，待补任务可重新放行。');
 }
 
@@ -392,16 +569,44 @@ async function verifyGroupedDelivery(expectation, assets, runnerEnvironment) {
     { key: 'waiting-branch', objective: '等待同一退款场景的获准观察条件', expectation: '',
       manifest: release.manifest, wait_reason: 'missing_expectation' },
   ];
-  const released = await request(leaderPath + '/release', group.leader, {
-    ...release, expectation: JSON.stringify({ kind: 'leader_plan', disposition: 'ready', items }),
+  async function proposeFrom(taskPath, proposal, expectedVersion) {
+    const released = await request(taskPath + '/release', group.leader, {
+      ...release, expectation: JSON.stringify({ kind: 'leader_plan', ...proposal }),
+    });
+    assert.equal(released.status, 200);
+    await execute(binary('runner'), ['leader-once'], { cwd: root, env: runnerEnvironment, timeout: 20_000, windowsHide: true });
+    const [attempt] = await (await request(taskPath + '/attempts', intakeToken)).json();
+    const token = { leader_attempt_id: attempt.id, proposal_digest: attempt.evidence[0].digest };
+    const proposed = await request(leaderPath + '/plan/proposals', group.leader, {
+      ...token, expected_version: expectedVersion,
+    });
+    assert.equal(proposed.status, 201, await proposed.clone().text());
+    return { token, plan: await proposed.json() };
+  }
+  const { plan: historical } = await proposeFrom(leaderPath, {
+    disposition: 'needs_clarification', items: [], wait_reason: 'missing_expectation',
+    question: '退款金额是否有可审核的验收依据？',
+  }, 0);
+  assert.equal(historical.status, 'needs_clarification');
+  let clarification;
+  if (workbenchSmoke) {
+    await withWorkbench(group.leader, leader, 'task', async page => {
+      await page.locator('#app .alert-warning').getByText(historical.question, { exact: true }).waitFor();
+      await page.getByRole('button', { name: '提交澄清依据', exact: true }).click();
+      await page.getByLabel('材料引用').fill('synthetic/refund-v1-amount');
+      await page.getByLabel('处理说明').fill('已有一个可验证分支');
+      clarification = await browserPost(page, leaderPath + '/plan/clarifications', '提交澄清依据');
+      await page.getByRole('heading', {name:'澄清记录'}).waitFor();
+      if (workbenchEvidence) await page.screenshot({path:join(workbenchEvidence, '03-任务工作台.png')});
+    });
+  } else clarification = await request(leaderPath + '/plan/clarifications', group.leader, {
+    expected_version: historical.version, reply_key: 'grouped-smoke-basis',
+    decision: { kind: 'provide_basis', basis_reference: 'synthetic/refund-v1-amount', note: '已有一个可验证分支' },
   });
-  assert.equal(released.status, 200);
-  await execute(binary('runner'), ['dispatch-once'], { cwd: root, env: runnerEnvironment, timeout: 20_000, windowsHide: true });
-  const [attempt] = await (await request(leaderPath + '/attempts', intakeToken)).json();
-  const token = { leader_attempt_id: attempt.id, proposal_digest: attempt.evidence[0].digest };
-  const proposed = await request(leaderPath + '/plan/proposals', group.leader, { ...token, expected_version: 0 });
-  assert.equal(proposed.status, 201, await proposed.clone().text());
-  const plan = await proposed.json();
+  assert.equal(clarification.status, 201);
+  const { followup_leader_task_id: followup } = workbenchSmoke ? clarification.body : await clarification.json();
+  const { token, plan } = await proposeFrom(`/v1/tasks/${followup}`, { disposition: 'ready', items }, historical.version);
+  assert.equal(plan.version, historical.version + 1);
   const approved = await request(leaderPath + '/plan/approval', group.leader, { ...token,
     expected_version: plan.version, note: '分批放行，需求仅验收一次', demand_delivery: true });
   assert.equal(approved.status, 200, await approved.clone().text());
@@ -423,15 +628,49 @@ async function verifyGroupedDelivery(expectation, assets, runnerEnvironment) {
   const firstReview = await runBranch(ready);
   const partial = await progress();
   assert.equal(partial.state, 'in_progress');
+  assert.equal(partial.can_archive, false);
   assert.deepEqual(partial.items.map(({ state }) => state), ['approved', 'waiting']);
   assert.equal((await request(waiting + '/release', group.leader, workerRelease)).status, 409);
   const waitingInput = { expected_plan_version: plan.version, basis_reference: 'synthetic/approved-refund-v1', release: workerRelease };
   assert.equal((await request(waiting + '/waiting-release', group.leader, { ...waitingInput, expected_plan_version: plan.version + 1 })).status, 409);
   const readyNow = await request(waiting + '/waiting-release', group.leader, waitingInput);
   assert.equal(readyNow.status, 200, await readyNow.clone().text());
+  const releasedTask = await readyNow.json();
+  assert.equal(waiting, `/v1/tasks/${releasedTask.id}`);
+  assert.equal(releasedTask.status, 'ready');
+  const releaseReplay = await request(waiting + '/waiting-release', group.leader, waitingInput);
+  assert.equal(releaseReplay.status, 200);
+  assert.deepEqual(await releaseReplay.json(), releasedTask);
+  assert.equal((await request(waiting + '/waiting-release', group.leader, {
+    ...waitingInput, expected_plan_version: historical.version,
+  })).status, 409);
+  const releaseAudit = await request(waiting + '/human-audit', group.leader);
+  assert.equal(releaseAudit.status, 200);
+  assert.equal((await releaseAudit.json()).filter(({ action }) => action === 'planned_wait_released').length, 1);
   const secondReview = await runBranch(waiting);
+  assert.equal((await (await request(waiting + '/attempts', intakeToken)).json()).length, 1);
+  const [sourceAttempt] = await (await request(ready + '/attempts', intakeToken)).json();
+  const proofPath = join(evidence, String(sourceAttempt.id), sourceAttempt.evidence[0].reference);
+  const originalProof = await readFile(proofPath);
+  try {
+    await writeFile(proofPath, Buffer.alloc(originalProof.length, 0));
+    const blocked = await progress();
+    assert.equal(blocked.state, 'acceptance_blocked');
+    assert.equal(blocked.can_archive, false);
+    assert.ok(blocked.document);
+    assert.ok(blocked.returnable_review_ids.includes(firstReview));
+    assert.ok(blocked.blockers.some(({ review_id, code }) =>
+      review_id === firstReview && code === 'proof_unavailable'));
+    assert.equal((await request(groupPath + '/decision', group.acceptor, {
+      expected_plan_version: plan.version, report_digest: blocked.report_digest,
+      disposition: { kind: 'archive', note: '证据受损的整单报告不可归档' },
+    })).status, 409);
+  } finally {
+    await writeFile(proofPath, originalProof);
+  }
   const preview = await progress();
   assert.equal(preview.state, 'awaiting_acceptance');
+  assert.deepEqual(preview.blockers, []);
   assert.equal(preview.document.schema_version, 2);
   assert.deepEqual(preview.items.map(({ review_id }) => review_id), [firstReview, secondReview]);
   assert.match(preview.report_digest, /^[0-9a-f]{64}$/);
@@ -439,9 +678,19 @@ async function verifyGroupedDelivery(expectation, assets, runnerEnvironment) {
     disposition: { kind: 'archive', note: '验收两条独立复核证据后一次归档需求' } };
   assert.equal((await request(groupPath + '/decision', group.reviewer, decision)).status, 403);
   assert.equal((await request(groupPath + '/decision', group.acceptor, { ...decision, report_digest: digest('stale') })).status, 409);
-  const result = await request(groupPath + '/decision', group.acceptor, decision);
-  assert.equal(result.status, 200, await result.clone().text());
-  const completed = await result.json();
+  let result;
+  if (workbenchSmoke) {
+    await withWorkbench(group.acceptor, leader, 'task', async page => {
+      await page.getByRole('button', {name:'审核与验收',exact:true}).click();
+      await page.getByRole('button', {name:'预览需求报告',exact:true}).click();
+      await page.getByRole('dialog').getByRole('button', {name:'确认需求验收',exact:true}).click();
+      await page.getByLabel('需求验收说明').fill(decision.disposition.note);
+      result = await browserPost(page, groupPath + '/decision','确认需求验收并归档');
+      await page.getByRole('button', {name:'周期复测',exact:true}).waitFor();
+    });
+  } else result = await request(groupPath + '/decision', group.acceptor, decision);
+  assert.equal(result.status, 200);
+  const completed = workbenchSmoke ? result.body : await result.json();
   assert.equal(completed.state, 'done');
   assert.equal(completed.document.business_outcome, 'passed');
   assert.deepEqual((await progress()).document, completed.document);
@@ -477,6 +726,22 @@ async function verifyGroupedDelivery(expectation, assets, runnerEnvironment) {
     assert.equal(freshAttempt.outcome, 'passed');
   }
   assert.deepEqual((await progress()).document, completed.document);
+  if (workbenchSmoke) {
+    await withWorkbench(group.acceptor, leader, 'task', async page => {
+      await page.getByRole('button',{name:'周期复测',exact:true}).click();
+      await page.getByText('周期计划 ' + schedule.plan_key,{exact:true}).waitFor();
+      if (workbenchEvidence) await page.screenshot({path:join(workbenchEvidence,'10-归档与独立重测.png')});
+      await page.getByRole('button',{name:'安排重测',exact:true}).click();
+      const start = new Date(Date.now() + 3600 * 1000);
+      const localTime = new Date(start.valueOf() - start.getTimezoneOffset() * 60_000);
+      await page.getByLabel('首次执行时间').fill(localTime.toISOString().slice(0,16));
+      await page.getByLabel('间隔（秒）').fill('3600');
+      const scheduledFromWorkbench = await browserPost(page,repeatPath,'保存重测计划');
+      assert.equal(scheduledFromWorkbench.status,201);
+      assert.equal(scheduledFromWorkbench.body.report_digest,completed.report_digest);
+      await page.getByText('周期计划 ' + scheduledFromWorkbench.body.plan_key,{exact:true}).waitFor();
+    });
+  }
   console.log('需求级独立重测：同一周期实跑两条原分支，保留原归档。');
 }
 
@@ -658,14 +923,54 @@ async function verifySharedAsset(origin, observer, asset, expectation, runnerEnv
   assert.equal(report.outcome, 'passed');
   const pendingTask = await createTargetTask('withdrawn');
   assert.equal((await request(pendingTask + '/release', intakeToken, fixed)).status, 200);
-  assert.equal((await request(revision + '/withdraw', intakeToken, { reason: 'fixture publication revoked' })).status, 200);
-  assert.equal((await request(target + '/content', tokens.get(targetProject))).status, 404);
-  assert.equal((await (await request(pendingTask, intakeToken)).json()).status, 'blocked');
-  assert.equal((await request('/v1/claims', runnerToken, { runner_id: 'shared-asset-revocation' })).status, 204);
+  const unrelatedProject = 'asset-withdrawal-lease-control';
+  const unrelated = await request('/v1/tasks', intakeToken, {
+    project_id: unrelatedProject, source: 'asset-share-smoke', external_id: 'unrelated-expiry',
+    objective: '验证另一项目的待派发任务不影响撤回判定',
+  });
+  assert.equal(unrelated.status, 201);
+  const { id: unrelatedId } = await unrelated.json();
+  const unrelatedTask = `/v1/tasks/${unrelatedId}`;
+  assert.equal((await request(unrelatedTask + '/release', intakeToken, release)).status, 200);
+  const expiresAt = Math.floor(Date.now() / 1000) + 8;
+  const shortRunner = scopedRunner('asset-unrelated-short', unrelatedProject, expiresAt);
+  const unrelatedRunner = scopedRunner('asset-unrelated-replacement', unrelatedProject);
+  const targetRunner = scopedRunner('asset-target-revocation', targetProject);
+  await withScopedRunners([shortRunner, unrelatedRunner, targetRunner], async () => {
+    const acquired = await claimAs(shortRunner);
+    assert.equal(acquired.status, 200);
+    const prior = await acquired.json();
+    assert.equal(prior.task_id, unrelatedId);
+    assert.equal(prior.lease_expires_at, expiresAt);
+    await sleep(Math.max(0, expiresAt * 1000 - Date.now() + 25));
+    assert.equal((await (await request(unrelatedTask, intakeToken)).json()).status, 'ready');
+    const [expired] = await (await request(unrelatedTask + '/attempts', intakeToken)).json();
+    assert.equal(expired.id, prior.attempt_id);
+    assert.equal(expired.status, 'expired');
+    assert.equal((await claimAs(shortRunner)).status, 401);
+
+    assert.equal((await request(revision + '/withdraw', intakeToken, { reason: 'fixture publication revoked' })).status, 200);
+    assert.equal((await request(target + '/content', tokens.get(targetProject))).status, 404);
+    const blocked = await (await request(pendingTask, intakeToken)).json();
+    assert.equal(blocked.status, 'blocked');
+    assert.equal(blocked.blocked_reason, 'asset_withdrawn');
+    assert.equal((await claimAs(targetRunner)).status, 204);
+    assert.deepEqual(await (await request(pendingTask + '/attempts', intakeToken)).json(), []);
+
+    const next = await claimAs(unrelatedRunner);
+    assert.equal(next.status, 200);
+    const replacement = await next.json();
+    assert.equal(replacement.task_id, unrelatedId);
+    assert.equal(replacement.generation, prior.generation + 1);
+    assert.equal((await request(`/v1/attempts/${replacement.attempt_id}/load-failed`, unrelatedRunner.token, {
+      runner_id: unrelatedRunner.binding.runner_id, generation: replacement.generation,
+      reason: '隔离用合成任务只验证重新领取，执行前结束',
+    })).status, 204);
+  });
   const historyPath = `${catalog}/projects/${targetProject}/selections/${selectionId}`;
   assert.equal((await (await request(historyPath, tokens.get(targetProject))).json()).currently_available, false);
   assert.deepEqual((await (await request(targetTask + '/attempts', intakeToken)).json())[0].manifest.assets, [shared]);
-  console.log('组织级资产：A 发布、B 下载并实际装载、C 无授权拒绝；撤回阻断后续读写，B 历史可查。');
+  console.log('组织级资产：A 发布、B 下载并实际装载、C 无授权拒绝；撤回阻断 B 的新任务，另一项目的过期任务仍可重领。');
 }
 
 async function verifyAssetExtraction(reviewId, sourceAttempt, runnerEnvironment) {
@@ -681,7 +986,7 @@ async function verifyAssetExtraction(reviewId, sourceAttempt, runnerEnvironment)
   const replay = await request(path, intakeToken, payload);
   assert.equal(replay.status, 200);
   assert.equal((await replay.json()).id, asset.id);
-  await execute(binary('runner'), ['dispatch-once'], {
+  await execute(binary('runner'), ['asset-once'], {
     cwd: root, env: runnerEnvironment, timeout: 20_000, windowsHide: true,
   });
   const extracted = await (await request(`/v1/asset-tasks/${asset.id}`, intakeToken)).json();
@@ -1055,9 +1360,17 @@ try {
   assert.equal((await request(`/v1/tasks/${id}/revoke`, intakeToken, {
     attempt_id: active.attempt_id,
   })).status, 409);
+  assert.equal((await request(`/v1/attempts/${replacement.attempt_id}/load-failed`, runnerToken, {
+    runner_id: 'replacement', generation: replacement.generation,
+    reason: '竞争领取夹具已确认新代次，执行前结束',
+  })).status, 204);
   console.log('协议冒烟通过：钉钉回调夹具、受理重送与冲突、鉴权、放行、Runner 证据、重启恢复、竞争领取、撤权和模拟停跑回执。业务结论为 inconclusive。');
   await verifyRoleDispatch();
   await verifyToolBroker();
+  if (workbenchSmoke) {
+    if (workbenchEvidence) await mkdir(workbenchEvidence,{recursive:true});
+    await verifyWorkbenchViews();
+  }
   if (process.argv.includes('--refund')) await verifyRefundSample();
 } finally {
   await stopCoordinator();

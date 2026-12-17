@@ -133,11 +133,46 @@ pub(crate) fn human_routes(admin_token: Option<Arc<str>>) -> Router<SharedStore>
 
 pub(crate) fn runner_routes() -> Router<SharedStore> {
     Router::new()
+        .route("/v1/attempts/{id}/runtime-authorization/order",post(run_synthetic_order))
+        .route("/v1/attempts/{id}/runtime-authorization/fixture",post(prepare_runtime_fixture))
+        .route("/v1/attempts/{id}/runtime-authorization/fixture/{operation}",post(resume_runtime_fixture))
+        .route("/v1/attempts/{id}/runtime-authorization/order-report",post(report_synthetic_order))
         .route("/v1/attempts/{id}/tool-operations", post(prepare))
         .route(
             "/v1/attempts/{id}/tool-operations/{operation}/execute",
             post(execute),
         )
+}
+
+async fn prepare_runtime_fixture(State(store):State<SharedStore>,Extension(principal):Extension<RunnerPrincipal>,
+    Path(id):Path<i64>,Json(input):Json<Prepare>)->Result<Json<serde_json::Value>,Error>{
+    if principal.binding().is_none(){return Err(Error::Forbidden("scoped execution credential required"))}
+    stored_runner(store,principal,Some(id),move|db,now|db.prepare_runtime_fixture(id,input,now)).await.map(Json)
+}
+async fn resume_runtime_fixture(State(store):State<SharedStore>,Extension(principal):Extension<RunnerPrincipal>,
+    Path((id,key)):Path<(i64,String)>,Json(fence):Json<Fence>)->Result<Json<serde_json::Value>,Error>{
+    if principal.binding().is_none(){return Err(Error::Forbidden("scoped execution credential required"))}
+    stored_runner(store,principal,Some(id),move|db,now|db.resume_runtime_fixture(id,&key,fence,now)).await.map(Json)
+}
+
+async fn run_synthetic_order(
+    State(store):State<SharedStore>, Extension(principal):Extension<RunnerPrincipal>, Path(attempt):Path<i64>,
+    Json(input):Json<crate::store::runtime_authorization::OrderInput>,
+) -> Result<Json<serde_json::Value>,Error> {
+    if principal.binding().is_none() {
+        return Err(Error::Forbidden("scoped execution credential required"));
+    }
+    stored_runner(store,principal,Some(attempt),move |db,now|db.match_runtime_order(attempt,input,now))
+        .await.map(Json)
+}
+
+async fn report_synthetic_order(
+    State(store):State<SharedStore>, Extension(principal):Extension<RunnerPrincipal>, Path(attempt):Path<i64>,
+    Json(input):Json<crate::store::runtime_authorization::ReportRuntimeActionV1>,
+) -> Result<Json<serde_json::Value>,Error> {
+    if principal.binding().is_none() {return Err(Error::Forbidden("scoped execution credential required"));}
+    stored_runner(store,principal,Some(attempt),move |db,now|db.report_runtime_order(attempt,input,now))
+        .await.map(Json)
 }
 
 async fn resource(
