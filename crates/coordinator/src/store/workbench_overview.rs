@@ -178,9 +178,18 @@ impl Store {
             params![actor,workspace,platform,now])?;
         let (exceptions, can_view_records) =
             self.workbench_summary_exceptions(&actor, workspace, platform)?;
+        let pending_intake_count: i64 = db.query_row(
+            "SELECT COUNT(*) FROM master_cases c
+             JOIN master_intakes i USING(intake_key)
+             WHERE i.workspace_id=?1
+               AND (i.principal_id=?2 OR ?3)
+               AND NOT EXISTS(SELECT 1 FROM checklist_case_tasks cct WHERE cct.case_id=c.id)",
+            params![workspace, actor, platform],
+            |row| row.get(0),
+        )?;
         Ok(json!({"workspace_id":workspace,"as_of":now,"today":today,"first":first,"counts":counts,
             "days":days,"progress":progress,"runtime_authorization_todo_count":runtime_authorization_todo_count,"todos":todos,"risks":risks,"exceptions":exceptions,
-            "can_view_records":can_view_records}))
+            "can_view_records":can_view_records,"pending_intake_count":pending_intake_count}))
     }
 
     fn workbench_summary_exceptions(
@@ -231,9 +240,25 @@ impl Store {
         let Some(id) = task["id"].as_i64() else {
             return Ok(());
         };
-        task["agent_assignment"] = super::task_agent_assignment::project(db, id, crate::unix_seconds()?)?;
+        let now = crate::unix_seconds()?;
+        let objective = task["objective"].as_str().unwrap_or("").to_owned();
+        let raw_assignee = task["assignee"].as_str().map(str::to_owned);
+        if let Ok(projection) = super::object_projection::project_task_summary(
+            db,
+            id,
+            &objective,
+            raw_assignee.as_deref(),
+            now,
+        ) && let Some(map) = projection.as_object()
+            && let Some(target) = task.as_object_mut()
+        {
+            for (k, v) in map {
+                target.insert(k.clone(), v.clone());
+            }
+        }
+        task["agent_assignment"] = super::task_agent_assignment::project(db, id, now)?;
         if let Some(actor)=workspace_actor{
-            let control=super::task_lifecycle::projection(db,actor,id,crate::unix_seconds()?)?;
+            let control=super::task_lifecycle::projection(db,actor,id,now)?;
             if !control.is_null(){
                 task["task_control"]=json!({"state":control["state"],"resume_pending":control["resume_pending"],"allowed_actions":control["allowed_actions"]});
                 if control["state"]!="active" || control["resume_pending"]==true{
@@ -371,7 +396,9 @@ impl Store {
         unmapped: bool,
         query: Option<&str>,
         created_order: Option<(bool, Option<i64>)>,
+        page_limit: Option<usize>,
     ) -> Result<Value, Error> {
+        let limit = page_limit.unwrap_or(50).clamp(1, 100);
         if let Some((_, cursor_time)) = created_order
             && (!workspace_enabled || workspace_id.is_none() || unmapped || after < 0
                 || (after > 0) != cursor_time.is_some())
@@ -400,6 +427,7 @@ impl Store {
                         unmapped,
                         search,
                         created_order,
+                        limit,
                     );
                 }
                 Err(Error::Unauthorized) => (),
@@ -474,10 +502,11 @@ impl Store {
                 "projects": [{"id": project}], "grants": [], "permissions": [], "publications": [],
             }),
             tasks,
+            50,
         ))
     }
 
-    fn workspace_overview(
+    pub(super) fn workspace_overview(
         &self,
         actor: &str,
         after: i64,
@@ -488,20 +517,16 @@ impl Store {
         unmapped: bool,
         search: Option<&str>,
         created_order: Option<(bool, Option<i64>)>,
+        limit: usize,
     ) -> Result<Value, Error> {
         if unmapped && !platform_reader {
             return Err(Error::Forbidden("platform catalog read required"));
         }
         let tx = self.db.unchecked_transaction()?;
-        let search_id = search.and_then(|value| {
-            let digits = value.strip_prefix('#').unwrap_or(value);
-            if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
-                // An overflowing ID cannot match any row.
-                Some(digits.parse::<i64>().unwrap_or(0))
-            } else {
-                None
-            }
-        });
+        let search_id = match search {
+            Some(value) => super::object_projection::resolve_task_search_ref(&tx, value)?,
+            None => None,
+        };
         let workspaces=documents(&tx,"SELECT json_object('id',w.id,'name',COALESCE(w.display_name,w.id),'status',w.status)
             FROM workspaces w WHERE ?2 OR (w.status='active' AND (EXISTS(SELECT 1 FROM effective_workspace_permissions g
             WHERE g.workspace_id=w.id AND g.principal_id=?1 AND g.active=1 AND (g.project_id IS NULL OR EXISTS(
@@ -616,11 +641,28 @@ impl Store {
         }
         let direction = created_order.map(|(ascending, _)| if ascending { 1 } else { -1 }).unwrap_or(0);
         let cursor_time = created_order.and_then(|(_, cursor)| cursor);
+        let fetch_limit = (limit + 1) as i64;
+        let total_count: i64 = if unmapped {
+            unmapped_count
+        } else {
+            tx.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM tasks t JOIN task_scopes s ON s.task_id=t.id
+                     JOIN workspaces w ON w.id=s.workspace_id
+                     WHERE (?2 IS NULL OR s.workspace_id=?2) AND (?3 IS NULL OR s.delivery_project_id=?3)
+                     AND (?5 IS NULL OR (?6 IS NOT NULL AND t.id=?6)
+                         OR (?6 IS NULL AND instr(lower(t.objective),lower(?5))>0))
+                     AND (?4 OR {VISIBLE_TASK})"
+                ),
+                params![actor, workspace_id, project_id, platform_reader, search, search_id],
+                |row| row.get(0),
+            )?
+        };
         let mut tasks = if unmapped {
             documents(&tx, "SELECT json_object('id',t.id,'objective',t.objective,'status',t.status,'role_id',t.role_id,
                 'legacy_project_id',t.project_id,'attribution_pending',1)
                 FROM tasks t WHERE t.id>?1 AND NOT EXISTS(SELECT 1 FROM task_scopes s WHERE s.task_id=t.id)
-                ORDER BY t.id LIMIT 51", [after])?
+                ORDER BY t.id LIMIT ?2", params![after, fetch_limit])?
         } else {
             documents(&tx, &format!("
             SELECT json_object('id',t.id,'workspace_id',s.workspace_id,'project_id',s.delivery_project_id,
@@ -645,8 +687,8 @@ impl Store {
             AND (?5 OR {VISIBLE_TASK})
             ORDER BY CASE WHEN ?8=1 THEN t.created_at END ASC,
                      CASE WHEN ?8=-1 THEN t.created_at END DESC,
-                     CASE WHEN ?8=-1 THEN t.id END DESC, t.id ASC LIMIT 51"),
-                params![actor,after,workspace_id,project_id,platform_reader,search,search_id,direction,cursor_time])?
+                     CASE WHEN ?8=-1 THEN t.id END DESC, t.id ASC LIMIT ?10"),
+                params![actor,after,workspace_id,project_id,platform_reader,search,search_id,direction,cursor_time,fetch_limit])?
         };
         for task in &mut tasks {
             self.workbench_task_lifecycle(&tx, task, Some(actor))?;
@@ -733,19 +775,21 @@ impl Store {
                 "actor": actor, "mode": "workspace", "projects": projects, "permissions": permissions,
                 "workspaces":workspaces,"platform_views":platform_views,"record_projects":record_projects,
                 "platform_catalog_read":platform_reader,"unmapped_count":unmapped_count,
+                "total_count": total_count, "page_size": limit,
                 "role_authority":if super::workspace_roles::role_authority(&self.db)? {"roles"} else {"shadow"},
                 "membership_authority":if super::workspace_memberships::is_authoritative(&self.db)? {"members"} else {"shadow"},
                 "direct_enabled": self.workspace_direct_enabled,
                 "grants": grants, "confirmations": confirmations, "publications": publications, "members": members,
             }),
             tasks,
+            limit,
         ))
     }
 }
 
-fn overview_page(mut data: Value, mut tasks: Vec<Value>) -> Value {
-    let more = tasks.len() > 50;
-    tasks.truncate(50);
+fn overview_page(mut data: Value, mut tasks: Vec<Value>, limit: usize) -> Value {
+    let more = tasks.len() > limit;
+    tasks.truncate(limit);
     data["next_after"] = if more {
         tasks.last().map_or(Value::Null, |task| task["id"].clone())
     } else {
@@ -771,7 +815,7 @@ mod project_description_projection_tests {
             INSERT INTO workspace_permissions(principal_id,workspace_id,project_id,object_kind,object_id,action,granted_at)
                 VALUES('reader','space','visible','project','visible','project.read',1);
         ").unwrap();
-        let overview = store.workspace_overview("reader", 0, 1, Some("space"), None, false, false, None, None).unwrap();
+        let overview = store.workspace_overview("reader", 0, 1, Some("space"), None, false, false, None, None, 50).unwrap();
         let projects = overview["projects"].as_array().unwrap();
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0]["id"], "visible");

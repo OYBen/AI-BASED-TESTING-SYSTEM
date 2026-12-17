@@ -274,8 +274,13 @@
   let overview = null;
   let overviewUnmapped = false;
   let overviewSearch = "";
-  let taskCreatedSort = "";
+  let taskCreatedSort = "created_desc";
   let overviewTaskCreatedSort = "";
+  let tasksSubTab = "tasks";
+  let pendingIntakeCases = null;
+  let pendingIntakeLoading = false;
+  let pendingIntakeError = "";
+  let pendingIntakeWorkspace = null;
   let summary=null, summaryDay=null, summaryIssue="", dayIssue="", summaryGeneration=0, dayGeneration=0;
   let workspaceId = new URLSearchParams(location.search).get("workspace");
   let scopeCatalog = null;
@@ -847,7 +852,7 @@
       "scope-workspaces":()=>scopeAdminView("workspace"),"scope-projects":()=>scopeAdminView("project"),
       "scope-access":()=>scopeAdminView("access")}[page];
     const workspacePrimary = (page==="tasks" || (engineeringMode && page==="workspaces")) && overview?.direct_enabled && canCreateIn().length ?
-      btn("发起工作空间直挂任务","platform_direct_create","",true) : "";
+      btn("新建任务","platform_direct_create","",true) : "";
     const adminPrimary = page==="administration" && administrationAccounts && !settingsEditor && !channelUserTarget() ?
       btn("登记人员账号","platform_account_provision","",true) : "";
     const membership=page==="members" && !engineeringMode && membershipData?.page==="members" &&
@@ -2359,6 +2364,7 @@
     const query = new URLSearchParams({after});
     if (engineeringMode && anchorId()) query.set("task_id", anchorId());
     if (workspaceId && !engineeringMode) query.set("workspace_id",workspaceId);
+    if (!engineeringMode && route()==="tasks") query.set("limit","20");
     const search=taskSearch();
     const taskOrder=activeTaskCreatedSort();
     if (taskOrder) {
@@ -2420,18 +2426,47 @@
     if(!engineeringMode&&(route()==="assets"||knowledgeRunnerRoute())) void loadKnowledgeView();
     if (!engineeringMode && projectsFeature(route())) void loadProjectsFeature();
     if (!engineeringMode && route()==="workspaces") await loadSummary();
+    if (!engineeringMode && route()==="tasks") {
+      if (pendingIntakeWorkspace!==workspaceId) { pendingIntakeCases=null; pendingIntakeWorkspace=workspaceId; }
+      if (tasksSubTab==="pending") void loadPendingIntakeCases();
+    }
+  }
+
+  async function loadPendingIntakeCases(after=0) {
+    if (!isSignedIn() || !workspaceId || engineeringMode) return;
+    const space=workspaceId;
+    pendingIntakeLoading=true; pendingIntakeError="";
+    display();
+    try {
+      const q=new URLSearchParams({workspace_id:space,view:"pending_intake",limit:"20",order:"desc"});
+      if (after) q.set("after",String(after));
+      const res=await request("/v1/workbench/master-cases?"+q);
+      if (workspaceId!==space) return;
+      if (after && pendingIntakeCases?.items) {
+        res.items=[...pendingIntakeCases.items,...(res.items||[])];
+      }
+      pendingIntakeCases=res; pendingIntakeWorkspace=space;
+    } catch (error) {
+      if (workspaceId!==space) return;
+      pendingIntakeError=error.status===403?"当前账号无权查看待补齐受理单。":"待补齐受理单读取失败，请重试。";
+    } finally {
+      if (workspaceId===space) { pendingIntakeLoading=false; display(); }
+    }
   }
 
   let conversationRequest=0;
-  const conversationFilterKeys=["q","workspace","task_id","from","to","direction","content_state","business_state","transmission"];
-  const emptyConversationFilters=()=>({q:"",workspace:workspaceId,task_id:"",from:"",to:"",direction:"",
+  const conversationFilterKeys=["q","workspace","task_id","case_id","from","to","direction","content_state","business_state","transmission"];
+  const emptyConversationFilters=()=>({q:"",workspace:workspaceId,task_id:"",case_id:"",from:"",to:"",direction:"",
     content_state:"",business_state:"",transmission:""});
   const conversationFilters=values=>Object.fromEntries(conversationFilterKeys.map(key=>[key,values[key]]));
   const initialConversationList=()=>({ownerWorkspace:workspaceId,...emptyConversationFilters(),cursors:[null],
     result:null,failed:false,loading:false});
   const conversationLocalTime=value=>value?Math.floor(new Date(value).getTime()/1000):null;
-  const conversationTaskNumber=value=>value==="" || (/^#?[0-9]{1,19}$/.test(value) &&
-    BigInt(value.replace(/^#/,""))>0n && BigInt(value.replace(/^#/,""))<=9223372036854775807n);
+  const isUuidLike=value=>/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+  const conversationTaskNumber=value=>value==="" ||
+    /^(?:TSK-)?#?[0-9]{1,19}$/i.test(value) || isUuidLike(value);
+  const conversationCaseNumber=value=>value==="" ||
+    /^(?:REQ-)?#?[0-9]{1,19}$/i.test(value) || isUuidLike(value);
   const conversationTaskReturnKey="specus-conversation-task-target";
 
   function conversationTaskReturn() {
@@ -2503,7 +2538,7 @@
     const query=new URLSearchParams({limit:"20"});
     if(q) query.set("q",q);
     if(workspace) query.set("workspace_id",workspace);
-    for(const key of ["task_id","direction","content_state","business_state","transmission"]) {
+    for(const key of ["task_id","case_id","direction","content_state","business_state","transmission"]) {
       if(chosen[key]) query.set(key,chosen[key]);
     }
     if(from) query.set("from",conversationLocalTime(from));
@@ -2559,10 +2594,12 @@
         esc(conversation.channel==="dingtalk"?"钉钉":conversation.channel || "未确认"),
         senderSource && message.sender ? esc(message.sender)+secondary(senderSource) : "未确认",
         esc(message.recipient || "未确认"),
-        esc(message.project || "—")+secondary(message.workspace)+(Number.isSafeInteger(message.task_id) && message.task_id>0?
+        esc(message.project || "—")+secondary(message.workspace)+
+          (message.case_display_code?secondary("受理 "+message.case_display_code+(message.phase==="pre_task"?" · 建单前":"")):"")+
+          (Number.isSafeInteger(message.task_id) && message.task_id>0?
           '<span class="conversation-secondary"><a id="conversation-task-'+message.id+'" data-conversation-task href="'+
           esc(catalogUrl("task",{workspace:message.workspace_id,task:message.task_id,conversation_back:workspaceId??""}).href)+
-          '">任务 #'+message.task_id+'</a></span>':""),
+          '">'+esc(message.task_display_code||("任务 #"+message.task_id))+'</a></span>':""),
         '<span class="conversation-body">'+esc(body)+'</span>'+runtimeSourceLinks(message.runtime_authorization_requests)+
           secondary([message.direction==="inbound"?"入站":"出站",business,transmission,({usage_sent:"格式提示已由渠道接收，未修改办件",usage_restricted:"权限已变更，未发格式提示",usage_unverified:"未核实原发送身份或会话，未发格式提示",destination_not_registered:"回执未发送，未登记原会话回复地址",destination_unavailable:"回执未发送，未收到可用回复地址"})[message.reply_issue]].filter(Boolean).join(" · ")),
         esc(time || "—")
@@ -2582,8 +2619,10 @@
       '<select class="form-select" id="conversation-workspace" name="workspace"><option value=""'+
       (workspace===""?' selected':'')+'>全部获准工作空间</option>'+
       unavailable+options+'</select></div>'+
-      field("task_id","任务号",'<input class="form-control" id="conversation-task_id" name="task_id" maxlength="20"'+
-        ' placeholder="例如 12 或 #12" value="'+esc(view.task_id)+'">')+
+      field("task_id","任务号",'<input class="form-control" id="conversation-task_id" name="task_id" maxlength="40"'+
+        ' placeholder="例如 TSK-0012、12 或 UUID" value="'+esc(view.task_id)+'">')+
+      field("case_id","受理号",'<input class="form-control" id="conversation-case_id" name="case_id" maxlength="40"'+
+        ' placeholder="例如 REQ-0005 或 UUID" value="'+esc(view.case_id||"")+'">')+
       dateField("from","记录开始时间")+dateField("to","记录结束时间")+
       choose("direction","方向",{inbound:"入站",outbound:"出站"})+
       choose("content_state","正文状态",{available:"已留存",unavailable:"正文不可用",recalled:"已撤回",purged:"已清理"})+
@@ -2675,16 +2714,29 @@
       '"><button type="button" class="task-created-sort" data-action="platform_sort_task_created" aria-label="按创建时间'+
       (sort==="created_desc"?"升序":"降序")+'排序">创建时间 <span aria-hidden="true">'+
       (sort==="created_asc"?"↑":sort==="created_desc"?"↓":"↕")+'</span></button></th>' : null;
-    const rows=tasks.map(task=>[
-          '<strong class="task-row-title">'+esc(taskDisplayTitle(task.objective))+'</strong><div class="task-meta">'+
-            '#'+esc(task.id)+' · '+esc(task.attribution_pending?"归属待映射"+(task.legacy_project_id?" · 原项目 "+task.legacy_project_id:""):
+    const rows=tasks.map(task=>{
+          const displayTitle=task.title||taskDisplayTitle(task.objective);
+          const displayCode=task.display_code||("#"+task.id);
+          const originCaseTag=task.origin_case?.display_code?' · 来源 '+task.origin_case.display_code:"";
+          const copyBtn=task.public_id?' <button type="button" class="btn btn-link btn-sm p-0 align-baseline" data-action="platform_copy_uuid" data-value="'+esc(task.public_id)+'" title="复制完整任务 UUID">复制UUID</button>':"";
+          const ownerLabel=task.owner?.label||(projectTasks?projectAgentAssignee(task):(task.assignee||"待分派"));
+          const statusBadge=task.effective_status_label
+            ?'<span class="badge bg-secondary-lt">'+esc(task.effective_status_label)+'</span>'
+            :status(taskState(task));
+          const actionBadge=task.action_badge?.label
+            ?'<div class="small text-warning mt-1">'+esc(task.action_badge.label)+'</div>'
+            :(leaderStage(task)?'<div class="small text-secondary">'+esc(leaderStage(task))+'</div>':"");
+          return [
+          '<strong class="task-row-title">'+esc(displayTitle)+'</strong>'+
+            (task.summary?'<div class="small text-secondary text-truncate" style="max-width:34rem">'+esc(task.summary)+'</div>':"")+
+            '<div class="task-meta">'+esc(displayCode)+copyBtn+esc(originCaseTag)+' · '+esc(task.attribution_pending?"归属待映射"+(task.legacy_project_id?" · 原项目 "+task.legacy_project_id:""):
               task.project_id || (task.workspace_id?"直属 · "+task.workspace_id:""))+'</div>',
-          esc(projectTasks?projectAgentAssignee(task):(task.assignee||"未登记")),
-          esc(projectTasks?projectTaskAgentType(task.role_id):executionRoles[task.role_id]||task.role_id),status(taskState(task))+(leaderStage(task)?'<div class="small text-secondary">'+esc(leaderStage(task))+'</div>':""),
+          esc(ownerLabel),
+          esc(projectTasks?projectTaskAgentType(task.role_id):executionRoles[task.role_id]||task.role_id),statusBadge+actionBadge,
           ...(showCreation?[esc(timestamp(task.created_at) ?? "未记录")]:[]),
-          route()==="tasks"?'<div class="task-row-actions"><button type="button" class="btn btn-sm btn-outline-secondary" aria-label="查看任务 #'+esc(task.id)+
-            '" data-action="platform_task" data-value="'+esc(task.id)+'">详情</button>'+listControls(task)+'</div>':rowLink(task.id,"查看任务 #"+task.id)
-        ]);
+          route()==="tasks"?'<div class="task-row-actions"><button type="button" class="btn btn-sm btn-outline-secondary" aria-label="查看任务 '+esc(displayCode)+
+            '" data-action="platform_task" data-value="'+esc(task.id)+'">详情</button>'+listControls(task)+'</div>':rowLink(task.id,"查看任务 "+displayCode)
+        ];});
     return '<div class="workbench-responsive-tasks">'+(rows.length?table(headers,rows,title,showCreation?creationHeader:undefined):empty(emptyMessage))+'</div>';
   }
 
@@ -2971,19 +3023,43 @@
     const searchForm=standalone ? '<form id="test-task-search" class="task-search-form">'+
       '<label class="form-label" for="test-task-query">任务名称或编号</label>'+
       '<div class="task-search-controls"><input class="form-control" id="test-task-query" name="q" maxlength="160" value="'+
-      esc(search)+'" placeholder="例如 退款回单 或 #12">'+
+      esc(search)+'" placeholder="例如 退款回单、TSK-0020、REQ-0005 或 UUID">'+
       '<button class="btn btn-primary" type="submit"'+(taskSearchPending?' disabled aria-busy="true"':'')+
       '>'+(taskSearchPending?"搜索中…":"搜索")+'</button>'+
       (search?'<button class="btn btn-outline-secondary" type="button" data-action="platform_clear_task_search">清除搜索</button>':"")+'</div></form>' : "";
+    const pendingCount=pendingIntakeCases?.total_count??summary?.pending_intake_count;
+    const tasksTabs=standalone?'<nav class="nav nav-tabs mb-3" aria-label="测试任务视图切换">'+
+      '<button type="button" class="nav-link'+(tasksSubTab==="tasks"?' active':'')+'" data-action="platform_tasks_tab" data-value="tasks">全部任务'+(overview?.total_count!=null?' ('+esc(overview.total_count)+')':'')+'</button>'+
+      '<button type="button" class="nav-link'+(tasksSubTab==="pending"?' active':'')+'" data-action="platform_tasks_tab" data-value="pending">待补齐受理单'+(pendingCount!=null?' ('+esc(pendingCount)+')':'')+'</button>'+
+      '</nav>':"";
+    if (standalone && tasksSubTab==="pending") {
+      const pendingBody=pendingIntakeLoading?'<p role="status" class="text-secondary">正在读取待补齐受理单…</p>':
+        pendingIntakeError?'<p class="alert alert-warning" role="status">'+esc(pendingIntakeError)+'</p>':
+        !pendingIntakeCases?.items?.length?empty("当前工作空间暂无待补齐受理单。"):
+        listing(["受理单（名称和编号）","状态","材料状态","操作"],pendingIntakeCases.items.map(item=>[
+          '<strong>'+esc(item.title||"未命名受理单")+'</strong><div class="task-meta">'+
+            esc(item.display_code||("REQ-"+String(item.case_number).padStart(4,"0")))+
+            (item.public_id?' <button type="button" class="btn btn-link btn-sm p-0 align-baseline" data-action="platform_copy_uuid" data-value="'+esc(item.public_id)+'">复制UUID</button>':"")+
+            '</div>',
+          '<span class="badge bg-warning-lt">待补齐</span>',
+          esc(item.material?"已登记材料，待确认归属":"待补充项目或材料"),
+          '<a class="btn btn-sm btn-outline-secondary" href="'+esc(catalogUrl("project-workbench",{workspace:workspaceId,project:"__unassigned__",case_id:item.public_id||item.case_number}).href)+'">继续办理</a>'
+        ]),"当前工作空间暂无待补齐受理单。");
+      const pendingMore=pendingIntakeCases?.next_after?btn("加载更多受理单","platform_more_pending_cases",pendingIntakeCases.next_after):"";
+      const pendingCountLine=pendingIntakeCases?'<p class="text-secondary small" role="status">共 '+esc(pendingIntakeCases.total_count??pendingIntakeCases.items.length)+' 项待补齐受理单</p>':"";
+      return directoryCard("tasks","任务列表",tasksTabs+'<div class="workbench-directory-controls">'+btn("刷新列表","platform_refresh_pending_cases")+'</div>',
+        pendingBody,pendingCountLine+pendingMore);
+    }
     if (!overview || overviewUnmapped || overviewSearch!==search || overviewTaskCreatedSort!==activeTaskCreatedSort()) {
       const loading=search || activeTaskCreatedSort()?'<p role="status" class="text-secondary">正在读取授权范围内的任务…</p>':needIdentity();
-      return standalone?directoryCard("tasks","任务列表",searchForm,loading):loading;
+      return standalone?directoryCard("tasks","任务列表",tasksTabs+searchForm,loading):loading;
     }
     const tasks=overview.tasks;
-    const count='<p class="text-secondary small" role="status">'+(search?"已加载匹配任务 ":"当前权限内已加载 ")+tasks.length+' 项</p>';
+    const totalLabel=overview.total_count!=null?'共 '+overview.total_count+' 项 · ':'';
+    const count='<p class="text-secondary small" role="status">'+totalLabel+(search?"已加载匹配任务 ":"已加载 ")+tasks.length+' 项（每页 20 项）</p>';
     const refresh=btn("刷新列表","platform_refresh_tasks");
     if (standalone) {
-      return directoryCard("tasks","任务列表",'<div class="workbench-directory-controls">'+searchForm+refresh+'</div>',
+      return directoryCard("tasks","任务列表",tasksTabs+'<div class="workbench-directory-controls">'+searchForm+refresh+'</div>',
         '<div class="task-group">'+taskListing(tasks,"任务列表",search?"当前工作空间没有符合搜索条件的任务。":"当前范围没有可见任务。",false,true)+'</div>',
         count+more());
     }
@@ -7999,15 +8075,41 @@
     const controlStatus=control?.resume_pending?taskControlStates.resume_pending:control?.state==="active"?null:taskControlStates[control?.state]||projectBoardStates[control?.board_status];
     const completed=taskState(task)==="case_completed";
     const controlPending=completed?null:control?.exit_pending===true?"退出待确认":controlStatus||task.leader_phase?null:pending;
+    const proj=directDetail.projection||task;
+    const displayCode=proj.display_code||("#"+task.id);
+    const originIntake=directDetail.origin_intake;
+    const originIntakePanel=originIntake?panel("受理来源与原会话（"+(originIntake.display_code||("REQ-"+originIntake.case_id))+"）",
+      terms([
+        ["受理单号",esc(originIntake.display_code||("REQ-"+originIntake.case_id))+(originIntake.public_id?' · <button type="button" class="btn btn-link btn-sm p-0" data-action="platform_copy_uuid" data-value="'+esc(originIntake.public_id)+'">复制受理 UUID</button>':"")],
+        ["受理标题",esc(originIntake.title||"—")],
+        ["建单前/后原会话",esc((originIntake.messages?.length||0)+" 条")]
+      ])+
+      (originIntake.materials?.length?listing(["版本","目标构建","测试范围","来源引用"],originIntake.materials.map(m=>[
+        "v"+esc(m.version),esc(m.target_build||"—"),esc(m.test_scope||"—"),esc(m.source_ref||"—")
+      ]),"暂无补料记录"):"")+
+      (originIntake.messages?.length?listing(["阶段","方向","发送方","内容","时间"],originIntake.messages.map(m=>[
+        '<span class="badge '+(m.phase==="pre_task"?"bg-info-lt":"bg-secondary-lt")+'">'+(m.phase==="pre_task"?"建单前":"建单后")+'</span>',
+        m.direction==="inbound"?"入站":"出站",
+        esc(m.sender||"未确认"),
+        esc(m.body??"正文未取得"),
+        esc(timestamp(m.recorded_at)||"—")
+      ]),"暂无可见原会话消息"):'<p class="text-secondary small">当前权限下暂无可读原会话消息。</p>')
+    ):"";
+    const qualityLabels={passed:"通过",failed:"未通过",unverified:"待核实",not_executed:"未执行"};
+    const unifiedStatusLabel=proj.effective_status_label||(completed?"已结案":controlStatus||leaderStage(task)||phase);
+    const unifiedPending=proj.action_badge?.label||controlPending;
     $("#direct-header").innerHTML = workspaceTaskHeader(
-      {...task,objective:readableGoal,status:controlStatus??taskState(task)},completed?"已结案":controlStatus||leaderStage(task)||phase,controlPending,actions+
+      {...task,objective:(proj.title||readableGoal)+(proj.public_id?"": ""),status:controlStatus??taskState(task)},
+      displayCode+" · "+unifiedStatusLabel,unifiedPending,actions+
+      (proj.public_id?'<button type="button" class="btn btn-outline-secondary btn-sm" data-action="platform_copy_uuid" data-value="'+esc(proj.public_id)+'">复制任务UUID</button> ':"")+
       runtimeSourceLinks(directDetail.runtime_authorization_requests)+btn("刷新","refresh",task.id),
       sourceLink?'<nav class="task-detail-navigation" aria-label="任务返回">'+sourceLink+'</nav>':"")+
       taskControlNotice(control,true)+(completed?"":taskControlImpact(control?.impact??{}))+taskControlAttemptResults(control)+
-      panel("任务内容与用例",terms([["任务目标",readableGoal],["范围",scope]])+rawGoal+
+      originIntakePanel+
+      panel("任务内容与用例",terms([["任务编号",esc(displayCode)],["任务目标",readableGoal],["负责人",esc(proj.owner?.label||"待分派")],["范围",scope]])+rawGoal+
         '<div id="task-detail-content">'+taskContentBody(task,directDetail.pageContent?.content)+'</div>')+
       projectTaskCollaboration(task,directDetail)+
-      panel("测试结果与产物",stage+waitingMessage+auditWait+terms([["质量结论",tr(directDetail.progress?.quality||task.outcome) || "待判定"],
+      panel("测试结果与产物",stage+waitingMessage+auditWait+terms([["质量结论",qualityLabels[proj.quality_verdict]||tr(directDetail.progress?.quality||task.outcome)||"待判定"],
       ["归档状态",directDetail.progress?.kind==="master"&&directDetail.progress.report_archived?"系统自动归档":
         latest?.status==="archived"||group?.report_archived?"已归档":"尚未归档"],
       ["外部同步",deliveries.length?label(deliveries[0].state):"当前范围无可见回执"]])+
@@ -8023,7 +8125,7 @@
     const tabs = available.length ? '<nav class="nav nav-tabs" aria-label="任务记录">'+available.map(([key,title])=>
       '<button type="button" class="link nav-link" data-action="platform_direct_section" data-value="'+key+'"'+
       (visibleTab===key?' aria-current="page"':'')+'>'+title+'</button>').join("")+'</nav>' : "";
-    node.innerHTML = ((fromOperations||fromSummary)&&linkedAttempt?(attemptSelected?
+    const drawerBody=((fromOperations||fromSummary)&&linkedAttempt?(attemptSelected?
       '<p class="text-secondary">已定位到执行尝试 #'+esc(linkedAttempt)+'</p>':
       '<p class="text-secondary">关联尝试 #'+esc(linkedAttempt)+' 当前不可查看。</p>'):"")+
       tabs +
@@ -8052,6 +8154,8 @@
       (overview?.membership_authority==="members"?panel("管理",'<div class="cluster">'+
       btn("原始证据访问授权","platform_evidence_duties",String(task.id))+
       btn("业务专项职责","platform_business_duties",String(task.id))+"</div>"):"");
+    const drawerSummary='执行与证据抽屉（尝试 '+attempts.length+' · 审核 '+reviews.length+' · 交付 '+deliveries.length+' · 办理 '+(directDetail.audit?.length||0)+'）';
+    node.innerHTML='<details class="card task-evidence-drawer"'+(linkedAttempt?' open':'')+'><summary class="card-header" style="cursor:pointer;font-weight:600">'+esc(drawerSummary)+'</summary><div class="card-body stack">'+drawerBody+'</div></details>';
     app.append(node);
     restoreProjectLinkFocus(app);
     renderMasterQuestions();
@@ -10298,12 +10402,37 @@
         });
         return;
       }
+      case "tasks_tab":
+        tasksSubTab=value==="pending"?"pending":"tasks";
+        display();
+        if (tasksSubTab==="pending") await loadPendingIntakeCases();
+        return;
+      case "refresh_pending_cases":
+        await loadPendingIntakeCases();
+        return;
+      case "more_pending_cases":
+        await loadPendingIntakeCases(Number(value)||0);
+        return;
+      case "copy_uuid":
+        if (value && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(value);
+          notice("已复制完整 UUID："+value);
+        }
+        return;
       case "direct_create": {
         const key=crypto.randomUUID();
-        platformDialog("发起工作空间直挂任务","",selectInput("workspace","工作空间",canCreateIn()) +
-          noteInput("测试目标"),"创建直挂任务", async form => {
-          const task = await request("/v1/tasks",{workspace_id:form.get("workspace"),project_id:null,
-            external_id:key,objective:form.get("note"),role_id:"test-worker"});
+        const spaces=canCreateIn();
+        const activeSpace=workspaceId&&spaces.includes(workspaceId)?workspaceId:spaces[0];
+        const projectOpts=[["","空间直属任务（不归属特定项目）"],
+          ...(overview?.projects||[]).filter(p=>p.workspace_id===activeSpace&&p.status!=="inactive").map(p=>[p.id,p.name||p.id])];
+        const projectSelect='<div class="mb-2"><label class="form-label" for="dialog-project">归属项目</label>'+
+          '<select class="form-select" id="dialog-project" name="project">'+
+          projectOpts.map(([v,l])=>'<option value="'+esc(v)+'">'+esc(l)+'</option>').join("")+'</select></div>';
+        platformDialog("新建测试任务","",selectInput("workspace","工作空间",spaces) + projectSelect +
+          noteInput("测试目标"),"创建任务", async form => {
+          const chosenProject=form.get("project")||null;
+          const task = await request("/v1/tasks",{workspace_id:form.get("workspace"),project_id:chosenProject,
+            external_id:key,objective:form.get("note"),role_id:chosenProject?"test-leader":"test-worker"});
           await runAction("task",String(task.id));
         });
         return;
@@ -10769,7 +10898,8 @@
       const parsed=action==="clear"?emptyConversationFilters():Object.fromEntries(conversationFilterKeys.map(key=>
         [key,key==="workspace"?(selected==="__no_scope"?null:selected):String(data.get(key)??"").trim()]));
       const from=conversationLocalTime(parsed.from), to=conversationLocalTime(parsed.to);
-      const issue=!conversationTaskNumber(parsed.task_id)?["task_id","请输入有效任务号，例如 12 或 #12。"]:
+      const issue=!conversationTaskNumber(parsed.task_id)?["task_id","请输入有效任务号，例如 TSK-0012、12 或 UUID。"]:
+        !conversationCaseNumber(parsed.case_id||"")?["case_id","请输入有效受理号，例如 REQ-0005 或 UUID。"]:
         parsed.from && (!Number.isSafeInteger(from)||from<0)?["from","请输入有效开始时间。"]:
         parsed.to && (!Number.isSafeInteger(to)||to<0||from>to)?["to","结束时间不能早于开始时间。"]:null;
       if(issue) {

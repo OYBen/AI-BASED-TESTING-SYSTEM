@@ -25,6 +25,9 @@ pub(crate) struct Workbench {
     children: Vec<TaskView>,
     demand_delivery: Option<Progress>,
     demand_deliveries: Vec<Delivery>,
+    projection: Value,
+    origin_intake: Option<Value>,
+    evidence_drawer: Value,
 }
 
 #[derive(Serialize)]
@@ -141,20 +144,57 @@ impl Store {
         } else {
             Vec::new()
         };
+        let task_objective = task.objective.clone();
+        let task_view = self.workbench_task(task, can_read_report, now)?;
+        let raw_assignee = (task_view.control.state == "manual")
+            .then_some(task_view.control.decided_by.as_deref())
+            .flatten();
+        let projection = super::object_projection::project_task_summary(
+            &self.db,
+            id,
+            &task_objective,
+            raw_assignee,
+            now,
+        )?;
+        let actor_id = actor.actor_id();
+        let superadmin = super::workbench_accounts::browser_system_authority(actor_id);
+        let origin_intake = super::object_projection::project_origin_intake(
+            &self.db,
+            id,
+            actor_id,
+            superadmin,
+            self.conversation_body_enabled,
+            now,
+        )?;
+        let latest_generation = task_view.attempts.iter().map(|a| a.generation).max();
+        let evidence_drawer = serde_json::json!({
+            "attempts_count": task_view.attempts.len(),
+            "latest_generation": latest_generation,
+            "deliveries_count": task_view.deliveries.len(),
+            "inspector_alerts_count": task_view.inspector_alerts.len(),
+            "reviews_count": task_view.reviews.len(),
+            "defects_count": task_view.defects.len(),
+            "public_id": projection["public_id"],
+            "display_code": projection["display_code"],
+            "origin_case": projection["origin_case"],
+        });
         Ok(Workbench {
             actor: Actor {
-                id: actor.actor_id().into(),
+                id: actor_id.into(),
                 role: role.into(),
                 can_control: HumanAction::Control.allows(role),
                 can_clarify: HumanAction::Plan.allows(role),
                 can_accept: HumanAction::Acceptance.allows(role),
             },
             source,
-            task: self.workbench_task(task, can_read_report, now)?,
+            task: task_view,
             plan,
             children,
             demand_delivery,
             demand_deliveries,
+            projection,
+            origin_intake,
+            evidence_drawer,
         })
     }
 

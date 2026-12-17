@@ -97,7 +97,20 @@ impl Case {
             match super::workspace_auth::require_workspace_permission(db,&actor.principal_id,
                 "task.read",&scope.workspace_id,scope.delivery_project_id.as_deref(),"task",&task_id.to_string())
             {
-                Ok(()) => json!({"task_id":task_id,"workspace_id":scope.workspace_id,"project_id":scope.delivery_project_id}),
+                Ok(()) => {
+                    let task_pub: Option<(String, String)> = db.query_row(
+                        "SELECT public_id, display_code FROM public_identity_projection WHERE kind='task' AND local_id=?1",
+                        [task_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    ).optional()?;
+                    json!({
+                        "task_id":task_id,
+                        "public_id": task_pub.as_ref().map(|(u,_)| u.as_str()),
+                        "display_code": task_pub.as_ref().map(|(_,c)| c.clone()).unwrap_or_else(|| super::object_projection::display_code("task", task_id)),
+                        "workspace_id":scope.workspace_id,
+                        "project_id":scope.delivery_project_id
+                    })
+                },
                 Err(Error::Forbidden(_) | Error::NotFound) => Value::Null,
                 Err(error) => return Err(error),
             }
@@ -122,8 +135,16 @@ impl Case {
             "target_build":build,"test_scope":scope,"source_ref":source,
             "source_read_state":source.as_ref().map(|_|"unverified"),
         }));
+        let case_pub: Option<(String, String)> = db.query_row(
+            "SELECT public_id, display_code FROM public_identity_projection WHERE kind='case' AND local_id=?1",
+            [self.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
         Ok(json!({
-            "case_number":self.id,"case_version":self.version,"title":self.title,"workspace_id":self.workspace,
+            "case_number":self.id,
+            "public_id": case_pub.as_ref().map(|(u,_)| u.as_str()),
+            "display_code": case_pub.as_ref().map(|(_,c)| c.clone()).unwrap_or_else(|| super::object_projection::display_code("case", self.id)),
+            "case_version":self.version,"title":self.title,"workspace_id":self.workspace,
             "execution_summary":completion,"case_state":if settled {"settled"} else {match delivery["state"].as_str(){Some("SETTLED")=>"settled",Some("WITHDRAWN")=>"withdrawn",_=>"accepted"}},
             "ticket_delivery":delivery,
             "task_state":if settled {"completed"} else if task_id.is_some() {"numbered"} else {"not_numbered"},
@@ -439,7 +460,7 @@ impl Store {
     }
 
     pub(crate) fn list_master_cases(
-        &self, actor:&AccountIdentity, workspace:&str, after:i64, now:i64,
+        &self, actor:&AccountIdentity, workspace:&str, after:i64, pending_only:bool, descending:bool, limit:usize, now:i64,
     ) -> Result<Value,Error> {
         if after<0 || !super::workspace_auth::scope_exists(&self.db,workspace,None)? {
             return Err(Error::NotFound);
@@ -449,16 +470,43 @@ impl Store {
                 &self.db,&actor.principal_id,"task.create",workspace,None,"workspace",workspace,
             )?;
         }
-        let mut query=self.db.prepare(
-            "SELECT c.id FROM master_cases c JOIN master_intakes i USING(intake_key)
-             WHERE i.workspace_id=?1 AND (i.principal_id=?2 OR ?3) AND c.id>?4 ORDER BY c.id LIMIT 51",
+        let page_size = limit.clamp(1, 100);
+        let fetch = (page_size + 1) as i64;
+        let pending_clause = if pending_only {
+            " AND NOT EXISTS(SELECT 1 FROM checklist_case_tasks cct WHERE cct.case_id=c.id)"
+        } else {
+            ""
+        };
+        let total: i64 = self.db.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM master_cases c JOIN master_intakes i USING(intake_key)
+                 WHERE i.workspace_id=?1 AND (i.principal_id=?2 OR ?3){pending_clause}"
+            ),
+            params![workspace, actor.principal_id, actor.superadministrator],
+            |r| r.get(0),
         )?;
-        let ids=query.query_map(params![workspace,actor.principal_id,actor.superadministrator,after],|r|r.get::<_,i64>(0))?
+        let sql = if descending {
+            format!(
+                "SELECT c.id FROM master_cases c JOIN master_intakes i USING(intake_key)
+                 WHERE i.workspace_id=?1 AND (i.principal_id=?2 OR ?3) AND (?4=0 OR c.id<?4){pending_clause}
+                 ORDER BY c.created_at DESC, c.id DESC LIMIT ?5"
+            )
+        } else {
+            format!(
+                "SELECT c.id FROM master_cases c JOIN master_intakes i USING(intake_key)
+                 WHERE i.workspace_id=?1 AND (i.principal_id=?2 OR ?3) AND c.id>?4{pending_clause}
+                 ORDER BY c.id LIMIT ?5"
+            )
+        };
+        let mut query=self.db.prepare(&sql)?;
+        let ids=query.query_map(params![workspace,actor.principal_id,actor.superadministrator,after,fetch],|r|r.get::<_,i64>(0))?
             .collect::<Result<Vec<_>,_>>()?;
-        let next=if ids.len()==51 {Some(ids[49])} else {None};
-        let items=ids.into_iter().take(50).map(|id|self.read_master_case(actor,id,now))
+        let has_more = ids.len() > page_size;
+        let page_ids: Vec<i64> = ids.into_iter().take(page_size).collect();
+        let next = if has_more { page_ids.last().copied() } else { None };
+        let items=page_ids.into_iter().map(|id|self.read_master_case(actor,id,now))
             .collect::<Result<Vec<_>,_>>()?;
-        Ok(json!({"items":items,"next_after":next}))
+        Ok(json!({"items":items,"next_after":next,"total_count":total,"page_size":page_size}))
     }
 
     pub(crate) fn change_master_case(

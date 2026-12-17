@@ -44,6 +44,8 @@ pub(crate) struct MessageQuery {
     pub(crate) workspace_id: Option<String>,
     pub(crate) q: Option<String>,
     pub(crate) task_id: Option<String>,
+    #[serde(default)]
+    pub(crate) case_id: Option<String>,
     pub(crate) from: Option<i64>,
     pub(crate) to: Option<i64>,
     pub(crate) direction: Option<String>,
@@ -331,14 +333,13 @@ impl Store {
         self.verify_conversation_recovery_fence()?;
         let limit=query.limit.unwrap_or(50).clamp(1,100);
         let query_text=query.q.as_deref().unwrap_or("").trim();
-        let task_id=query.task_id.as_deref().map(|input| {
-            let input=input.trim();
-            let number=input.strip_prefix('#').unwrap_or(input);
-            if number.is_empty() || !number.bytes().all(|digit|digit.is_ascii_digit()) {
-                return Err(Error::BadRequest("invalid conversation task number"));
-            }
-            number.parse::<i64>().ok().filter(|number|*number>0)
+        let task_id = query.task_id.as_deref().map(|input| {
+            super::object_projection::resolve_public_ref(&self.db, "task", input)?
                 .ok_or(Error::BadRequest("invalid conversation task number"))
+        }).transpose()?;
+        let case_id = query.case_id.as_deref().map(|input| {
+            super::object_projection::resolve_public_ref(&self.db, "case", input)?
+                .ok_or(Error::BadRequest("invalid conversation case number"))
         }).transpose()?;
         if query_text.len()>512 || query.workspace_id.as_ref().is_some_and(|item|!valid_text(item,128)) ||
             query.cursor.as_ref().is_some_and(|key|key.len()!=32 || !key.bytes().all(|ch|ch.is_ascii_hexdigit())) ||
@@ -352,7 +353,7 @@ impl Store {
         }
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let expired = purge_expired(&tx,now)?;
-        let scope=digest(&serde_json::to_vec(&("recorded-at",actor,&query.workspace_id,query_text,limit,task_id,query.from,query.to,
+        let scope=digest(&serde_json::to_vec(&("recorded-at",actor,&query.workspace_id,query_text,limit,task_id,case_id,query.from,query.to,
             &query.direction,&query.content_state,&query.business_state,&query.transmission))?);
         let (after_time,after_id)=if let Some(cursor)=query.cursor {
             tx.query_row("SELECT after_time,after_id FROM conversation_query_cursors WHERE cursor=?1 AND scope_fingerprint=?2 AND expires_at>?3",
@@ -396,7 +397,19 @@ impl Store {
              CASE WHEN ts.workspace_id=s.workspace_id AND (?5 OR EXISTS(SELECT 1 FROM effective_workspace_permissions access
                WHERE access.principal_id=?1 AND access.workspace_id=ts.workspace_id AND access.project_id IS ts.delivery_project_id
                AND access.action='task.read' AND access.object_kind='task' AND access.active=1 AND
-               access.object_id IN('*', CAST(m.task_id AS TEXT)))) THEN m.task_id END AS task_id
+               access.object_id IN('*', CAST(COALESCE(m.task_id, linked_task.task_id) AS TEXT))))
+               THEN COALESCE(m.task_id, linked_task.task_id) END AS task_id,
+             COALESCE(
+               (SELECT mc.id FROM master_conversation_inbound n JOIN master_cases mc
+                  ON mc.intake_key=n.intake_key AND mc.item_ordinal=n.item_ordinal WHERE n.message_id=m.id LIMIT 1),
+               (SELECT mc.id FROM master_conversation_outbound o JOIN master_notification_outbox no ON no.id=o.notification_id
+                  JOIN master_cases mc ON mc.intake_key=no.intake_key
+                  AND (no.intake_ordinal IS NULL OR mc.item_ordinal=no.intake_ordinal) WHERE o.message_id=m.id LIMIT 1),
+               (SELECT mr.case_id FROM dingtalk_integration_receipts dr JOIN master_material_refs mr ON mr.receipt_id=dr.id
+                  WHERE dr.segment_id=m.segment_id AND dr.source_message_id=m.source_message_id LIMIT 1),
+               (SELECT cct.case_id FROM checklist_case_tasks cct WHERE cct.task_id=m.task_id LIMIT 1)
+             ) AS case_id,
+             CASE WHEN m.task_id IS NULL THEN 'pre_task' ELSE 'post_task' END AS phase
           FROM conversation_messages m JOIN conversation_segments s ON s.id=m.segment_id
           JOIN workspaces w ON w.id=s.workspace_id AND (?5 OR w.status='active')
           LEFT JOIN workspace_projects p ON p.workspace_id=s.workspace_id AND p.id=s.project_id AND (?5 OR p.status='active')
@@ -405,7 +418,24 @@ impl Store {
             FROM conversation_message_versions x WHERE x.message_id=m.id)
           LEFT JOIN master_conversation_outbound master_sent ON master_sent.message_id=m.id
           LEFT JOIN master_notification_outbox notice ON notice.id=master_sent.notification_id
-          LEFT JOIN task_scopes ts ON ts.task_id=m.task_id
+          LEFT JOIN (
+            SELECT m2.id AS message_id, cct.task_id AS task_id FROM conversation_messages m2
+            JOIN master_conversation_inbound n ON n.message_id=m2.id
+            JOIN master_cases mc ON mc.intake_key=n.intake_key AND mc.item_ordinal=n.item_ordinal
+            JOIN checklist_case_tasks cct ON cct.case_id=mc.id
+            UNION
+            SELECT o.message_id AS message_id, cct.task_id AS task_id FROM master_conversation_outbound o
+            JOIN master_notification_outbox no ON no.id=o.notification_id
+            JOIN master_cases mc ON mc.intake_key=no.intake_key
+              AND (no.intake_ordinal IS NULL OR mc.item_ordinal=no.intake_ordinal)
+            JOIN checklist_case_tasks cct ON cct.case_id=mc.id
+            UNION
+            SELECT m3.id AS message_id, cct.task_id AS task_id FROM conversation_messages m3
+            JOIN dingtalk_integration_receipts dr ON dr.segment_id=m3.segment_id AND dr.source_message_id=m3.source_message_id
+            JOIN master_material_refs mr ON mr.receipt_id=dr.id
+            JOIN checklist_case_tasks cct ON cct.case_id=mr.case_id
+          ) linked_task ON linked_task.message_id=m.id AND m.task_id IS NULL
+          LEFT JOIN task_scopes ts ON ts.task_id=COALESCE(m.task_id, linked_task.task_id)
           WHERE (?3 IS NULL OR s.workspace_id=?3) AND (m.direction='inbound' OR m.attempt_generation>0)
           AND (?5 OR (
             EXISTS(SELECT 1 FROM conversation_audience a WHERE a.segment_id=s.id AND a.principal_id=?1
@@ -422,19 +452,25 @@ impl Store {
           AND (?7 IS NULL OR sort_at>=?7) AND (?8 IS NULL OR sort_at<=?8)
           AND (?9 IS NULL OR direction=?9) AND (?10 IS NULL OR content_state=?10)
           AND (?11 IS NULL OR business_state=?11) AND (?12 IS NULL OR transmission=?12)
-          AND (?13 IS NULL OR task_id=?13))";
+          AND (?13 IS NULL OR task_id=?13)
+          AND (?14 IS NULL OR case_id=?14))";
         let filters:&[&dyn rusqlite::ToSql]=&[&actor,&now,&query.workspace_id,&query_text,&superadmin,
             &self.conversation_body_enabled,&query.from,&query.to,&query.direction,&query.content_state,
-            &query.business_state,&query.transmission,&task_id];
+            &query.business_state,&query.transmission,&task_id,&case_id];
         let matched:i64=tx.query_row(&format!("{group_filter} SELECT count(*) FROM matched"),filters,|row|row.get(0))?;
-        let mut statement=tx.prepare(&format!("{group_filter} SELECT json_object('id',id,'conversation',json_object(
-            'name',display_name,'source_id',source_conversation,'channel','dingtalk','kind',kind),'direction',direction,
-            'sender',CASE WHEN sender_name_source='unknown' THEN '未确认' ELSE sender_name END,
-            'sender_name_source',sender_name_source,'recipient',recipient_name,'workspace_id',workspace_id,'workspace',workspace_name,
-            'project',project_name,'task_id',task_id,'state',business_state,'content_state',content_state,'body',body,
-            'transmission',transmission,'sent_at',sent_at,'recorded_at',recorded_at,'sort_at',sort_at)
-            FROM matched WHERE ?14 IS NULL OR sort_at<?14 OR (sort_at=?14 AND id<?15)
-            ORDER BY sort_at DESC,id DESC LIMIT ?16"))?;
+        let mut statement=tx.prepare(&format!("{group_filter} SELECT json_object('id',m.id,'conversation',json_object(
+            'name',m.display_name,'source_id',m.source_conversation,'channel','dingtalk','kind',m.kind),'direction',m.direction,
+            'sender',CASE WHEN m.sender_name_source='unknown' THEN '未确认' ELSE m.sender_name END,
+            'sender_name_source',m.sender_name_source,'recipient',m.recipient_name,'workspace_id',m.workspace_id,'workspace',m.workspace_name,
+            'project',m.project_name,'task_id',m.task_id,'task_public_id',tp.public_id,'task_display_code',tp.display_code,
+            'case_id',m.case_id,'case_public_id',cp.public_id,'case_display_code',cp.display_code,'phase',m.phase,
+            'state',m.business_state,'content_state',m.content_state,'body',m.body,
+            'transmission',m.transmission,'sent_at',m.sent_at,'recorded_at',m.recorded_at,'sort_at',m.sort_at)
+            FROM matched m
+            LEFT JOIN public_identity_projection tp ON tp.kind='task' AND tp.local_id=m.task_id
+            LEFT JOIN public_identity_projection cp ON cp.kind='case' AND cp.local_id=m.case_id
+            WHERE ?15 IS NULL OR m.sort_at<?15 OR (m.sort_at=?15 AND m.id<?16)
+            ORDER BY m.sort_at DESC,m.id DESC LIMIT ?17"))?;
         let page_limit=limit+1;
         let paging:&[&dyn rusqlite::ToSql]=&[&after_time,&after_id,&page_limit];
         let rows=statement.query_map(rusqlite::params_from_iter(filters.iter().chain(paging).copied()),|row|row.get::<_,String>(0))?;

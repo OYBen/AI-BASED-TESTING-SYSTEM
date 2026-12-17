@@ -523,6 +523,7 @@ struct OverviewQuery {
     project_id: Option<String>,
     unmapped: Option<bool>,
     q: Option<String>,
+    limit: Option<usize>,
 }
 
 async fn conversation_messages(State(store):State<SharedStore>,
@@ -846,6 +847,7 @@ async fn overview(
                 None if query.after_created_at.is_none() => None,
                 None => return Err(Error::BadRequest("task timestamp cursor requires a creation order")),
             },
+            query.limit,
         )?;
         if workspace.0 && let Ok(actor) = db.authenticate_workspace(&token) {
             overview["conversation_workspaces"] = serde_json::json!(db.conversation_workspaces(&actor)?);
@@ -1053,17 +1055,34 @@ async fn master_attributions(
 }
 
 #[derive(Deserialize)]
-struct MasterCasesQuery { workspace_id:String, after:Option<i64> }
+struct MasterCasesQuery {
+    workspace_id: String,
+    after: Option<i64>,
+    view: Option<String>,
+    limit: Option<usize>,
+    order: Option<String>,
+}
 
 async fn master_cases(
     State(store):State<SharedStore>,Extension(workspace):Extension<WorkspaceEnabled>,
     Query(query):Query<MasterCasesQuery>,headers:HeaderMap,
 )->Result<impl IntoResponse, Error>{
     if !workspace.0 { return Err(Error::NotFound); }
+    let pending_only = match query.view.as_deref() {
+        None | Some("") | Some("all") => false,
+        Some("pending_intake") => true,
+        Some(_) => return Err(Error::BadRequest("invalid master cases view")),
+    };
+    let descending = match query.order.as_deref() {
+        None | Some("") | Some("asc") => pending_only,
+        Some("desc") => true,
+        Some(_) => return Err(Error::BadRequest("invalid master cases order")),
+    };
+    let limit = query.limit.unwrap_or(if pending_only { 20 } else { 50 });
     let token=bearer(&headers)?;
     let result=stored(store,move |db,now|{
         let actor=account(db,&token,now)?;
-        db.list_master_cases(&actor,&query.workspace_id,query.after.unwrap_or(0),now)
+        db.list_master_cases(&actor,&query.workspace_id,query.after.unwrap_or(0),pending_only,descending,limit,now)
     }).await?;
     Ok(([(header::CACHE_CONTROL,"no-store")],Json(result)))
 }
@@ -1360,11 +1379,12 @@ async fn page(Extension(mode): Extension<EngineeringMode>) -> impl IntoResponse 
 async fn task(
     State(store): State<SharedStore>,
     Extension(policy): Extension<Arc<HumanPolicy>>,
-    Path(id): Path<i64>,
+    Path(raw_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, Error> {
     let bearer = bearer(&headers)?;
     let view: Workbench = stored(store, move |db, now| {
+        let id = db.resolve_task_ref(&raw_id)?.ok_or(Error::NotFound)?;
         let actor = authorized_actor(db, id, &bearer, &policy)?;
         db.workbench(id, &actor, now)
     })

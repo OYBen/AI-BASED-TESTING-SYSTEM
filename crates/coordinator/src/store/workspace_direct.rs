@@ -837,8 +837,37 @@ impl Store {
         };
         let runtime_requests=super::runtime_authorization::task_references(&self.db,actor,platform_reader,
             &serde_json::to_string(&[task])?)?;
+        let raw_assignee = (control.state == "manual")
+            .then_some(control.decided_by.as_deref())
+            .flatten();
+        let projection = super::object_projection::project_task_summary(
+            &self.db,
+            task,
+            view["objective"].as_str().unwrap_or(""),
+            raw_assignee,
+            now,
+        )?;
+        let superadmin = super::workbench_accounts::browser_system_authority(actor);
+        let origin_intake = super::object_projection::project_origin_intake(
+            &self.db,
+            task,
+            actor,
+            superadmin,
+            self.conversation_body_enabled,
+            now,
+        )?;
+        let evidence_drawer = json!({
+            "attempts_count": visible_attempts.len(),
+            "deliveries_count": deliveries.len(),
+            "reviews_count": reviews.len(),
+            "defects_count": defects.len(),
+            "public_id": projection["public_id"],
+            "display_code": projection["display_code"],
+            "origin_case": projection["origin_case"],
+        });
         Ok(
             json!({"task":view,"task_control":super::task_lifecycle::projection(&self.db,actor,task,now)?,
+            "projection":projection,"origin_intake":origin_intake,"evidence_drawer":evidence_drawer,
             "runtime_authorization_requests":runtime_requests,"progress":progress,"project_relations":project_relations,"attempts":visible_attempts,"baselines":baselines,
             "reviews":reviews,"transfer":transfer,"execution_state":control.state,
             "control_owner":control.decided_by,"execution_blockers":control.recovery_blockers,
