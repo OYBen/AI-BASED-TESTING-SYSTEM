@@ -650,6 +650,7 @@ impl Store {
                     "SELECT COUNT(*) FROM tasks t JOIN task_scopes s ON s.task_id=t.id
                      JOIN workspaces w ON w.id=s.workspace_id
                      WHERE (?2 IS NULL OR s.workspace_id=?2) AND (?3 IS NULL OR s.delivery_project_id=?3)
+                     AND (?5 IS NOT NULL OR NOT EXISTS(SELECT 1 FROM task_lifecycle_exclusive_children ec WHERE ec.child_task_id=t.id))
                      AND (?5 IS NULL OR (?6 IS NOT NULL AND t.id=?6)
                          OR (?6 IS NULL AND instr(lower(t.objective),lower(?5))>0))
                      AND (?4 OR {VISIBLE_TASK})"
@@ -682,6 +683,7 @@ impl Store {
                 OR (?8=1 AND (t.created_at,t.id)>(?9,?2))
                 OR (?8=-1 AND (t.created_at,t.id)<(?9,?2)))))
             AND (?3 IS NULL OR s.workspace_id=?3) AND (?4 IS NULL OR s.delivery_project_id=?4)
+            AND (?6 IS NOT NULL OR NOT EXISTS(SELECT 1 FROM task_lifecycle_exclusive_children ec WHERE ec.child_task_id=t.id))
             AND (?6 IS NULL OR (?7 IS NOT NULL AND t.id=?7)
                 OR (?7 IS NULL AND instr(lower(t.objective),lower(?6))>0))
             AND (?5 OR {VISIBLE_TASK})

@@ -2667,11 +2667,13 @@
   function taskGroups(tasks) {
     if (!tasks.length) return '<p class="text-secondary">当前范围没有可见任务。</p>';
     const waiting = new Set(["received","ready"]);
-    const finished = new Set(["archived","done","audit_recorded","case_completed"]);
+    const finished = new Set(["archived","done","audit_recorded","case_completed","cancelled","closed","completed"]);
+    const isStart = task => task.effective_status ? task.effective_status==="pending_dispatch" : waiting.has(taskState(task));
+    const isDone = task => task.effective_status ? ["completed","cancelled","closed"].includes(task.effective_status) : finished.has(taskState(task));
     const groups = [
-      ["待开始",task=>waiting.has(taskState(task))],
-      ["进行中",task=>!waiting.has(taskState(task)) && !finished.has(taskState(task))],
-      ["已结束",task=>finished.has(taskState(task))]
+      ["待开始",isStart],
+      ["进行中",task=>!isStart(task) && !isDone(task)],
+      ["已结束",isDone]
     ];
     return groups.map(([title,select])=>{
       const rows = tasks.filter(select);
@@ -2720,8 +2722,14 @@
           const originCaseTag=task.origin_case?.display_code?' · 来源 '+task.origin_case.display_code:"";
           const copyBtn=task.public_id?' <button type="button" class="btn btn-link btn-sm p-0 align-baseline" data-action="platform_copy_uuid" data-value="'+esc(task.public_id)+'" title="复制完整任务 UUID">复制UUID</button>':"";
           const ownerLabel=task.owner?.label||(projectTasks?projectAgentAssignee(task):(task.assignee||"待分派"));
+          const effTone={completed:"bg-success-lt",waiting:"bg-warning-lt",in_progress:"bg-info-lt",
+            pausing:"bg-warning-lt",cancelling:"bg-danger-lt",suspended:"bg-secondary-lt",
+            cancelled:"bg-secondary-lt",closed:"bg-secondary-lt",pending_dispatch:"bg-secondary-lt"};
+          const qualityBadgeMap={passed:'<span class="badge bg-success-lt ms-1">通过</span>',
+            failed:'<span class="badge bg-danger-lt ms-1">未通过</span>',
+            unverified:'<span class="badge bg-warning-lt ms-1">待核实</span>'};
           const statusBadge=task.effective_status_label
-            ?'<span class="badge bg-secondary-lt">'+esc(task.effective_status_label)+'</span>'
+            ?'<span class="badge '+(effTone[task.effective_status]||"bg-secondary-lt")+'">'+esc(task.effective_status_label)+'</span>'+(qualityBadgeMap[task.quality_verdict]||"")
             :status(taskState(task));
           const actionBadge=task.action_badge?.label
             ?'<div class="small text-warning mt-1">'+esc(task.action_badge.label)+'</div>'
@@ -7954,7 +7962,7 @@
       return taskTimeline(demandSteps(progress),demandProgressNotes[progress.state]);
     }
     const worker=task.role_id==="test-worker";
-    const executionDone=Boolean(progress.execution_submitted && ["passed","failed"].includes(progress.execution_outcome));
+    const executionDone=Boolean(progress.execution_submitted);
     const executionName=({"test-leader":"规划执行","test-auditor":"审核执行","test-repeator":"重测执行",
       "test-asset":"资产执行"})[task.role_id] || "执行";
     const steps=worker ? [[executionName,executionDone],
@@ -7965,10 +7973,12 @@
     const returning=progress.acceptance_returned || progress.review_state==="rework_requested";
     const waiting=detail.transfer || ["stop_pending","stopped","manual"].includes(detail.execution_state) ||
       task.status==="blocked";
+    const obsMap={login_required:"需登录（已提交观测）",read_only_partial:"只读部分观测（已提交）",task_list_not_visible:"目标列表不可见（已提交）"};
+    const obsNote=detail.projection?.observation_reason?obsMap[detail.projection.observation_reason]||"已提交观测 · 质量待核实":
+      (progress.execution_submitted && !["passed","failed"].includes(progress.execution_outcome)?"已提交 · 质量待核实":"");
     const note=returning?"返工":waiting?"等待处理":
-      firstIncomplete===0 ? (progress.execution_submitted?"结果待核验":
-        ({received:"待开始",ready:"待领取"})[task.status] || "") :
-      firstIncomplete===1 && progress.review_state==="review_pending" ? "等待独立核验" : "";
+      firstIncomplete===0 ? (({received:"待开始",ready:"待领取"})[task.status] || "") :
+      firstIncomplete===1 && progress.review_state==="review_pending" ? "等待独立核验" : obsNote;
     const timeline=taskTimeline(steps,note);
     if (waiting || returning) {
       const reason = review?.acceptance_resolution?.note || review?.review_note || detail.blocked_reason ||
@@ -8096,8 +8106,20 @@
       ]),"暂无可见原会话消息"):'<p class="text-secondary small">当前权限下暂无可读原会话消息。</p>')
     ):"";
     const qualityLabels={passed:"通过",failed:"未通过",unverified:"待核实",not_executed:"未执行"};
+    const observationLabels={login_required:"需登录（被登录页拦截）",read_only_partial:"只读部分观测",task_list_not_visible:"目标列表不可见"};
     const unifiedStatusLabel=proj.effective_status_label||(completed?"已结案":controlStatus||leaderStage(task)||phase);
     const unifiedPending=proj.action_badge?.label||controlPending;
+    const parentLinkHtml=proj.parent_task?rowLink(proj.parent_task.id,proj.parent_task.display_code+"（"+proj.parent_task.effective_status_label+"）"):"";
+    const subtasksList=directDetail.subtasks||[];
+    const subtasksPanel=subtasksList.length?panel("子任务与执行活动（"+subtasksList.length+"）",
+      listing(["子任务","状态","质量结论","观测说明","创建时间","操作"],subtasksList.map(st=>[
+        '<strong>'+esc(st.display_code||("#"+st.id))+'</strong> · '+esc(st.title||"—"),
+        '<span class="badge bg-secondary-lt">'+esc(st.effective_status_label||st.status)+'</span>',
+        esc(qualityLabels[st.quality_verdict]||"待核实"),
+        esc(observationLabels[st.observation_reason]||"—"),
+        esc(timestamp(st.created_at)||"—"),
+        rowLink(st.id,"查看")
+      ]),"暂无挂接子任务")):"";
     $("#direct-header").innerHTML = workspaceTaskHeader(
       {...task,objective:(proj.title||readableGoal)+(proj.public_id?"": ""),status:controlStatus??taskState(task)},
       displayCode+" · "+unifiedStatusLabel,unifiedPending,actions+
@@ -8106,10 +8128,12 @@
       sourceLink?'<nav class="task-detail-navigation" aria-label="任务返回">'+sourceLink+'</nav>':"")+
       taskControlNotice(control,true)+(completed?"":taskControlImpact(control?.impact??{}))+taskControlAttemptResults(control)+
       originIntakePanel+
-      panel("任务内容与用例",terms([["任务编号",esc(displayCode)],["任务目标",readableGoal],["负责人",esc(proj.owner?.label||"待分派")],["范围",scope]])+rawGoal+
+      panel("任务内容与用例",terms([["任务编号",esc(displayCode)],...(parentLinkHtml?[["所属主任务",parentLinkHtml]]:[]),["任务目标",readableGoal],["负责人",esc(proj.owner?.label||"待分派")],["范围",scope]])+rawGoal+
         '<div id="task-detail-content">'+taskContentBody(task,directDetail.pageContent?.content)+'</div>')+
+      subtasksPanel+
       projectTaskCollaboration(task,directDetail)+
       panel("测试结果与产物",stage+waitingMessage+auditWait+terms([["质量结论",qualityLabels[proj.quality_verdict]||tr(directDetail.progress?.quality||task.outcome)||"待判定"],
+      ...(proj.observation_reason?[["观测说明",esc(observationLabels[proj.observation_reason]||proj.observation_reason)]]:[]),
       ["归档状态",directDetail.progress?.kind==="master"&&directDetail.progress.report_archived?"系统自动归档":
         latest?.status==="archived"||group?.report_archived?"已归档":"尚未归档"],
       ["外部同步",deliveries.length?label(deliveries[0].state):"当前范围无可见回执"]])+

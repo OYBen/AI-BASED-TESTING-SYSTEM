@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 param([switch]$Managed)
 $ErrorActionPreference='Stop'
 $homeDir=Split-Path $PSScriptRoot
@@ -61,8 +61,16 @@ try{
    Write-State '暂无法预览，继续按授权连接。'
   }
   if($plan){
-   if(!$env:RUNNER_MASTER_LEADER_CODEX_BIN -or !(Test-Path -LiteralPath $env:RUNNER_MASTER_LEADER_CODEX_BIN -PathType Leaf)){Write-State '规划模型未配置，执行与审核继续。请核对 RUNNER_MASTER_LEADER_CODEX_BIN。'}else{
-   $children+=Start-ComponentProcess runner.exe master-planning-watch}
+   $codexBin=$env:RUNNER_MASTER_LEADER_CODEX_BIN
+   if((!$codexBin -or !(Test-Path -LiteralPath $codexBin -PathType Leaf)) -and $cfg.PSObject.Properties['codexBin']){$codexBin=$cfg.codexBin}
+   if(!$codexBin -or !(Test-Path -LiteralPath $codexBin -PathType Leaf)){$codexBin=[Environment]::GetEnvironmentVariable('RUNNER_MASTER_LEADER_CODEX_BIN','User')}
+   if(!$codexBin -or !(Test-Path -LiteralPath $codexBin -PathType Leaf)){
+    $cand=Get-ChildItem "$env:USERPROFILE\.codex\packages\standalone\releases\*\bin\codex.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+    if($cand){$codexBin=$cand.FullName}
+   }
+   if(!$codexBin -or !(Test-Path -LiteralPath $codexBin -PathType Leaf)){Write-State '规划模型未配置，执行与审核继续。请核对 RUNNER_MASTER_LEADER_CODEX_BIN。'}else{
+    $environment.RUNNER_MASTER_LEADER_CODEX_BIN=$codexBin
+    $children+=Start-ComponentProcess runner.exe master-planning-watch}
   }
   if($worker){$environment.SPECUS_TEAM_AUDITOR='1'}
   if($worker){$children+=Start-ComponentProcess runner.exe dispatch-watch}

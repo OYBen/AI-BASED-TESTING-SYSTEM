@@ -1,7 +1,7 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet('Inspect','Install','Enroll','CheckValidation','ValidateOnce','StageRotation','CompleteRotation')][string]$Action = 'Inspect',
+    [ValidateSet('Inspect','Install','Enroll','CheckValidation','ValidateOnce','StageRotation','CompleteRotation','RegisterManager')][string]$Action = 'Inspect',
     [string]$PackageZip,
     [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedPackageSha256,
     [string]$ReleaseCatalog,
@@ -409,18 +409,44 @@ function Invoke-ComponentValidation([string]$Origin,$Manifest) {
     } finally { $credential.Dispose() }
 }
 
-$manifest = Read-Payload $PSScriptRoot
-$packageHash = if ($PackageZip -or $Action -in 'Install','Enroll') { Confirm-OriginalPackage $manifest }
+$manifest = if ($Action -ne 'RegisterManager') { Read-Payload $PSScriptRoot } else { $null }
+$packageHash = if ($manifest -and ($PackageZip -or $Action -in 'Install','Enroll')) { Confirm-OriginalPackage $manifest }
 $installPath = $null
 $enrollment = $null
 $validation = $null
 $rotation = $null
+$managerTask = $null
 $origin = if ($Action -in 'Enroll','CheckValidation','ValidateOnce','StageRotation','CompleteRotation') { Get-CoordinatorOrigin }
 if ($Action -in 'Install','Enroll') {
     $installPath = Install-Release $manifest
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetFullPath($WorkRoot))
 }
 $bin = [IO.Path]::GetFullPath((Join-Path $InstallRoot 'bin'))
+if ($Action -eq 'RegisterManager') {
+    $launchFile = Join-Path $InstallRoot 'profile/launch.json'
+    $managerScript = Join-Path $bin 'Manage-Node.ps1'
+    if (!(Test-Path -LiteralPath $launchFile) -or !(Test-Path -LiteralPath $managerScript)) {
+        throw '节点尚未安装或登记，无法注册本机管理进程自启。'
+    }
+    $cfg = Get-Content -LiteralPath $launchFile -Raw | ConvertFrom-Json -AsHashtable
+    if ($CodexExecutable -and (Test-Path -LiteralPath $CodexExecutable -PathType Leaf)) {
+        $cfg.codexBin = [IO.Path]::GetFullPath($CodexExecutable)
+        $tmp = $launchFile + '.' + [guid]::NewGuid()
+        Write-NewState $tmp $cfg
+        [IO.File]::Move($tmp, $launchFile, $true)
+    }
+    $nodeShort = ($cfg.node -replace '[^A-Za-z0-9_-]','')
+    if ($nodeShort.Length -gt 24) { $nodeShort = $nodeShort.Substring(0, 24) }
+    $taskName = "SPECUS-ExecutionNode-Manager-$nodeShort"
+    $pwshExe = (Get-Process -Id $PID).Path
+    $taskAction = New-ScheduledTaskAction -Execute $pwshExe -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -File "{0}"' -f $managerScript) -WorkingDirectory $bin
+    $taskTrigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+    $taskPrincipal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+    $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName $taskName -Action $taskAction -Trigger $taskTrigger -Principal $taskPrincipal -Settings $taskSettings -Description "SPECUS MA-41 Execution Node Manager ($($cfg.node))" -Force | Out-Null
+    $managerTask = [pscustomobject]@{ TaskName = $taskName; User = "$env:USERDOMAIN\$env:USERNAME"; Script = $managerScript; RunLevel = 'Limited' }
+    Write-Host "已以当前登记账号注册本机管理进程登录自启：$taskName"
+}
 if ($Action -eq 'Enroll') {
     $enrollment = Register-ExecutionNode $origin $packageHash
     $configuration=Join-Path $InstallRoot 'profile/launch.json'
@@ -449,7 +475,8 @@ if($installPath){
     }
 }
 if ($Action -in 'Install','Enroll','CheckValidation','ValidateOnce') {
-    Write-Host "节点目录 $InstallRoot · 在登记和验证通过后打开两个 PowerShell 7 窗口，先监督后领取。"
+    Write-Host "节点目录 $InstallRoot · 推荐以当前登记账号启动本机托管进程 Manage-Node.ps1（或分别启动 Inspector 与 Runner）："
+    Write-Host ("& '"+(Join-Path $bin 'Manage-Node.ps1').Replace("'","''")+"'")
     foreach($name in 'Start-Inspector.ps1','Start-Runner.ps1'){
         Write-Host ("& '"+(Join-Path $bin $name).Replace("'","''")+"'")
     }
@@ -463,14 +490,16 @@ if ($Action -in 'StageRotation','CompleteRotation') {
 }
 [pscustomobject]@{
     Action = $Action
-    Version = $manifest.version
+    Version = if ($manifest) { $manifest.version } else { $null }
     Platform = 'Windows x64'
     PackageSha256 = $packageHash
-    Runner = ($manifest.files | Where-Object { $_.name -ceq 'runner.exe' })
-    Inspector = ($manifest.files | Where-Object { $_.name -ceq 'runner-inspector.exe' })
+    Runner = if ($manifest) { ($manifest.files | Where-Object { $_.name -ceq 'runner.exe' }) } else { $null }
+    Inspector = if ($manifest) { ($manifest.files | Where-Object { $_.name -ceq 'runner-inspector.exe' }) } else { $null }
     InstalledTo = $installPath
     InspectorStart = (Join-Path $bin 'Start-Inspector.ps1')
     RunnerStart = (Join-Path $bin 'Start-Runner.ps1')
+    ManagerStart = (Join-Path $bin 'Manage-Node.ps1')
+    ManagerTask = $managerTask
     WorkDirectory = if ($installPath) { [IO.Path]::GetFullPath($WorkRoot) }
     Enrollment = $enrollment
     ValidationRound = $validation

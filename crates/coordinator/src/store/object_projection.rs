@@ -201,8 +201,14 @@ pub(crate) fn project_task_summary(
     };
 
     // Detect highest-priority single action badge (M4 A: at most 1 badge).
-    let has_browser_assist: bool = db
-        .query_row(
+    let terminal = matches!(
+        effective_status.as_str(),
+        "completed" | "cancelled" | "closed"
+    );
+    let has_running_browser_assist: bool = if terminal {
+        false
+    } else {
+        db.query_row(
             &format!(
                 "SELECT EXISTS(SELECT 1 FROM ({}) b WHERE b.parent_id = ?1 AND b.lease_expires_at > ?2)",
                 include_str!("browser_pending.sql")
@@ -210,10 +216,39 @@ pub(crate) fn project_task_summary(
             params![task_id, now],
             |r| r.get(0),
         )
-        .unwrap_or(false);
+        .unwrap_or(false)
+    };
 
-    let has_open_clarification: bool = db
-        .query_row(
+    let has_submitted_login_block: bool = if terminal {
+        false
+    } else {
+        db.query_row(
+            "SELECT CASE
+                WHEN e.status = 'submitted'
+                 AND e.outcome = 'inconclusive'
+                 AND json_extract(e.checkpoint, '$.execution_kind') = 'browser_exploration'
+                 AND json_extract(e.checkpoint, '$.browser_observation') = 'login_required'
+                THEN 1 ELSE 0 END
+             FROM master_case_activity_workers a
+             JOIN master_planning_work w ON w.id = a.work_id
+             JOIN attempts e ON e.task_id = a.task_id
+             WHERE w.task_id = ?1
+               AND w.id = (SELECT MAX(id) FROM master_planning_work WHERE task_id = ?1 AND state = 'ready')
+             ORDER BY e.id DESC
+             LIMIT 1",
+            [task_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .unwrap_or(None)
+            == Some(1)
+    };
+    let has_browser_assist = has_running_browser_assist || has_submitted_login_block;
+
+    let has_open_clarification: bool = if terminal {
+        false
+    } else {
+        db.query_row(
             "SELECT EXISTS(SELECT 1 FROM leader_plans l
              WHERE l.task_id = ?1
                AND l.version = (SELECT MAX(version) FROM leader_plans WHERE task_id = ?1)
@@ -223,9 +258,12 @@ pub(crate) fn project_task_summary(
             [task_id],
             |r| r.get(0),
         )
-        .unwrap_or(false);
+        .unwrap_or(false)
+    };
 
-    if effective_status == "in_progress" && (has_browser_assist || has_open_clarification) {
+    if matches!(effective_status.as_str(), "in_progress" | "pending_dispatch")
+        && (has_browser_assist || has_open_clarification)
+    {
         effective_status = "waiting".to_owned();
     }
 
@@ -238,6 +276,44 @@ pub(crate) fn project_task_summary(
     } else {
         None
     };
+
+    let observation_reason: Option<String> = db
+        .query_row(
+            "SELECT json_extract(a.checkpoint, '$.browser_observation')
+             FROM attempts a
+             WHERE a.task_id = ?1
+               AND json_extract(a.checkpoint, '$.browser_observation') IS NOT NULL
+             ORDER BY a.id DESC
+             LIMIT 1",
+            [task_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None);
+
+    let parent_task: Option<Value> = db
+        .query_row(
+            "SELECT ec.parent_task_id, p.task_display_code, p.effective_status
+             FROM task_lifecycle_exclusive_children ec
+             LEFT JOIN task_effective_projection p ON p.task_id = ec.parent_task_id
+             WHERE ec.child_task_id = ?1
+             LIMIT 1",
+            [task_id],
+            |r| {
+                let pid: i64 = r.get(0)?;
+                let code: Option<String> = r.get(1)?;
+                let status: Option<String> = r.get(2)?;
+                let status = status.unwrap_or_else(|| "in_progress".to_owned());
+                Ok(json!({
+                    "id": pid,
+                    "display_code": code.unwrap_or_else(|| display_code("task", pid)),
+                    "effective_status": status,
+                    "effective_status_label": effective_status_label(&status),
+                }))
+            },
+        )
+        .optional()
+        .unwrap_or(None);
 
     let owner = if let Some(runner) = owner_runner_id.filter(|s| !s.trim().is_empty()) {
         json!({"state": "assigned", "label": runner, "runner_id": runner})
@@ -267,6 +343,8 @@ pub(crate) fn project_task_summary(
         "public_id": public_id,
         "display_code": display_code_val.unwrap_or_else(|| display_code("task", task_id)),
         "origin_case": origin_case,
+        "parent_task": parent_task,
+        "observation_reason": observation_reason,
         "title": title,
         "summary": summary,
         "effective_status": effective_status,
@@ -275,6 +353,53 @@ pub(crate) fn project_task_summary(
         "quality_verdict": quality_verdict,
         "owner": owner,
     }))
+}
+
+/// Project child execution subtasks attached to a parent task (`M2` consolidation).
+pub(crate) fn project_task_subtasks(
+    db: &Connection,
+    parent_task_id: i64,
+    now: i64,
+) -> Result<Vec<Value>, Error> {
+    let mut stmt = db.prepare(
+        "SELECT t.id, t.objective, t.role_id, t.status, t.outcome, t.created_at
+         FROM task_lifecycle_exclusive_children ec
+         JOIN tasks t ON t.id = ec.child_task_id
+         WHERE ec.parent_task_id = ?1
+         ORDER BY t.created_at DESC, t.id DESC",
+    )?;
+    let rows = stmt
+        .query_map([parent_task_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (child_id, objective, role_id, status, outcome, created_at) in rows {
+        let proj = project_task_summary(db, child_id, &objective, None, now)?;
+        out.push(json!({
+            "id": child_id,
+            "display_code": proj["display_code"],
+            "public_id": proj["public_id"],
+            "title": proj["title"],
+            "role_id": role_id,
+            "status": status,
+            "outcome": outcome,
+            "effective_status": proj["effective_status"],
+            "effective_status_label": proj["effective_status_label"],
+            "quality_verdict": proj["quality_verdict"],
+            "observation_reason": proj["observation_reason"],
+            "action_badge": proj["action_badge"],
+            "created_at": created_at,
+        }));
+    }
+    Ok(out)
 }
 
 /// Build the unified origin-intake & pre-task conversation timeline for `#task` (M1-a + MA-29).
@@ -418,7 +543,7 @@ mod tests {
             .db
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 120);
+        assert_eq!(version, 121);
 
         store
             .db
@@ -645,5 +770,127 @@ mod tests {
             .unwrap();
         assert_eq!(all["total_count"], 2);
         assert_eq!(all["items"][0]["main_task"]["display_code"], "TSK-0030");
+    }
+
+    #[test]
+    fn submitted_child_tasks_and_archived_reviews_converge_to_completed() {
+        let (_tmp, store) = open_store();
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO workspaces(id,organization_id) VALUES('ws1','org1');
+                 INSERT INTO workspace_principals(id,kind) VALUES('u1','person');
+                 INSERT INTO workspace_projects(workspace_id,id,display_name) VALUES('ws1','p1','项目一');
+                 INSERT INTO workspace_permissions(principal_id,workspace_id,project_id,object_kind,object_id,action,granted_at)
+                 VALUES('u1','ws1','p1','task','*','task.read',1);
+                 INSERT INTO tasks(id,project_id,source,external_id,objective,status,outcome,created_at,role_id)
+                 VALUES(19,'p1','master','ext-19','主任务探索','submitted','inconclusive',100,'test-leader'),
+                       (23,'p1','master','ext-23','浏览器子任务','submitted','inconclusive',110,'test-worker'),
+                       (6,'p1','manual','ext-6','已归档单任务','submitted','passed',90,'test-worker'),
+                       (7,'p1','manual','ext-7','独立审核任务','submitted','passed',91,'test-auditor'),
+                       (40,'p1','manual','ext-40','待审核任务','submitted','passed',95,'test-worker'),
+                       (41,'p1','manual','ext-41','待审核执行','received',NULL,96,'test-auditor');
+                 INSERT INTO task_scopes(task_id,workspace_id,delivery_project_id,origin_workspace_id,origin_delivery_project_id,scope_version)
+                 VALUES(19,'ws1','p1','ws1','p1',1),(23,'ws1','p1','ws1','p1',1),
+                       (6,'ws1','p1','ws1','p1',1),(7,'ws1','p1','ws1','p1',1),
+                       (40,'ws1','p1','ws1','p1',1),(41,'ws1','p1','ws1','p1',1);
+                 INSERT INTO task_lifecycle_exclusive_children(child_task_id,parent_task_id,registered_at)
+                 VALUES(23,19,110);
+                 INSERT INTO attempts(id,task_id,runner_id,generation,lease_expires_at,status,checkpoint,outcome,role_id)
+                 VALUES(1,23,'runner-1',1,200,'submitted','{\"execution_kind\":\"browser_exploration\",\"browser_observation\":\"read_only_partial\"}','inconclusive','test-worker'),
+                       (2,6,'runner-1',1,200,'submitted','{}','passed','test-worker'),
+                       (3,7,'runner-1',1,200,'submitted','{}','passed','test-auditor'),
+                       (4,40,'runner-1',1,200,'submitted','{}','passed','test-worker');
+                 INSERT INTO reviews(id,project_id,source_task_id,source_attempt_id,source_evidence,source_outcome,source_workspace_id,auditor_task_id,auditor_attempt_id,status,created_at)
+                 VALUES(1,'p1',6,2,'[]','passed','ws1',7,3,'archived',92),
+                       (2,'p1',40,4,'[]','passed','ws1',41,NULL,'review_pending',97);",
+            )
+            .unwrap();
+
+        let child = project_task_summary(&store.db, 23, "浏览器子任务", None, 300).unwrap();
+        assert_eq!(child["effective_status"], "completed");
+        assert_eq!(child["quality_verdict"], "unverified");
+        assert_eq!(child["observation_reason"], "read_only_partial");
+        assert_eq!(child["parent_task"]["display_code"], "TSK-0019");
+        assert_eq!(child["parent_task"]["effective_status"], "completed");
+
+        let archived = project_task_summary(&store.db, 6, "已归档单任务", None, 300).unwrap();
+        assert_eq!(archived["effective_status"], "completed");
+        assert_eq!(archived["quality_verdict"], "passed");
+
+        let pending_review = project_task_summary(&store.db, 40, "待审核任务", None, 300).unwrap();
+        assert_eq!(pending_review["effective_status"], "in_progress");
+
+        let subtasks = project_task_subtasks(&store.db, 19, 300).unwrap();
+        assert_eq!(subtasks.len(), 1);
+        assert_eq!(subtasks[0]["display_code"], "TSK-0023");
+        assert_eq!(subtasks[0]["observation_reason"], "read_only_partial");
+
+        // Top-level overview without search hides exclusive child #23
+        let list = store
+            .workspace_overview("u1", 0, 300, Some("ws1"), None, true, false, None, Some((false, None)), 20)
+            .unwrap();
+        let ids: Vec<i64> = list["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_i64().unwrap())
+            .collect();
+        assert!(ids.contains(&19));
+        assert!(!ids.contains(&23));
+
+        // Explicit search for TSK-0023 still locates the child task
+        let found = store
+            .workspace_overview("u1", 0, 300, Some("ws1"), None, true, false, Some("TSK-0023"), Some((false, None)), 20)
+            .unwrap();
+        assert_eq!(found["total_count"], 1);
+        assert_eq!(found["tasks"][0]["id"], 23);
+    }
+
+    #[test]
+    fn submitted_login_required_child_marks_active_parent_waiting_for_assist() {
+        let (_tmp, store) = open_store();
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO workspaces(id,organization_id) VALUES('ws1','org1');
+                 INSERT INTO workspace_projects(workspace_id,id,display_name) VALUES('ws1','p1','项目一');
+                 INSERT INTO tasks(id,project_id,source,external_id,objective,status,outcome,created_at,role_id)
+                 VALUES(21,'p1','master','ext-21','探索工作台','received',NULL,100,'test-leader'),
+                       (29,'p1','master','ext-29','浏览器子任务','submitted','inconclusive',110,'test-worker');
+                 INSERT INTO task_scopes(task_id,workspace_id,delivery_project_id,origin_workspace_id,origin_delivery_project_id,scope_version)
+                 VALUES(21,'ws1','p1','ws1','p1',1),(29,'ws1','p1','ws1','p1',1);
+                 INSERT INTO master_intakes(intake_key,app_id,corp_id,conversation_id,source_message,sender_staff_id,principal_id,workspace_id,project_id,source_instance,fingerprint,objective,mode,state,received_at,updated_at)
+                 VALUES('ik-21','app','corp','chat','m21','s1','u1','ws1','p1','dingtalk','fp-21','探索工作台','master','completed',100,100);
+                 INSERT INTO master_items(intake_key,ordinal,item_ref) VALUES('ik-21',0,'i0');
+                 INSERT INTO master_cases(id,intake_key,item_ordinal,item_ref,item_digest,title,created_at,version)
+                 VALUES(12,'ik-21',0,'i0','d-case','探索工作台',100,1);
+                 INSERT INTO master_attribution_versions(intake_key,ordinal,version,proposal,digest,expires_at,proposed_by,proposed_at)
+                 VALUES('ik-21',0,1,'{}','d-attr',999999,'u1',100);
+                 INSERT INTO master_planning_work(id,intake_key,ordinal,attribution_version,task_id,scope_version,manifest,digest,created_by,created_at,state)
+                 VALUES(14,'ik-21',0,1,21,1,'{}','d-21','u1',101,'ready');
+                 INSERT INTO master_case_activity_workers(case_id,activity_id,work_id,task_id,proposal_digest)
+                 VALUES(12,'act-1',14,29,'p-21');
+                 INSERT INTO task_lifecycle_exclusive_children(child_task_id,parent_task_id,registered_at)
+                 VALUES(29,21,110);
+                 INSERT INTO attempts(id,task_id,runner_id,generation,lease_expires_at,status,checkpoint,outcome,role_id)
+                 VALUES(11,29,'runner-1',1,150,'submitted','{\"execution_kind\":\"browser_exploration\",\"browser_observation\":\"login_required\"}','inconclusive','test-worker');",
+            )
+            .unwrap();
+
+        let parent = project_task_summary(&store.db, 21, "探索工作台", None, 300).unwrap();
+        assert_eq!(parent["effective_status"], "waiting");
+        assert_eq!(parent["effective_status_label"], "等待中");
+        assert_eq!(parent["action_badge"]["code"], "awaiting_assist");
+        assert_eq!(parent["action_badge"]["label"], "待登录协助");
+
+        // Once parent completes, stale login_required badge must disappear
+        store
+            .db
+            .execute("UPDATE tasks SET status='submitted', outcome='passed' WHERE id=21", [])
+            .unwrap();
+        let done = project_task_summary(&store.db, 21, "探索工作台", None, 310).unwrap();
+        assert_eq!(done["effective_status"], "completed");
+        assert!(done["action_badge"].is_null());
     }
 }
