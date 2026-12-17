@@ -9,6 +9,7 @@ W4-05: Pre-release Schema Immutability & Backup Upgrade Smoke Gate.
 param(
     [Parameter(Mandatory)][string]$RepoRoot,
     [string]$BackupDatabase,
+    [string]$BackupFence,
     [string]$CandidateExecutable,
     [int]$ExpectedSchema = 124,
     [int]$SmokePort = 18796,
@@ -45,13 +46,24 @@ if (-not [string]::IsNullOrWhiteSpace($BackupDatabase) -and -not [string]::IsNul
     New-Item -ItemType Directory -Path $evDir -Force | Out-Null
     $testDb = Join-Path $tmp 'upgrade.sqlite'
     Copy-Item -LiteralPath $BackupDatabase -Destination $testDb -Force
+    $fenceSrc = if (-not [string]::IsNullOrWhiteSpace($BackupFence)) {
+        $BackupFence
+    } else {
+        $sibling = Join-Path (Split-Path $BackupDatabase -Parent) 'fence.sqlite'
+        if (Test-Path -LiteralPath $sibling -PathType Leaf) { $sibling } else { '' }
+    }
+    $testFence = Join-Path $tmp 'upgrade.conversation-fence.sqlite'
+    if ($fenceSrc -and (Test-Path -LiteralPath $fenceSrc -PathType Leaf)) {
+        Copy-Item -LiteralPath $fenceSrc -Destination $testFence -Force
+    }
 
     $prevEnv = @{}
     $overrides = @{
         COORDINATOR_ADDR = "127.0.0.1:$SmokePort"
         COORDINATOR_DB = $testDb
+        COORDINATOR_CONVERSATION_FENCE_PATH = $testFence
         COORDINATOR_EVIDENCE_DIR = $evDir
-        COORDINATOR_INITIALIZE_CONVERSATION_FENCE = '1'
+        COORDINATOR_INITIALIZE_CONVERSATION_FENCE = if ($fenceSrc) { '0' } else { '1' }
         COORDINATOR_INTAKE_TOKEN = 'mig-gate-intake-0123456789abcdef0123456789'
         COORDINATOR_RUNNER_TOKEN = 'mig-gate-runner-0123456789abcdef0123456789'
         COORDINATOR_WORKSPACE_AUTH_ADMIN_TOKEN = 'mig-gate-wsadmin-0123456789abcdef0123456789'
