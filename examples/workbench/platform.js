@@ -8111,34 +8111,41 @@
     const unifiedPending=proj.action_badge?.label||controlPending;
     const parentLinkHtml=proj.parent_task?rowLink(proj.parent_task.id,proj.parent_task.display_code+"（"+proj.parent_task.effective_status_label+"）"):"";
     const assistsList=directDetail.runtime_assists||[];
-    const assistStateLabels={pending:"待协助",in_progress:"办理中",verifying:"验证中",interrupted:"协作已中断·待恢复",resolved:"已提供凭据·待接续",resumed:"已验证并接续",closed:"已关闭"};
-    const assistModeLabels={existing_identity:"已有测试身份",temporary_credential:"临时凭据",manual_takeover:"本机我来登录",provide_material:"已补齐材料",provide_decision:"已提交澄清",skip:"已裁决跳过",skipped:"已裁决跳过"};
-    const assistPanel=(assistsList.length || ["awaiting_assist","awaiting_material"].includes(proj.action_badge?.code)) ? panel("运行时协作与恢复",
-      (assistsList.length ? listing(["状态","目标站点","方式/身份","说明","操作"],assistsList.map(a=>{
+    const assistStateLabels={pending:"待处理",in_progress:"待本机登录",verifying:"验证中",interrupted:"协作中断·待恢复",resolved:"已提交·待继续",resumed:"已继续执行",closed:"已关闭"};
+    const assistModeLabels={existing_identity:"已选账号",temporary_credential:"临时账号",manual_takeover:"本机手动登录",provide_material:"已补齐材料",provide_decision:"已提交澄清",skip:"已跳过",skipped:"已跳过"};
+    const assistPanel=(assistsList.length || ["awaiting_assist","awaiting_material"].includes(proj.action_badge?.code)) ? panel("登录协助与任务恢复",
+      (assistsList.length ? listing(["状态","续跑状态","目标站点","方式/账号","说明","操作"],assistsList.map(a=>{
         const open=!["closed","resumed"].includes(a.state);
         const payload=v=>esc(JSON.stringify({id:a.id,version:a.version,task_id:task.id,workspace_id:task.workspace_id,project_id:task.project_id,target_origin:a.target_origin,mode:v}));
         const ops=open ? '<div class="cluster">'+
           (a.kind==="login" ? (
-            '<button type="button" class="btn btn-sm btn-primary" data-action="platform_assist_resolve" data-value="'+payload("existing_identity")+'">选已有身份</button>'+
-            '<button type="button" class="btn btn-sm btn-outline-primary" data-action="platform_assist_resolve" data-value="'+payload("temporary_credential")+'">临时凭据</button>'+
-            '<button type="button" class="btn btn-sm btn-outline-secondary" data-action="platform_assist_resolve" data-value="'+payload("manual_takeover")+'">本机我来登录</button>'
+            '<button type="button" class="btn btn-sm btn-primary" data-action="platform_assist_resolve" data-value="'+payload("account_unified")+'">提供账号并继续</button>'+
+            '<button type="button" class="btn btn-sm btn-outline-primary" data-action="platform_assist_resolve" data-value="'+payload("manual_takeover")+'">本机手动登录</button>'
           ) : (
-            '<button type="button" class="btn btn-sm btn-primary" data-action="platform_assist_resolve" data-value="'+payload(a.kind==="material"?"provide_material":"provide_decision")+'">补充并恢复</button>'
+            '<button type="button" class="btn btn-sm btn-primary" data-action="platform_assist_resolve" data-value="'+payload(a.kind==="material"?"provide_material":"provide_decision")+'">补充并继续</button>'
           ))+
-          '<button type="button" class="btn btn-sm btn-outline-warning" data-action="platform_assist_resolve" data-value="'+payload("skip")+'">跳过收口</button>'+
+          '<button type="button" class="btn btn-sm btn-outline-secondary" data-action="platform_assist_resolve" data-value="'+payload("skip")+'">跳过此项</button>'+
         '</div>' : '<span class="text-secondary small">已完成</span>';
         const badgeCls=a.state==="interrupted"?"bg-danger-lt":(open?"bg-warning-lt":"bg-success-lt");
+        const wakeupBadge=a.state==="resumed"
+          ? '<span class="badge bg-success-lt">已继续执行</span>'
+          : (a.resumed_work_generation
+              ? '<span class="badge bg-success-lt">已唤醒第 '+esc(String(a.resumed_work_generation))+' 代续跑</span>'
+              : (a.state==="closed"
+                  ? '<span class="badge bg-secondary-lt">已结束</span>'
+                  : '<span class="badge bg-warning-lt">尚未唤醒续跑</span>'));
         return [
           '<span class="badge '+badgeCls+'">'+esc(assistStateLabels[a.state]||a.state)+'</span>',
+          wakeupBadge,
           esc(a.target_origin||a.target_url||"—"),
-          esc((assistModeLabels[a.resolution_mode]||"待选择")+(a.identity_alias?" · "+a.identity_alias+" ("+a.identity_username_masked+")":"")),
+          esc((assistModeLabels[a.resolution_mode]||"待选择")+(a.identity_alias?" · "+a.identity_alias+(a.identity_username_masked?" ("+a.identity_username_masked+")":""):"")),
           esc(a.verification_summary||a.closed_reason||a.affected_summary||"—"),
           ops
         ];
       }),"暂无协助记录") :
-      '<p class="mb-2">当前任务因目标系统需要登录或外部协助而暂停。可在此选择空间/项目测试身份、临时提供凭据、本机接管登录或跳过收口（密码绝不进入模型或聊天）。</p>'+
-      '<div class="cluster"><button type="button" class="btn btn-sm btn-primary" data-action="platform_assist_open" data-value="'+esc(JSON.stringify({task_id:task.id,workspace_id:task.workspace_id}))+'">发起协助恢复办理</button>'+
-      btn("管理测试身份库","platform_test_identities","")+'</div>')
+      '<p class="mb-2">当前任务访问目标页面时需要登录。点击下方按钮即可直接提供账号或选择本机手动登录以继续执行（密码经本机加密保管，绝不进入模型或聊天）。</p>'+
+      '<div class="cluster"><button type="button" class="btn btn-sm btn-primary" data-action="platform_assist_open" data-value="'+esc(JSON.stringify({task_id:task.id,workspace_id:task.workspace_id}))+'">立即处理登录协助</button>'+
+      '<button type="button" class="btn btn-sm btn-outline-secondary" data-action="platform_test_identities" data-value="">高级：管理测试账号库</button></div>')
     ) : "";
     const subtasksList=directDetail.subtasks||[];
     const subtasksPanel=subtasksList.length?panel("子任务与执行活动（"+subtasksList.length+"）",
@@ -10543,76 +10550,95 @@
       }
       case "assist_open": {
         const p=JSON.parse(value);
-        await request("/v1/workbench/runtime-assists",{
+        notice("正在创建登录协助记录，请稍候…");
+        const created=await request("/v1/workbench/runtime-assists",{
           task_id:p.task_id,activity_id:"browser_exploration",kind:"login",
           target_url:location.origin+"/workbench?workspace="+encodeURIComponent(p.workspace_id||workspaceId||"")+"#tasks",
           affected_summary:"需登录测试环境后继续执行剩余检查"
         });
-        notice("已登记运行时登录协助请求。");
+        notice(created.merged?"已定位现有登录协助记录，请直接选择恢复方式。":"已就绪，请在下方选择「提供账号并继续」或「本机手动登录」。");
         await runAction("refresh",String(p.task_id));
         return;
       }
       case "assist_resolve": {
         const p=JSON.parse(value);
         if(p.mode==="manual_takeover"){
-          await request("/v1/workbench/runtime-assists/"+encodeURIComponent(p.id)+"/resolve",{
-            expected_version:p.version,mode:"manual_takeover"
+          platformDialog(
+            "本机手动登录",
+            "<p>提交后将立即唤醒当前在线执行机，并在本机打开受控浏览器窗口等待您完成登录（密码绝不经由模型或聊天记录）。</p>",
+            "",
+            "确认并唤醒执行机",
+            async ()=>{
+              const out=await request("/v1/workbench/runtime-assists/"+encodeURIComponent(p.id)+"/resolve",{
+                expected_version:p.version,mode:"manual_takeover"
+              });
+              const msg=out.wakeup_triggered
+                ? ("已切换为本机手动登录，并已唤醒第 "+out.resumed_work_generation+" 代规划续跑，请留意本机打开的浏览器窗口。")
+                : "已切换为本机手动登录（任务当前为暂停或无可唤醒规划，恢复任务后将自动接续）。";
+              notice(msg);
+              await runAction("refresh",String(p.task_id));
+            }
+          );
+          return;
+        }
+        if(p.mode==="account_unified"){
+          const ws=p.workspace_id||workspaceId;
+          let eligible=[];
+          try{
+            const data=await request("/v1/workbench/workspaces/"+encodeURIComponent(ws)+"/test-identities");
+            eligible=(data.items||[]).filter(it=>it.status==="active"&&(it.allowed_origins||[]).includes(p.target_origin));
+          }catch(_){}
+          const existingBlock=eligible.length
+            ? '<div class="mb-3"><label class="form-label">选择已保存账号（可选，留空则使用下方新输入账号）</label>'+
+              '<select class="form-select" name="identity_id"><option value="">— 输入新账号密码 —</option>'+
+              eligible.map(it=>'<option value="'+esc(it.id)+'">'+esc(it.alias+" ("+it.username_masked+")")+'</option>').join("")+
+              '</select></div>'
+            : "";
+          const body=existingBlock+
+            '<div class="mb-2"><label class="form-label">登录账号</label><input class="form-control" name="username" autocomplete="off" placeholder="输入测试账号"></div>'+
+            '<div class="mb-2"><label class="form-label">登录密码</label><input class="form-control" type="password" name="password" autocomplete="new-password" placeholder="输入登录密码（本机 DPAPI 加密，不进模型）"></div>'+
+            '<div class="form-check mb-2"><input class="form-check-input" type="checkbox" name="save_for_reuse" value="1" id="ra-save-reuse" checked><label class="form-check-label" for="ra-save-reuse">顺便保存该账号供后续复用（自动命名，无需填别名）</label></div>';
+          platformDialog("提供账号并继续任务","<p class='text-secondary small mb-2'>目标站点："+esc(p.target_origin||"—")+"。提交后将立即唤醒执行机继续执行任务。</p>",body,"提交并恢复任务",async form=>{
+            const iid=(form.get("identity_id")||"").toString().trim();
+            let out;
+            if(iid){
+              out=await request("/v1/workbench/runtime-assists/"+encodeURIComponent(p.id)+"/resolve",{
+                expected_version:p.version,mode:"existing_identity",identity_id:iid
+              });
+            }else{
+              const u=(form.get("username")||"").toString().trim();
+              const pw=(form.get("password")||"").toString();
+              if(!u||!pw){notice("请选择已有账号，或填写登录账号与密码。");return;}
+              out=await request("/v1/workbench/runtime-assists/"+encodeURIComponent(p.id)+"/resolve",{
+                expected_version:p.version,mode:"temporary_credential",
+                username:u,password:pw,save_for_reuse:form.get("save_for_reuse")==="1"
+              });
+            }
+            const msg=out.wakeup_triggered
+              ? ("已提交账号并唤醒第 "+out.resumed_work_generation+" 代规划续跑，任务已恢复执行。")
+              : "已提交账号（任务当前为暂停或无可唤醒规划，恢复任务后将自动接续）。";
+            notice(msg);
+            await runAction("refresh",String(p.task_id));
           });
-          notice("已切换为本机人工接管登录，下一次执行将打开隔离 Chrome 窗口由您完成登录。");
-          await runAction("refresh",String(p.task_id));
           return;
         }
         if(p.mode==="provide_material"||p.mode==="provide_decision"){
-          const title=p.mode==="provide_material"?"补齐缺失材料并恢复":"提交澄清答复并恢复";
-          platformDialog(title,"<p>提交后将自动唤醒规划节点以新代次接续执行。</p>",noteInput("补充内容或澄清结论"),"提交并恢复",async form=>{
-            await request("/v1/workbench/runtime-assists/"+encodeURIComponent(p.id)+"/resolve",{
+          const title=p.mode==="provide_material"?"补齐缺失材料并继续":"提交澄清答复并继续";
+          platformDialog(title,"<p>提交后将自动唤醒规划节点以新代次接续执行。</p>",noteInput("补充内容或澄清结论"),"提交并恢复任务",async form=>{
+            const out=await request("/v1/workbench/runtime-assists/"+encodeURIComponent(p.id)+"/resolve",{
               expected_version:p.version,mode:p.mode,note:form.get("note")
             });
-            notice("已提交协助内容并触发续跑衔接。");
+            notice(out.wakeup_triggered?("已提交并唤醒第 "+out.resumed_work_generation+" 代规划续跑。"):"已提交协助内容。");
             await runAction("refresh",String(p.task_id));
           });
           return;
         }
         if(p.mode==="skip"){
-          platformDialog("跳过需登录检查","<p>跳过后将保留未覆盖说明，绝不计为通过。</p>",noteInput("跳过说明"),"确认跳过",async form=>{
-            await request("/v1/workbench/runtime-assists/"+encodeURIComponent(p.id)+"/resolve",{
+          platformDialog("跳过需登录项","<p>跳过后将保留未覆盖说明并唤醒规划节点基于已有证据结案，绝不计为通过。</p>",noteInput("跳过说明"),"确认跳过并收口",async form=>{
+            const out=await request("/v1/workbench/runtime-assists/"+encodeURIComponent(p.id)+"/resolve",{
               expected_version:p.version,mode:"skip",note:form.get("note")
             });
-            notice("已记录范围裁决并关闭该登录协助。");
-            await runAction("refresh",String(p.task_id));
-          });
-          return;
-        }
-        if(p.mode==="temporary_credential"){
-          const body='<p class="text-secondary small">临时凭据经 DPAPI 加密保管，仅限本次任务使用，登录复核完成或任务结束后立即销毁，绝不进入模型或聊天记录。</p>'+
-            '<div class="mb-2"><label class="form-label">临时账号</label><input class="form-control" name="username" required autocomplete="off"></div>'+
-            '<div class="mb-2"><label class="form-label">临时密码</label><input class="form-control" type="password" name="password" required autocomplete="new-password"></div>';
-          platformDialog("提供临时登录凭据","",body,"提交并等待接续",async form=>{
-            await request("/v1/workbench/runtime-assists/"+encodeURIComponent(p.id)+"/resolve",{
-              expected_version:p.version,mode:"temporary_credential",
-              username:form.get("username"),password:form.get("password")
-            });
-            notice("已提交临时凭据，等待执行机自动代填并复核。");
-            await runAction("refresh",String(p.task_id));
-          });
-          return;
-        }
-        if(p.mode==="existing_identity"){
-          const ws=p.workspace_id||workspaceId;
-          const data=await request("/v1/workbench/workspaces/"+encodeURIComponent(ws)+"/test-identities");
-          const eligible=(data.items||[]).filter(it=>it.status==="active"&&(it.allowed_origins||[]).includes(p.target_origin));
-          if(!eligible.length){
-            notice("当前空间暂无匹配站点 "+p.target_origin+" 的启用测试身份，请先新增测试身份或改用临时凭据。");
-            await runAction("test_identities","");
-            return;
-          }
-          const sel='<div class="mb-2"><label class="form-label">选择已登记测试身份</label><select class="form-select" name="identity_id">'+
-            eligible.map(it=>'<option value="'+esc(it.id)+'">'+esc(it.alias+" · "+it.business_role+" ("+it.username_masked+")")+'</option>').join("")+'</select></div>';
-          platformDialog("选择已有测试身份","",sel,"确认并自动代填",async form=>{
-            await request("/v1/workbench/runtime-assists/"+encodeURIComponent(p.id)+"/resolve",{
-              expected_version:p.version,mode:"existing_identity",identity_id:form.get("identity_id")
-            });
-            notice("已选定测试身份，等待执行机自动代填并复核。");
+            notice(out.wakeup_triggered?("已跳过此项并唤醒第 "+out.resumed_work_generation+" 代规划收口。"):"已记录跳过说明并关闭该协助项。");
             await runAction("refresh",String(p.task_id));
           });
           return;

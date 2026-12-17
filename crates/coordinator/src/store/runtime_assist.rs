@@ -237,6 +237,10 @@ pub struct ResolveAssistInput {
     pub note: Option<String>,
     #[serde(default)]
     pub affinity_node_id: Option<String>,
+    #[serde(default)]
+    pub save_for_reuse: bool,
+    #[serde(default)]
+    pub alias: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -966,15 +970,15 @@ impl Store {
         now: i64,
     ) -> Result<Value, Error> {
         let tx = self.db.transaction()?;
-        let row: Option<(String, Option<String>, i64, String, String, i64, Option<String>, Option<i64>, Option<String>)> = tx
+        let row: Option<(String, Option<String>, i64, String, String, String, i64, Option<String>, Option<i64>, Option<String>)> = tx
             .query_row(
-                "SELECT workspace_id, project_id, task_id, target_origin, state, version, temporary_secret_ref, source_attempt_id, affinity_node_id
+                "SELECT workspace_id, project_id, task_id, target_origin, target_url, state, version, temporary_secret_ref, source_attempt_id, affinity_node_id
                  FROM runtime_assist_requests WHERE id = ?1",
                 [assist_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
             )
             .optional()?;
-        let Some((workspace_id, _project_id, task_id, target_origin, cur_state, cur_ver, old_temp_ref, source_attempt_id, cur_affinity)) = row else {
+        let Some((workspace_id, project_id, task_id, target_origin, target_url, cur_state, cur_ver, old_temp_ref, source_attempt_id, cur_affinity)) = row else {
             return Err(Error::NotFound);
         };
         if cur_state == "closed" {
@@ -1034,7 +1038,70 @@ impl Store {
                     let p = input.password.as_deref().unwrap_or("");
                     let sref = seal_credential_payload(&tx, u, p, now)?;
                     next_affinity = None;
-                    ("resolved", None, Some(sref), None, None)
+                    if input.save_for_reuse {
+                        // RA-UX-05: Lightweight inline save — auto-generate alias & bind to project without heavy form
+                        let host = reqwest::Url::parse(&target_origin)
+                            .ok()
+                            .and_then(|url| url.host_str().map(str::to_owned))
+                            .unwrap_or_else(|| "site".to_owned());
+                        let masked = mask_username(u);
+                        let base_alias = input
+                            .alias
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("{host}-{masked}"));
+                        let mut final_alias = base_alias.clone();
+                        for suffix in 2..=99 {
+                            let exists: bool = tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM workspace_test_identities WHERE workspace_id=?1 AND alias=?2)",
+                                params![workspace_id, final_alias],
+                                |r| r.get(0),
+                            )?;
+                            if !exists {
+                                break;
+                            }
+                            final_alias = format!("{base_alias}-{suffix}");
+                        }
+                        let new_iid = new_uuid_v4()?;
+                        let origins_json = json!([target_origin]).to_string();
+                        tx.execute(
+                            "INSERT INTO workspace_test_identities(
+                                id, workspace_id, alias, target_system, environment, login_url, allowed_origins,
+                                business_role, auth_method, username_masked, secret_ref, usage_notes,
+                                status, verification_state, version, created_by, created_at, updated_at
+                             ) VALUES(?1,?2,?3,?4,'default',?5,?6,'tester','password',?7,?8,'由恢复弹窗快捷保存','active','unverified',1,?9,?10,?10)",
+                            params![
+                                new_iid,
+                                workspace_id,
+                                final_alias,
+                                host,
+                                target_url,
+                                origins_json,
+                                masked,
+                                sref,
+                                actor,
+                                now
+                            ],
+                        )?;
+                        if let Some(pid) = project_id.as_deref() {
+                            let has_default: bool = tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM project_test_identity_bindings WHERE workspace_id=?1 AND project_id=?2 AND is_default=1)",
+                                params![workspace_id, pid],
+                                |r| r.get(0),
+                            )?;
+                            let _ = tx.execute(
+                                "INSERT OR IGNORE INTO project_test_identity_bindings(
+                                    workspace_id, project_id, identity_id, environment, business_role, is_default, bound_by, bound_at
+                                 ) VALUES(?1,?2,?3,'default','tester',?4,?5,?6)",
+                                params![workspace_id, pid, new_iid, i64::from(!has_default), actor, now],
+                            );
+                        }
+                        ("resolved", Some(new_iid), None, None, Some(format!("已保存并选用账号 {final_alias}")))
+                    } else {
+                        ("resolved", None, Some(sref), None, None)
+                    }
                 }
                 "manual_takeover" => {
                     if let Some(node) = input.affinity_node_id.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1077,10 +1144,16 @@ impl Store {
                 _ => return Err(Error::BadRequest("unsupported resolution mode")),
             };
 
-        // Cold-recovery planning wake-up: advance master_planning_dispatch when resolved or skipped (unless task is paused)
+        let effective_mode = if input.mode == "temporary_credential" && input.save_for_reuse {
+            "existing_identity"
+        } else {
+            input.mode.as_str()
+        };
+
+        // Cold-recovery planning wake-up: advance master_planning_dispatch for resolved, manual_takeover (in_progress), or skipped (unless task is paused)
         let mut wakeup_triggered = false;
         let mut resumed_work_generation: Option<i64> = None;
-        if matches!(next_state, "resolved" | "closed") && !task_is_paused {
+        if matches!(next_state, "resolved" | "in_progress" | "closed") && !task_is_paused {
             let work_row: Option<(i64, i64)> = tx
                 .query_row(
                     "SELECT w.id, COALESCE((SELECT MAX(generation) FROM master_planning_leases WHERE work_id = w.id), 0)
@@ -1100,7 +1173,7 @@ impl Store {
                     params![
                         now,
                         now + 60,
-                        format!("runtime_assist:{}", input.mode),
+                        format!("runtime_assist:{effective_mode}"),
                         work_id
                     ],
                 )?;
@@ -1121,7 +1194,7 @@ impl Store {
              WHERE id=?11",
             params![
                 next_state,
-                input.mode,
+                effective_mode,
                 next_identity,
                 next_temp_ref,
                 actor,
@@ -1140,11 +1213,11 @@ impl Store {
             "INSERT INTO runtime_assist_events(assist_id, event, actor_id, detail, created_at) VALUES(?1,?2,?3,?4,?5)",
             params![
                 assist_id,
-                format!("resolved:{}", input.mode),
+                format!("resolved:{effective_mode}"),
                 actor,
                 json!({
                     "state": next_state,
-                    "mode": input.mode,
+                    "mode": effective_mode,
                     "wakeup_triggered": wakeup_triggered,
                     "resumed_work_generation": resumed_work_generation,
                     "task_paused": task_is_paused
@@ -1158,7 +1231,8 @@ impl Store {
             "id": assist_id,
             "task_id": task_id,
             "state": next_state,
-            "resolution_mode": input.mode,
+            "resolution_mode": effective_mode,
+            "identity_id": next_identity,
             "affinity_node_id": next_affinity,
             "wakeup_triggered": wakeup_triggered,
             "resumed_work_generation": resumed_work_generation,
@@ -1668,6 +1742,8 @@ mod tests {
                     password: Some("temppass".into()),
                     note: None,
                     affinity_node_id: None,
+                    save_for_reuse: false,
+                    alias: None,
                 },
                 310,
             )
@@ -1688,6 +1764,8 @@ mod tests {
                         password: None,
                         note: None,
                         affinity_node_id: None,
+                        save_for_reuse: false,
+                        alias: None,
                     },
                     312,
                 )
@@ -1795,6 +1873,8 @@ mod tests {
                     password: Some("qa-pass-999".into()),
                     note: None,
                     affinity_node_id: None,
+                    save_for_reuse: true,
+                    alias: None,
                 },
                 410,
             )
@@ -1863,6 +1943,8 @@ mod tests {
                     password: None,
                     note: None,
                     affinity_node_id: None,
+                    save_for_reuse: false,
+                    alias: None,
                 },
                 510,
             )
@@ -1912,6 +1994,8 @@ mod tests {
                 password: None,
                 note: Some("try on completed".into()),
                 affinity_node_id: None,
+                save_for_reuse: false,
+                alias: None,
             },
             520,
         );

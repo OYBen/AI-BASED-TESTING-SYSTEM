@@ -65,9 +65,10 @@ async fn details(
     headers: HeaderMap,
 ) -> Result<Json<Value>, Error> {
     let token = bearer(&headers)?;
-    stored(store, move |db, _| {
+    stored(store, move |db, now| {
         db.require_workspace_direct()?;
         let actor = db.authenticate_workspace(&token)?;
+        let _ = db.backfill_interrupted_login_assist(id, &actor, now);
         db.direct_details(id, &actor, db.workbench_platform_reader(&token)?)
     })
     .await

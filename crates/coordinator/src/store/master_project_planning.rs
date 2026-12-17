@@ -267,6 +267,25 @@ pub(super) fn missing_activity_list(m: &Value) -> bool {
     m["case_basis"].is_object() && !m["activities"].is_array()
 }
 
+fn runtime_assist_wakeup_pending(tx: &rusqlite::Transaction<'_>, work_id: i64) -> Result<bool, Error> {
+    Ok(tx
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM runtime_assist_requests ra
+                JOIN master_planning_work w ON w.task_id = ra.task_id
+                WHERE w.id = ?1
+                  AND ra.resumed_work_generation IS NOT NULL
+                  AND ra.state IN ('resolved', 'in_progress', 'closed')
+                  AND ra.resumed_work_generation > COALESCE(
+                      (SELECT MAX(l.generation) FROM master_planning_leases l WHERE l.work_id = w.id), 0
+                  )
+            )",
+            [work_id],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false))
+}
+
 #[test]
 fn reject_only_incompatible_case_manifests() {
     assert!(missing_activity_list(&json!({"case_basis":{}})));
@@ -297,6 +316,10 @@ impl Store {
                   AND (NOT EXISTS(SELECT 1 FROM master_planning_results r WHERE r.work_id=w.id)
                       OR EXISTS(SELECT 1 FROM browser_result_pending WHERE work_id=w.id)
                       OR EXISTS(SELECT 1 FROM team_resume_pending h WHERE h.work_id=w.id)
+                      OR EXISTS(SELECT 1 FROM runtime_assist_requests ra
+                        WHERE ra.task_id=w.task_id AND ra.resumed_work_generation IS NOT NULL
+                          AND ra.state IN ('resolved','in_progress','closed')
+                          AND ra.resumed_work_generation > COALESCE((SELECT MAX(l.generation) FROM master_planning_leases l WHERE l.work_id=w.id), 0))
                       OR EXISTS(SELECT 1 FROM shared_current_delivery d WHERE d.task_id=w.task_id
                         AND d.state='OPEN' AND d.reason='scope_change_pending_leader'))
                   AND NOT EXISTS(SELECT 1 FROM master_planning_unreconciled_leases l JOIN master_planning_work previous ON previous.id=l.work_id
@@ -320,7 +343,7 @@ impl Store {
                 let frozen: Value = serde_json::from_str(&work.manifest)?;
                 if binding.enrolled_planner() && missing_activity_list(&frozen) {continue;}
                 if row.get::<_,bool>(1)? && (!binding.enrolled_planner() || !frozen["case_basis"].is_object()
-                    || !(super::shared_case_actions::pending_for_task(&tx,work.task,now)? || tx.query_row("SELECT EXISTS(SELECT 1 FROM team_resume_pending WHERE work_id=?1 UNION ALL SELECT 1 FROM browser_result_pending WHERE work_id=?1)",[id],|r|r.get::<_,bool>(0))?)) { continue; }
+                    || !(super::shared_case_actions::pending_for_task(&tx,work.task,now)? || runtime_assist_wakeup_pending(&tx, id)? || tx.query_row("SELECT EXISTS(SELECT 1 FROM team_resume_pending WHERE work_id=?1 UNION ALL SELECT 1 FROM browser_result_pending WHERE work_id=?1)",[id],|r|r.get::<_,bool>(0))?)) { continue; }
                 let lane = if frozen["project_id"].is_null() {
                     PlanningLane::Direct
                 } else {
@@ -402,7 +425,7 @@ impl Store {
         if binding.enrolled_planner() && missing_activity_list(&manifest) {return Err(STALE);}
         let scope_only=result_projection(&tx,input.work_id)?.is_some();
         if scope_only && (!binding.enrolled_planner() || !manifest["case_basis"].is_object()
-            || !(super::shared_case_actions::pending_for_task(&tx,work.task,now)? || tx.query_row("SELECT EXISTS(SELECT 1 FROM team_resume_pending WHERE work_id=?1 UNION ALL SELECT 1 FROM browser_result_pending WHERE work_id=?1)",[input.work_id],|r|r.get::<_,bool>(0))?)) {
+            || !(super::shared_case_actions::pending_for_task(&tx,work.task,now)? || runtime_assist_wakeup_pending(&tx, input.work_id)? || tx.query_row("SELECT EXISTS(SELECT 1 FROM team_resume_pending WHERE work_id=?1 UNION ALL SELECT 1 FROM browser_result_pending WHERE work_id=?1)",[input.work_id],|r|r.get::<_,bool>(0))?)) {
             return Err(STALE);
         }
         let blocked: bool = tx.query_row(
