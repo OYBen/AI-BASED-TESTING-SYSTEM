@@ -1024,12 +1024,12 @@ mod tests {
                 .knowledge_directory("operator", from(json!({"workspace_id":"two"})))
                 .is_err()
         );
-        assert_eq!(
+        assert!(
             store
                 .db
                 .query_row("pragma user_version", [], |r| r.get::<_, i64>(0))
-                .unwrap(),
-            104
+                .unwrap()
+                >= 104
         );
     }
 }

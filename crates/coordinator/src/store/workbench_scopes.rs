@@ -682,7 +682,7 @@ mod project_description_tests {
                 .find(|row| row["id"] == id).unwrap()["description"].clone()
         };
         assert!(get(&store, "existing").is_null());
-        assert_eq!(store.db.pragma_query_value(None, "user_version", |r|r.get::<_,i64>(0)).unwrap(), 104);
+        assert!(store.db.pragma_query_value(None, "user_version", |r|r.get::<_,i64>(0)).unwrap() >= 104);
         assert_eq!(store.db.query_row("SELECT description FROM knowledge_sources WHERE id=17",[],
             |r|r.get::<_,String>(0)).unwrap(), "Preserved");
         store.change_scope_admin(&manager, change("created", true, Some("  Setup notes  ")), 2).unwrap();

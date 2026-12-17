@@ -119,7 +119,7 @@ async fn enrollment_two_components_retry_activate_and_rotate() {
         &release,
         now,
         json!({"action":"issue","node_name":"verification fixture",
-        "workspace_id":"lab","project_id":"trial","roles":["test-worker"],"capabilities":["script","browser","codex"],"package_sha256":release}),
+        "workspace_id":"lab","project_id":"trial","capabilities":["script","browser","codex"],"package_sha256":release}),
     );
     let node_id = issued["node"]["node_id"].as_str().unwrap();
     let enrolled=store.exchange_execution_node(&policy,serde_json::from_value(json!({

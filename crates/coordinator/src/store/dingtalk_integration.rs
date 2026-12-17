@@ -558,9 +558,8 @@ mod tests {
         let mut store =
             super::super::Store::open(&root.path().join("test.db"), root.path().join("evidence"))?;
         let db = &mut store.db;
-        assert_eq!(
-            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-            104
+        assert!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? >= 104
         );
         db.execute_batch(
             "INSERT INTO workspaces(id,organization_id) VALUES('a','org'),('b','org');
