@@ -32,6 +32,7 @@ mod master_case_project_questions;
 pub(crate) mod master_case_project_cards;
 pub(crate) mod knowledge_sources;
 mod task_agent_assignment;
+pub(crate) mod external_inspector;
 pub(crate) mod runtime_assist;
 pub(crate) mod runtime_authorization;
 pub(crate) mod dingtalk_integration;
@@ -681,6 +682,10 @@ impl Store {
                 )?;
             }
             tx.pragma_update(None,"user_version",123)?;
+        }
+        if version < 124 {
+            tx.execute_batch(include_str!("store/wave4_s124.sql"))?;
+            tx.pragma_update(None, "user_version", 124)?;
         }
         tx.execute_batch("INSERT INTO evolution_walk_events(walk,payload)
             SELECT id,json_object('kind','coverage','status','uncovered','title','未完成路径','text','平台重启，保留已采集的证据','at',unixepoch()) FROM evolution_walks WHERE status='running';

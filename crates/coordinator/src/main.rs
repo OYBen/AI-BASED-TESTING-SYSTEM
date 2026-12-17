@@ -492,6 +492,9 @@ async fn sweep_leases(store: SharedStore) {
             if let Err(error)=stored(Arc::clone(&store),|db,now|db.sweep_conversation_retention(now)).await {
                 eprintln!("conversation retention sweep failed: {error:?}");
             }
+            if let Err(error)=stored(Arc::clone(&store),|db,now|db.sweep_external_inspector(now)).await {
+                eprintln!("external inspector sweep failed: {error:?}");
+            }
             last_retention_sweep=Some(tokio::time::Instant::now());
         }
     }

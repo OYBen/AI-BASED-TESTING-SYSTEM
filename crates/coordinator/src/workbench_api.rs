@@ -199,6 +199,10 @@ pub(crate) fn routes(workspace_enabled: bool, engineering_mode: bool) -> Router<
             post(resolve_runtime_assist))
         .route("/v1/workbench/runtime-assists/{id}/interrupt",
             post(interrupt_runtime_assist))
+        .route("/v1/workbench/workspace-tasks/{id}/reconcile-offline-exit",
+            post(reconcile_offline_exit))
+        .route("/v1/workbench/workspaces/{space}/external-inspector/alerts",
+            get(external_inspector_alerts))
         .route("/v1/workbench/scoped-duty-sources/{source}/revoke",post(revoke_duty_source))
         .route("/v1/workbench/memberships",get(membership_directory).post(membership_change))
         .route("/v1/workbench/master-planning/{id}/release",get(master_release_preview).post(master_plan_release))
@@ -429,6 +433,45 @@ async fn interrupt_runtime_assist(
             input.reason.trim()
         };
         db.mark_runtime_assist_interrupted(&id, &ident.principal_id, reason, now)
+    })
+    .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(res)))
+}
+
+async fn reconcile_offline_exit(
+    State(store): State<SharedStore>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(input): Json<crate::store::external_inspector::ReconcileOfflineExitInput>,
+) -> Result<impl IntoResponse, Error> {
+    let token = bearer(&headers)?;
+    let res = stored(store, move |db, now| {
+        let ident = account(db, &token, now)?;
+        let ws = db.task_workspace_id(id)?;
+        db.authorize_runtime_assist_scope(&ident, &ws, true)?;
+        db.reconcile_offline_exit(id, &ident.principal_id, "workbench", input, now)
+    })
+    .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(res)))
+}
+
+#[derive(Deserialize)]
+struct ExternalInspectorAlertQuery {
+    task_id: Option<i64>,
+}
+
+async fn external_inspector_alerts(
+    State(store): State<SharedStore>,
+    headers: HeaderMap,
+    Path(space): Path<String>,
+    Query(query): Query<ExternalInspectorAlertQuery>,
+) -> Result<impl IntoResponse, Error> {
+    let token = bearer(&headers)?;
+    let res = stored_read(store, move |db, now| {
+        let ident = account(db, &token, now)?;
+        db.authorize_runtime_assist_scope(&ident, &space, false)?;
+        let items = db.list_external_inspector_alerts(&space, query.task_id)?;
+        Ok(serde_json::json!({"items": items}))
     })
     .await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(res)))

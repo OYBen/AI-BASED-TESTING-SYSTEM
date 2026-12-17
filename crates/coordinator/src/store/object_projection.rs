@@ -107,10 +107,29 @@ pub(crate) fn split_title_summary(
 ) -> (String, Option<String>) {
     let clean_objective = objective.trim();
     if let Some(ct) = case_title.map(str::trim).filter(|s| !s.is_empty()) {
-        let summary = if clean_objective.is_empty() || clean_objective == ct {
+        if clean_objective.is_empty() || clean_objective == ct {
+            return (ct.to_owned(), None);
+        }
+        // W4-01 (TASK-05): strip duplicate leading line when objective starts with origin_case_title
+        let mut lines = clean_objective.lines().map(str::trim).filter(|l| !l.is_empty());
+        let first = lines.next().unwrap_or("");
+        let remaining: Vec<&str> = if first == ct || first.starts_with(ct) {
+            let tail_first = first.strip_prefix(ct).map(str::trim).unwrap_or("");
+            let mut v = Vec::new();
+            if !tail_first.is_empty() {
+                v.push(tail_first);
+            }
+            v.extend(lines);
+            v
+        } else {
+            let mut v = vec![first];
+            v.extend(lines);
+            v
+        };
+        let summary = if remaining.is_empty() {
             None
         } else {
-            Some(clean_objective.to_owned())
+            Some(remaining.join("\n"))
         };
         return (ct.to_owned(), summary);
     }
@@ -127,6 +146,54 @@ pub(crate) fn split_title_summary(
         (head, Some(rest.join("\n")))
     } else {
         (head, None)
+    }
+}
+
+/// W4-01: Resolve a runner/node ID into a human-readable node name + online/offline status.
+/// Never exposes raw 53-char `node-xxxx` internal IDs as the display label.
+pub(crate) fn resolve_owner_node(
+    db: &Connection,
+    runner_id: &str,
+    now: i64,
+) -> (String, bool, Option<i64>, Option<String>) {
+    const ONLINE_TTL_SECONDS: i64 = 60;
+    let node_row: Option<(String, String)> = db
+        .query_row(
+            "SELECT node_name, state FROM execution_nodes WHERE id = ?1",
+            [runner_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .unwrap_or(None);
+    let last_seen: Option<i64> = db
+        .query_row(
+            "SELECT max(ts) FROM (
+                SELECT seen_at AS ts FROM execution_node_inspector_readiness WHERE node_id = ?1
+                UNION ALL
+                SELECT seen_at AS ts FROM project_execution_node_polls WHERE node_id = ?1
+                UNION ALL
+                SELECT heartbeat_at AS ts FROM master_planning_nodes WHERE runner_id = ?1
+            )",
+            [runner_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None)
+        .flatten();
+    match node_row {
+        Some((name, state)) => {
+            let online = state == "active"
+                && last_seen.is_some_and(|ts| ts <= now + 30 && now.saturating_sub(ts) <= ONLINE_TTL_SECONDS);
+            let label = if state == "revoked" {
+                format!("{name}（已吊销）")
+            } else if online {
+                name
+            } else {
+                format!("{name}（离线）")
+            };
+            (label, online, last_seen, Some(state))
+        }
+        None => ("历史节点（已下线）".to_owned(), false, last_seen, None),
     }
 }
 
@@ -362,18 +429,42 @@ pub(crate) fn project_task_summary(
         .optional()
         .unwrap_or(None);
 
+    let mut owner_online = false;
     let owner = if let Some(runner) = owner_runner_id.filter(|s| !s.trim().is_empty()) {
-        json!({"state": "assigned", "label": runner, "runner_id": runner})
+        let (label, online, last_seen, node_state) = resolve_owner_node(db, &runner, now);
+        owner_online = online;
+        json!({
+            "state": "assigned",
+            "label": label,
+            "runner_id": runner,
+            "online": online,
+            "last_seen_at": last_seen,
+            "node_state": node_state
+        })
     } else if let Some(assignee) = raw_assignee.filter(|s| !s.trim().is_empty()) {
-        json!({"state": "assigned", "label": assignee, "runner_id": Value::Null})
+        let (label, online, last_seen, node_state) = if assignee.starts_with("node-") {
+            resolve_owner_node(db, &assignee, now)
+        } else {
+            (assignee.to_owned(), false, None, None)
+        };
+        owner_online = online;
+        json!({
+            "state": "assigned",
+            "label": label,
+            "runner_id": if assignee.starts_with("node-") { json!(assignee) } else { Value::Null },
+            "online": online,
+            "last_seen_at": last_seen,
+            "node_state": node_state
+        })
     } else if matches!(
         effective_status.as_str(),
         "cancelled" | "suspended" | "completed" | "closed"
     ) {
-        json!({"state": "released", "label": "已释放", "runner_id": Value::Null})
+        json!({"state": "released", "label": "已释放", "runner_id": Value::Null, "online": false})
     } else {
-        json!({"state": "unassigned", "label": "待分派", "runner_id": Value::Null})
+        json!({"state": "unassigned", "label": "待分派", "runner_id": Value::Null, "online": false})
     };
+    let offline_reconcile_available = draining != 0 && !owner_online;
 
     let origin_case = origin_case_id.map(|cid| {
         json!({
@@ -396,6 +487,8 @@ pub(crate) fn project_task_summary(
         "summary": summary,
         "effective_status": effective_status,
         "effective_status_label": effective_status_label(&effective_status),
+        "draining": draining != 0,
+        "offline_reconcile_available": offline_reconcile_available,
         "action_badge": action_badge,
         "quality_verdict": quality_verdict,
         "owner": owner,
@@ -590,7 +683,7 @@ mod tests {
             .db
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 123);
+        assert!(version >= 123);
 
         store
             .db

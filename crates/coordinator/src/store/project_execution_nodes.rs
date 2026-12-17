@@ -36,11 +36,125 @@ fn members(db:&Connection,space:&str,project:&str)->Result<Vec<(String,bool)>,Er
         .collect::<rusqlite::Result<_>>()?)
 }
 
-pub(super) fn occupied(db:&Connection,node:&str,now:i64)->Result<i64,Error>{
-    Ok(db.query_row("SELECT
-       (SELECT count(*) FROM attempts WHERE runner_id=?1 AND status IN ('claimed','loaded','running','stop_pending')) +
-       (SELECT count(*) FROM master_planning_unreconciled_leases WHERE runner_id=?1
-          AND (expires_at>?2 OR loaded_at IS NOT NULL))",params![node,now],|r|r.get(0))?)
+/// Resolve a task (worker child, auditor/rework review task, or root task) to its top-level root task ID (2-hop rollup).
+pub(super) fn root_task_id(db: &Connection, task_id: i64) -> Result<i64, Error> {
+    let source_or_self: i64 = db
+        .query_row(
+            "SELECT source_task_id FROM reviews WHERE auditor_task_id = ?1 OR rework_task_id = ?1 LIMIT 1",
+            [task_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(task_id);
+    Ok(db
+        .query_row(
+            "SELECT parent_task_id FROM task_lifecycle_exclusive_children WHERE child_task_id = ?1 LIMIT 1",
+            [source_or_self],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(source_or_self))
+}
+
+/// W3-R1: Count occupied runner slots at the TOP-LEVEL TEST TASK granularity (`COUNT(DISTINCT root_task_id)`).
+/// Sub-agents (test-leader, test-worker, test-auditor) collaborating on the same root task share 1 logical task slot.
+/// Tasks in `waiting` or `paused` with no active running attempts/leases occupy 0 slots.
+pub(super) fn occupied(db: &Connection, node: &str, now: i64) -> Result<i64, Error> {
+    Ok(db.query_row(
+        "SELECT COUNT(DISTINCT root_id) FROM (
+            SELECT COALESCE(
+                (SELECT ec.parent_task_id FROM task_lifecycle_exclusive_children ec
+                 WHERE ec.child_task_id = COALESCE(
+                     (SELECT rev.source_task_id FROM reviews rev
+                      WHERE rev.auditor_task_id = a.task_id OR rev.rework_task_id = a.task_id LIMIT 1),
+                     a.task_id
+                 ) LIMIT 1),
+                COALESCE(
+                    (SELECT rev.source_task_id FROM reviews rev
+                     WHERE rev.auditor_task_id = a.task_id OR rev.rework_task_id = a.task_id LIMIT 1),
+                    a.task_id
+                )
+            ) AS root_id
+            FROM attempts a
+            WHERE a.runner_id = ?1 AND a.status IN ('claimed','loaded','running','stop_pending')
+            UNION
+            SELECT w.task_id AS root_id
+            FROM master_planning_unreconciled_leases l
+            JOIN master_planning_work w ON w.id = l.work_id
+            WHERE l.runner_id = ?1 AND (l.expires_at > ?2 OR l.loaded_at IS NOT NULL)
+        )",
+        params![node, now],
+        |r| r.get(0),
+    )?)
+}
+
+/// Unified two-layer admission check (W3-R1):
+/// - Layer 1 (logical task slot): same root task already active on this node => slot delta 0; new root requires `occupied < max_slots`.
+/// - Layer 2 (physical heavy-worker protection): at most 1 concurrent active worker attempt per node by default when sharing a slot.
+pub(super) fn can_node_accept_task(
+    db: &Connection,
+    node: &str,
+    task_id: i64,
+    is_worker_attempt: bool,
+    now: i64,
+) -> Result<bool, Error> {
+    let target_root = root_task_id(db, task_id)?;
+    let (capacity, _) = limits(db, node)?;
+    let already_active_root: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM attempts a
+            WHERE a.runner_id = ?1 AND a.status IN ('claimed','loaded','running','stop_pending')
+              AND COALESCE(
+                  (SELECT ec.parent_task_id FROM task_lifecycle_exclusive_children ec
+                   WHERE ec.child_task_id = COALESCE(
+                       (SELECT rev.source_task_id FROM reviews rev
+                        WHERE rev.auditor_task_id = a.task_id OR rev.rework_task_id = a.task_id LIMIT 1),
+                       a.task_id
+                   ) LIMIT 1),
+                  COALESCE(
+                      (SELECT rev.source_task_id FROM reviews rev
+                       WHERE rev.auditor_task_id = a.task_id OR rev.rework_task_id = a.task_id LIMIT 1),
+                      a.task_id
+                  )
+              ) = ?2
+            UNION ALL
+            SELECT 1 FROM master_planning_unreconciled_leases l
+            JOIN master_planning_work w ON w.id = l.work_id
+            WHERE l.runner_id = ?1 AND w.task_id = ?2 AND (l.expires_at > ?3 OR l.loaded_at IS NOT NULL)
+        )",
+        params![node, target_root, now],
+        |r| r.get(0),
+    )?;
+    if already_active_root {
+        if is_worker_attempt {
+            let active_workers: i64 = db.query_row(
+                "SELECT COUNT(*) FROM attempts WHERE runner_id = ?1 AND status IN ('claimed','loaded','running','stop_pending')",
+                [node],
+                |r| r.get(0),
+            )?;
+            return Ok(active_workers < capacity.max(1));
+        }
+        return Ok(true);
+    }
+    Ok(occupied(db, node, now)? < capacity)
+}
+
+/// Check if a workspace currently has at least one active online execution node with a free task slot (W3-R2 honest banner).
+pub(super) fn workspace_has_idle_node(db: &Connection, workspace_id: &str, now: i64) -> Result<bool, Error> {
+    let mut stmt = db.prepare(
+        "SELECT id, state FROM execution_nodes WHERE workspace_id = ?1 AND state = 'active'",
+    )?;
+    let nodes: Vec<(String, String)> = stmt
+        .query_map([workspace_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, reg) in nodes {
+        if let Ok((_, _, Some(free))) = status(db, &id, &reg, now)
+            && free > 0
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) fn record_poll(db:&Connection,node:&str,digest:&str,req:&ClaimRequest,now:i64)->Result<(),Error>{
@@ -237,7 +351,7 @@ pub(super) fn select(db:&Connection,task:i64,space:Option<&str>,project:Option<&
         AND (r.auditor_task_id=?1 OR r.rework_task_id=?1))",[task],|r|r.get(0)).optional()?;
     if enrolled && role=="test-auditor" && team.is_none(){return Ok(Selection::Wait);}
     if team.as_deref().is_some_and(|n| !enrolled || n!=runner){return Ok(Selection::Wait)}
-    if enrolled && occupied(db,runner,now)? >= limits(db,runner)?.0 {
+    if enrolled && !can_node_accept_task(db, runner, task, true, now)? {
         return Ok(Selection::Wait);
     }
     let Some(space)=space else{return Ok(Selection::Unconfigured)};

@@ -1150,30 +1150,59 @@ impl Store {
             input.mode.as_str()
         };
 
-        // Cold-recovery planning wake-up + direct browser followup subtask spawn (for login assist modes)
+        // W3-R2: Cold-recovery drift check + direct browser followup subtask spawn (no redundant Leader wakeup!)
         let mut wakeup_triggered = false;
         let mut resumed_work_generation: Option<i64> = None;
         let mut spawned_child_task_id: Option<i64> = None;
+        let mut drifted = false;
+        let target_node_idle = super::project_execution_nodes::workspace_has_idle_node(&tx, &workspace_id, now)
+            .unwrap_or(false);
         if matches!(next_state, "resolved" | "in_progress" | "closed") && !task_is_paused {
-            let work_row: Option<(i64, i64, String)> = tx
+            let work_row: Option<(i64, i64, String, i64)> = tx
                 .query_row(
                     "SELECT w.id,
                             COALESCE((SELECT MAX(generation) FROM master_planning_leases WHERE work_id = w.id), 0),
-                            w.manifest
+                            w.manifest,
+                            w.scope_version
                      FROM master_planning_work w
                      WHERE w.task_id = ?1 AND w.state = 'ready'
                      ORDER BY w.id DESC LIMIT 1",
                     [task_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
-            if let Some((work_id, latest_gen, work_manifest_raw)) = work_row {
-                // For credential/takeover login recovery, directly spawn a new browser-followup worker task
-                // so dispatch-watch claims it within ~2s (and opens Chrome for manual_takeover or auto-fills credentials).
-                if matches!(
-                    effective_mode,
-                    "existing_identity" | "temporary_credential" | "manual_takeover"
-                ) {
+            if let Some((work_id, latest_gen, work_manifest_raw, work_scope_ver)) = work_row {
+                // Check scope_version & project active status before direct-spawning Worker
+                let current_scope: Option<(i64, Option<String>)> = tx
+                    .query_row(
+                        "SELECT scope_version, delivery_project_id FROM task_scopes WHERE task_id = ?1",
+                        [task_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let scope_changed = current_scope.as_ref().is_some_and(|(sv, _)| *sv != work_scope_ver);
+                let project_revoked = if let Some((_, Some(pid))) = current_scope.as_ref() {
+                    !tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM workspace_projects WHERE workspace_id=?1 AND id=?2 AND status='active')",
+                        params![workspace_id, pid],
+                        |r| r.get::<_, bool>(0),
+                    )?
+                } else {
+                    false
+                };
+                if project_revoked {
+                    return Err(Error::Forbidden("project is inactive or revoked; cannot resume task"));
+                }
+                drifted = scope_changed;
+
+                // Path B (fast-path): For login/credential recovery without drift, directly spawn Worker subtask
+                // and DO NOT simultaneously wake Leader (avoids empty 120s Leader lease contention).
+                if !drifted
+                    && matches!(
+                        effective_mode,
+                        "existing_identity" | "temporary_credential" | "manual_takeover"
+                    )
+                {
                     let has_active_child: bool = tx
                         .query_row(
                             "SELECT EXISTS(
@@ -1233,34 +1262,50 @@ impl Store {
                     }
                 }
 
-                let next_gen = latest_gen + 1;
-                let updated = tx.execute(
-                    "UPDATE master_planning_dispatch
-                     SET version = version + 1, opened_at = ?1, deadline = ?2, reason = ?3
-                     WHERE work_id = ?4",
-                    params![
-                        now,
-                        now + 60,
-                        format!("runtime_assist:{effective_mode}"),
-                        work_id
-                    ],
-                )?;
-                if updated > 0 || spawned_child_task_id.is_some() {
+                // Path A (skip / material / decision / drift / fallback when no child spawned): wake Leader!
+                if spawned_child_task_id.is_none() {
+                    let next_gen = latest_gen + 1;
+                    let updated = tx.execute(
+                        "UPDATE master_planning_dispatch
+                         SET version = version + 1, opened_at = ?1, deadline = ?2, reason = ?3
+                         WHERE work_id = ?4",
+                        params![
+                            now,
+                            now + 60,
+                            if drifted {
+                                format!("runtime_assist_drifted:{effective_mode}")
+                            } else {
+                                format!("runtime_assist:{effective_mode}")
+                            },
+                            work_id
+                        ],
+                    )?;
+                    if updated > 0 {
+                        wakeup_triggered = true;
+                        resumed_work_generation = Some(next_gen);
+                    }
+                } else {
                     wakeup_triggered = true;
-                    resumed_work_generation = Some(next_gen);
                 }
             }
         }
 
         let final_verification_note = if let Some(cid) = spawned_child_task_id {
             Some(format!(
-                "已派发续跑子任务 TSK-{cid:04}，执行机正在领取执行{}",
+                "已派发续跑子任务 TSK-{cid:04}，{}{}",
+                if target_node_idle {
+                    "执行机空闲，预计数秒内开始执行"
+                } else {
+                    "当前节点正忙，已入队等待空闲后自动接续"
+                },
                 if effective_mode == "manual_takeover" {
-                    "（请留意本机即将弹出的隔离 Chrome 登录窗口）"
+                    "（同机节点将弹出隔离 Chrome 登录窗口）"
                 } else {
                     "（将自动代填账号并复核）"
                 }
             ))
+        } else if drifted {
+            Some("检测到任务范围/版本已变更，已自动唤醒 Leader 重编规划".to_owned())
         } else {
             verification_note
         };
@@ -1302,6 +1347,8 @@ impl Store {
                     "wakeup_triggered": wakeup_triggered,
                     "resumed_work_generation": resumed_work_generation,
                     "spawned_child_task_id": spawned_child_task_id,
+                    "target_node_idle": target_node_idle,
+                    "drifted": drifted,
                     "task_paused": task_is_paused
                 })
                 .to_string(),
@@ -1319,6 +1366,8 @@ impl Store {
             "wakeup_triggered": wakeup_triggered,
             "resumed_work_generation": resumed_work_generation,
             "spawned_child_task_id": spawned_child_task_id,
+            "target_node_idle": target_node_idle,
+            "drifted": drifted,
             "wakeup_deferred_reason": if task_is_paused { Some("task_paused") } else { None },
             "version": cur_ver + 1,
         }))

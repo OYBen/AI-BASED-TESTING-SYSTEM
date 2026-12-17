@@ -8110,6 +8110,21 @@
     const unifiedStatusLabel=proj.effective_status_label||(completed?"已结案":controlStatus||leaderStage(task)||phase);
     const unifiedPending=proj.action_badge?.label||controlPending;
     const parentLinkHtml=proj.parent_task?rowLink(proj.parent_task.id,proj.parent_task.display_code+"（"+proj.parent_task.effective_status_label+"）"):"";
+    const extAlerts=(directDetail.external_inspector_alerts||[]);
+    const extAlertsPanel=extAlerts.length ? panel("外部监督告警（"+extAlerts.length+"）",
+      extAlerts.map(al=>{
+        const cls=al.severity==="critical"?"alert-danger":"alert-warning";
+        const actBtn=al.recommended_action==="reconcile_offline_exit"&&proj.offline_reconcile_available
+          ? ' <button type="button" class="btn btn-sm btn-danger ms-2" data-action="platform_reconcile_offline_exit" data-value="'+esc(JSON.stringify({task_id:task.id,version:control?.version??0}))+'">确认原节点已下线并核销</button>'
+          : (al.recommended_action==="view_execution_nodes" ? ' '+btn("查看执行机","platform_execution_nodes","") : "");
+        return '<div class="alert '+cls+' py-2 px-3 mb-2 small d-flex justify-content-between align-items-center"><span>'+esc(al.title)+'</span><span>'+actBtn+'</span></div>';
+      }).join("")
+    ) : "";
+    const offlineReconcilePanel=(!extAlerts.some(al=>al.recommended_action==="reconcile_offline_exit") && proj.offline_reconcile_available)
+      ? panel("离线节点退出核销",
+          '<div class="alert alert-warning py-2 px-3 mb-2 small">原负责节点（'+esc(proj.owner?.label||"未知节点")+'）当前已离线或吊销，任务停留在「退出待确认」。如已确认原节点无在途进程，可执行受控核销以释放占位并收敛状态（不伪造退出回执）。</div>'+
+          '<button type="button" class="btn btn-sm btn-danger" data-action="platform_reconcile_offline_exit" data-value="'+esc(JSON.stringify({task_id:task.id,version:control?.version??0}))+'">确认原节点已下线并核销</button>')
+      : "";
     const assistsList=directDetail.runtime_assists||[];
     const assistBanner=window.__specusAssistFeedback?.[String(task.id)]
       ? '<div class="alert alert-success py-2 px-3 mb-2 small" role="status">'+esc(window.__specusAssistFeedback[String(task.id)])+'</div>'
@@ -8168,6 +8183,8 @@
       runtimeSourceLinks(directDetail.runtime_authorization_requests)+btn("刷新","refresh",task.id),
       sourceLink?'<nav class="task-detail-navigation" aria-label="任务返回">'+sourceLink+'</nav>':"")+
       taskControlNotice(control,true)+(completed?"":taskControlImpact(control?.impact??{}))+taskControlAttemptResults(control)+
+      extAlertsPanel+
+      offlineReconcilePanel+
       originIntakePanel+
       assistPanel+
       panel("任务内容与用例",terms([["任务编号",esc(displayCode)],...(parentLinkHtml?[["所属主任务",parentLinkHtml]]:[]),["任务目标",readableGoal],["负责人",esc(proj.owner?.label||"待分派")],["范围",scope]])+rawGoal+
@@ -10568,20 +10585,24 @@
         const p=JSON.parse(value);
         if(p.mode==="manual_takeover"){
           platformDialog(
-            "本机手动登录",
-            "<p>提交后将立即唤醒当前在线执行机，并在本机打开受控浏览器窗口等待您完成登录（密码绝不经由模型或聊天记录）。</p>",
+            "本机手动登录（仅限同机执行机）",
+            "<p>仅适用于操作人与执行机部署在同一台桌面时；若执行机在远端，请改用「提供账号并继续」。提交后将派发续跑子任务，节点空闲时数秒内弹出隔离 Chrome 窗口等待您登录。</p>",
             "",
-            "确认并唤醒执行机",
+            "确认并派发续跑",
             async ()=>{
               const out=await request("/v1/workbench/runtime-assists/"+encodeURIComponent(p.id)+"/resolve",{
                 expected_version:p.version,mode:"manual_takeover"
               });
               const childLabel=out.spawned_child_task_id?("TSK-"+String(out.spawned_child_task_id).padStart(4,"0")):"";
-              const msg=childLabel
-                ? ("已切换为本机手动登录并派发续跑子任务 "+childLabel+"，执行机将在数秒内在本机打开隔离 Chrome 窗口等待您登录。")
-                : (out.wakeup_triggered
-                    ? ("已切换为本机手动登录，并已唤醒第 "+out.resumed_work_generation+" 代规划续跑。")
-                    : "已切换为本机手动登录（任务当前为暂停或无可唤醒规划，恢复任务后将自动接续）。");
+              const msg=out.drifted
+                ? "检测到任务范围/策略已变更，已自动唤醒 Leader 重编规划。"
+                : (childLabel
+                    ? (out.target_node_idle
+                        ? ("已派发续跑子任务 "+childLabel+"，执行机当前空闲，预计数秒内在本机弹出隔离 Chrome 窗口。")
+                        : ("已入队续跑子任务 "+childLabel+"，当前节点正忙于其他任务，空闲后将自动接续弹出登录窗口。"))
+                    : (out.wakeup_triggered
+                        ? ("已切换为本机手动登录，并已唤醒第 "+out.resumed_work_generation+" 代规划续跑。")
+                        : "已切换为本机手动登录（任务当前为暂停或无可唤醒规划，恢复任务后将自动接续）。"));
               window.__specusAssistFeedback=window.__specusAssistFeedback||{};
               window.__specusAssistFeedback[String(p.task_id)]=msg;
               notice(msg);
@@ -10624,11 +10645,15 @@
               });
             }
             const childLabel=out.spawned_child_task_id?("TSK-"+String(out.spawned_child_task_id).padStart(4,"0")):"";
-            const msg=childLabel
-              ? ("已提交账号并派发续跑子任务 "+childLabel+"，执行机正在自动登录并继续执行。")
-              : (out.wakeup_triggered
-                  ? ("已提交账号并唤醒第 "+out.resumed_work_generation+" 代规划续跑，任务已恢复执行。")
-                  : "已提交账号（任务当前为暂停或无可唤醒规划，恢复任务后将自动接续）。");
+            const msg=out.drifted
+              ? "检测到任务范围/策略已变更，已自动唤醒 Leader 重编规划。"
+              : (childLabel
+                  ? (out.target_node_idle
+                      ? ("已提交账号并派发续跑子任务 "+childLabel+"，执行机当前空闲，预计数秒内自动登录并继续执行。")
+                      : ("已提交账号并入队续跑子任务 "+childLabel+"，当前节点正忙于其他任务，空闲后自动接续。"))
+                  : (out.wakeup_triggered
+                      ? ("已提交账号并唤醒第 "+out.resumed_work_generation+" 代规划续跑，任务已恢复执行。")
+                      : "已提交账号（任务当前为暂停或无可唤醒规划，恢复任务后将自动接续）。"));
             window.__specusAssistFeedback=window.__specusAssistFeedback||{};
             window.__specusAssistFeedback[String(p.task_id)]=msg;
             notice(msg);
@@ -10657,6 +10682,24 @@
           });
           return;
         }
+        return;
+      }
+      case "reconcile_offline_exit": {
+        const p=JSON.parse(value);
+        platformDialog(
+          "确认原节点已下线并核销",
+          "<p>仅适用于原负责节点已永久离线或吊销的场景（若原节点仍在线，后端将拒绝操作）。核销后将释放占位并收敛任务状态，同时完整保留审计依据。</p>",
+          noteInput("核销确认说明"),
+          "确认核销",
+          async form=>{
+            const reason=(form.get("note")||"").toString().trim()||"已确认原执行节点下线，执行受控离线核销";
+            await request("/v1/workbench/workspace-tasks/"+encodeURIComponent(p.task_id)+"/reconcile-offline-exit",{
+              reason,expected_version:p.version||null
+            });
+            notice("已完成离线节点退出核销，任务状态已收敛。");
+            await runAction("refresh",String(p.task_id));
+          }
+        );
         return;
       }
       case "direct_create": {
