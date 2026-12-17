@@ -1134,6 +1134,11 @@ async fn overview(
         )?;
         if workspace.0 && let Ok(actor) = db.authenticate_workspace(&token) {
             overview["conversation_workspaces"] = serde_json::json!(db.conversation_workspaces(&actor)?);
+            if let Some(ws) = query.workspace_id.as_deref() {
+                overview["external_inspector_alerts"] = serde_json::json!(
+                    db.list_external_inspector_alerts(ws, None).unwrap_or_default()
+                );
+            }
         }
         Ok(overview)
     })

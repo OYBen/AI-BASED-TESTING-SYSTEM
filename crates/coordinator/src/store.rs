@@ -407,7 +407,7 @@ impl Store {
         db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
-        if !matches!(version, 0..=123) {
+        if !matches!(version, 0..=124) {
             return Err(Error::Internal(format!(
                 "unsupported schema version {version}"
             )));

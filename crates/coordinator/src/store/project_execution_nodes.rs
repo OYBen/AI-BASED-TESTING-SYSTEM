@@ -354,6 +354,38 @@ pub(super) fn select(db:&Connection,task:i64,space:Option<&str>,project:Option<&
     if enrolled && !can_node_accept_task(db, runner, task, true, now)? {
         return Ok(Selection::Wait);
     }
+    // W3-R4: Multi-node anti-affinity for test-auditor (avoid same node as source worker when another online node is free; single-node falls back to isolated sandbox)
+    if enrolled && role == "test-auditor" {
+        let same_as_source_worker: bool = db
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM reviews r
+                    JOIN attempts a ON a.id = r.source_attempt_id
+                    WHERE r.auditor_task_id = ?1 AND a.runner_id = ?2
+                 )",
+                params![task, runner],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if same_as_source_worker
+            && let Some(ws) = space
+        {
+            let other_online_free: bool = {
+                let mut stmt = db.prepare(
+                    "SELECT id, state FROM execution_nodes WHERE workspace_id = ?1 AND id <> ?2 AND state = 'active'",
+                )?;
+                let others: Vec<(String, String)> = stmt
+                    .query_map(params![ws, runner], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                others
+                    .into_iter()
+                    .any(|(oid, reg)| status(db, &oid, &reg, now).is_ok_and(|(_, _, free)| free.is_some_and(|f| f > 0)))
+            };
+            if other_online_free {
+                return Ok(Selection::Wait);
+            }
+        }
+    }
     let Some(space)=space else{return Ok(Selection::Unconfigured)};
     let direct=project.is_none();
     if direct && !enrolled{return Ok(Selection::Unconfigured)}

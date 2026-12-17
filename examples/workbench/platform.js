@@ -3036,7 +3036,13 @@
       '>'+(taskSearchPending?"搜索中…":"搜索")+'</button>'+
       (search?'<button class="btn btn-outline-secondary" type="button" data-action="platform_clear_task_search">清除搜索</button>':"")+'</div></form>' : "";
     const pendingCount=pendingIntakeCases?.total_count??summary?.pending_intake_count;
-    const tasksTabs=standalone?'<nav class="nav nav-tabs mb-3" aria-label="测试任务视图切换">'+
+    const wsExtAlerts=standalone?(overview?.external_inspector_alerts||[]):[];
+    const wsAlertsBar=wsExtAlerts.length?'<div class="mb-3">'+wsExtAlerts.slice(0,4).map(al=>{
+      const cls=al.severity==="critical"?"alert-danger":"alert-warning";
+      const act=al.task_id?rowLink(al.task_id,"查看任务"):(al.recommended_action==="view_execution_nodes"?btn("查看执行机","platform_execution_nodes",""):"");
+      return '<div class="alert '+cls+' py-2 px-3 mb-2 small d-flex justify-content-between align-items-center"><span><strong>外部监督</strong> · '+esc(al.title)+'</span><span>'+act+'</span></div>';
+    }).join("")+'</div>':"";
+    const tasksTabs=standalone?wsAlertsBar+'<nav class="nav nav-tabs mb-3" aria-label="测试任务视图切换">'+
       '<button type="button" class="nav-link'+(tasksSubTab==="tasks"?' active':'')+'" data-action="platform_tasks_tab" data-value="tasks">全部任务'+(overview?.total_count!=null?' ('+esc(overview.total_count)+')':'')+'</button>'+
       '<button type="button" class="nav-link'+(tasksSubTab==="pending"?' active':'')+'" data-action="platform_tasks_tab" data-value="pending">待补齐受理单'+(pendingCount!=null?' ('+esc(pendingCount)+')':'')+'</button>'+
       '</nav>':"";

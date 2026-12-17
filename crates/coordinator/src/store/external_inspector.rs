@@ -453,6 +453,59 @@ impl Store {
                 }
             }
             close_stale_alerts_not_in(&tx, ws, "stalled_draining_exit", &r4_keys, "draining_cleared", now)?;
+
+            // W3-R4 fallback: if a direct-spawned assist worker hit abnormal terminal state (stopped/expired/failed)
+            // without verifying login, mark assist `interrupted` and wake Leader so the main task never silently hangs.
+            let stalled_assists: Vec<(String, i64, i64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT r.id, r.task_id, w.id
+                     FROM runtime_assist_requests r
+                     JOIN master_planning_work w ON w.task_id = r.task_id AND w.state = 'ready'
+                     WHERE r.workspace_id = ?1
+                       AND r.state IN ('resolved', 'in_progress')
+                       AND EXISTS(
+                           SELECT 1 FROM master_case_activity_workers a
+                           JOIN attempts e ON e.task_id = a.task_id
+                           WHERE a.work_id = w.id
+                             AND a.activity_id LIKE 'browser-followup-assist-%'
+                             AND e.status IN ('stopped', 'expired', 'failed')
+                       )
+                       AND NOT EXISTS(
+                           SELECT 1 FROM master_case_activity_workers a
+                           JOIN tasks t ON t.id = a.task_id
+                           WHERE a.work_id = w.id
+                             AND a.activity_id LIKE 'browser-followup-assist-%'
+                             AND t.status IN ('received','ready','claimed','loaded','running')
+                       )",
+                )?;
+                stmt.query_map([ws], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            for (aid, _tid, work_id) in stalled_assists {
+                let latest_gen: i64 = tx
+                    .query_row(
+                        "SELECT COALESCE(MAX(generation), 0) FROM master_planning_leases WHERE work_id = ?1",
+                        [work_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                tx.execute(
+                    "UPDATE runtime_assist_requests
+                     SET state = 'interrupted',
+                         resumed_work_generation = ?1,
+                         verification_summary = '续跑子任务异常中断，已自动退回待恢复并唤醒规划兜底',
+                         version = version + 1,
+                         updated_at = ?2
+                     WHERE id = ?3",
+                    params![latest_gen + 1, now, aid],
+                )?;
+                let _ = tx.execute(
+                    "UPDATE master_planning_dispatch
+                     SET version = version + 1, opened_at = ?1, deadline = ?2, reason = 'runtime_assist_worker_abnormal_fallback'
+                     WHERE work_id = ?3",
+                    params![now, now + 60, work_id],
+                );
+            }
         }
 
         tx.commit()?;
