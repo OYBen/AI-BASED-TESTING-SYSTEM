@@ -406,7 +406,7 @@ impl Store {
         db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
-        if !matches!(version, 0..=122) {
+        if !matches!(version, 0..=123) {
             return Err(Error::Internal(format!(
                 "unsupported schema version {version}"
             )));
@@ -663,6 +663,24 @@ impl Store {
         if version<122 {
             tx.execute_batch(include_str!("store/runtime_assist122.sql"))?;
             tx.pragma_update(None,"user_version",122)?;
+        }
+        if version<123 {
+            let has_affinity_cols = tx
+                .prepare("PRAGMA table_info(runtime_assist_requests)")?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .iter()
+                .any(|c| c == "source_attempt_id");
+            if !has_affinity_cols {
+                tx.execute_batch(include_str!("store/runtime_assist123.sql"))?;
+            } else {
+                tx.execute_batch(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_runtime_assist_active_slot
+                     ON runtime_assist_requests(task_id, activity_id, target_origin)
+                     WHERE state IN ('pending', 'in_progress', 'verifying', 'interrupted');",
+                )?;
+            }
+            tx.pragma_update(None,"user_version",123)?;
         }
         tx.execute_batch("INSERT INTO evolution_walk_events(walk,payload)
             SELECT id,json_object('kind','coverage','status','uncovered','title','未完成路径','text','平台重启，保留已采集的证据','at',unixepoch()) FROM evolution_walks WHERE status='running';
