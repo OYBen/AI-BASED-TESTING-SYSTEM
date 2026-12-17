@@ -8111,9 +8111,13 @@
     const unifiedPending=proj.action_badge?.label||controlPending;
     const parentLinkHtml=proj.parent_task?rowLink(proj.parent_task.id,proj.parent_task.display_code+"（"+proj.parent_task.effective_status_label+"）"):"";
     const assistsList=directDetail.runtime_assists||[];
+    const assistBanner=window.__specusAssistFeedback?.[String(task.id)]
+      ? '<div class="alert alert-success py-2 px-3 mb-2 small" role="status">'+esc(window.__specusAssistFeedback[String(task.id)])+'</div>'
+      : "";
     const assistStateLabels={pending:"待处理",in_progress:"待本机登录",verifying:"验证中",interrupted:"协作中断·待恢复",resolved:"已提交·待继续",resumed:"已继续执行",closed:"已关闭"};
     const assistModeLabels={existing_identity:"已选账号",temporary_credential:"临时账号",manual_takeover:"本机手动登录",provide_material:"已补齐材料",provide_decision:"已提交澄清",skip:"已跳过",skipped:"已跳过"};
     const assistPanel=(assistsList.length || ["awaiting_assist","awaiting_material"].includes(proj.action_badge?.code)) ? panel("登录协助与任务恢复",
+      assistBanner+
       (assistsList.length ? listing(["状态","续跑状态","目标站点","方式/账号","说明","操作"],assistsList.map(a=>{
         const open=!["closed","resumed"].includes(a.state);
         const payload=v=>esc(JSON.stringify({id:a.id,version:a.version,task_id:task.id,workspace_id:task.workspace_id,project_id:task.project_id,target_origin:a.target_origin,mode:v}));
@@ -10572,9 +10576,14 @@
               const out=await request("/v1/workbench/runtime-assists/"+encodeURIComponent(p.id)+"/resolve",{
                 expected_version:p.version,mode:"manual_takeover"
               });
-              const msg=out.wakeup_triggered
-                ? ("已切换为本机手动登录，并已唤醒第 "+out.resumed_work_generation+" 代规划续跑，请留意本机打开的浏览器窗口。")
-                : "已切换为本机手动登录（任务当前为暂停或无可唤醒规划，恢复任务后将自动接续）。";
+              const childLabel=out.spawned_child_task_id?("TSK-"+String(out.spawned_child_task_id).padStart(4,"0")):"";
+              const msg=childLabel
+                ? ("已切换为本机手动登录并派发续跑子任务 "+childLabel+"，执行机将在数秒内在本机打开隔离 Chrome 窗口等待您登录。")
+                : (out.wakeup_triggered
+                    ? ("已切换为本机手动登录，并已唤醒第 "+out.resumed_work_generation+" 代规划续跑。")
+                    : "已切换为本机手动登录（任务当前为暂停或无可唤醒规划，恢复任务后将自动接续）。");
+              window.__specusAssistFeedback=window.__specusAssistFeedback||{};
+              window.__specusAssistFeedback[String(p.task_id)]=msg;
               notice(msg);
               await runAction("refresh",String(p.task_id));
             }
@@ -10614,9 +10623,14 @@
                 username:u,password:pw,save_for_reuse:form.get("save_for_reuse")==="1"
               });
             }
-            const msg=out.wakeup_triggered
-              ? ("已提交账号并唤醒第 "+out.resumed_work_generation+" 代规划续跑，任务已恢复执行。")
-              : "已提交账号（任务当前为暂停或无可唤醒规划，恢复任务后将自动接续）。";
+            const childLabel=out.spawned_child_task_id?("TSK-"+String(out.spawned_child_task_id).padStart(4,"0")):"";
+            const msg=childLabel
+              ? ("已提交账号并派发续跑子任务 "+childLabel+"，执行机正在自动登录并继续执行。")
+              : (out.wakeup_triggered
+                  ? ("已提交账号并唤醒第 "+out.resumed_work_generation+" 代规划续跑，任务已恢复执行。")
+                  : "已提交账号（任务当前为暂停或无可唤醒规划，恢复任务后将自动接续）。");
+            window.__specusAssistFeedback=window.__specusAssistFeedback||{};
+            window.__specusAssistFeedback[String(p.task_id)]=msg;
             notice(msg);
             await runAction("refresh",String(p.task_id));
           });

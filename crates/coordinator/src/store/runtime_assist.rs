@@ -1150,21 +1150,89 @@ impl Store {
             input.mode.as_str()
         };
 
-        // Cold-recovery planning wake-up: advance master_planning_dispatch for resolved, manual_takeover (in_progress), or skipped (unless task is paused)
+        // Cold-recovery planning wake-up + direct browser followup subtask spawn (for login assist modes)
         let mut wakeup_triggered = false;
         let mut resumed_work_generation: Option<i64> = None;
+        let mut spawned_child_task_id: Option<i64> = None;
         if matches!(next_state, "resolved" | "in_progress" | "closed") && !task_is_paused {
-            let work_row: Option<(i64, i64)> = tx
+            let work_row: Option<(i64, i64, String)> = tx
                 .query_row(
-                    "SELECT w.id, COALESCE((SELECT MAX(generation) FROM master_planning_leases WHERE work_id = w.id), 0)
+                    "SELECT w.id,
+                            COALESCE((SELECT MAX(generation) FROM master_planning_leases WHERE work_id = w.id), 0),
+                            w.manifest
                      FROM master_planning_work w
                      WHERE w.task_id = ?1 AND w.state = 'ready'
                      ORDER BY w.id DESC LIMIT 1",
                     [task_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            if let Some((work_id, latest_gen)) = work_row {
+            if let Some((work_id, latest_gen, work_manifest_raw)) = work_row {
+                // For credential/takeover login recovery, directly spawn a new browser-followup worker task
+                // so dispatch-watch claims it within ~2s (and opens Chrome for manual_takeover or auto-fills credentials).
+                if matches!(
+                    effective_mode,
+                    "existing_identity" | "temporary_credential" | "manual_takeover"
+                ) {
+                    let has_active_child: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(
+                                SELECT 1 FROM master_case_activity_workers a
+                                JOIN tasks t ON t.id = a.task_id
+                                WHERE a.work_id = ?1 AND t.status IN ('received','ready','claimed','loaded','running')
+                             )",
+                            [work_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(false);
+                    if !has_active_child
+                        && let Ok(manifest_val) = serde_json::from_str::<Value>(&work_manifest_raw)
+                    {
+                        let prev_child: Option<(String, String, Option<String>)> = tx
+                            .query_row(
+                                "SELECT a.proposal_digest, t.objective, t.expectation
+                                 FROM master_case_activity_workers a
+                                 JOIN tasks t ON t.id = a.task_id
+                                 WHERE a.work_id = ?1
+                                 ORDER BY t.id DESC LIMIT 1",
+                                [work_id],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            )
+                            .optional()?;
+                        if let Some((proposal_digest, prev_objective, prev_expectation)) = prev_child {
+                            let activity_key = format!("browser-followup-assist-{}-v{}", now, cur_ver + 1);
+                            let exp_str = prev_expectation.unwrap_or_default();
+                            let _ = tx.execute_batch("SAVEPOINT ra_spawn_child");
+                            match super::master_case_planning::issue_activity_worker(
+                                &tx,
+                                work_id,
+                                &manifest_val,
+                                &activity_key,
+                                &prev_objective,
+                                &exp_str,
+                                &proposal_digest,
+                                now,
+                            ) {
+                                Ok(()) => {
+                                    let _ = tx.execute_batch("RELEASE ra_spawn_child");
+                                    spawned_child_task_id = tx
+                                        .query_row(
+                                            "SELECT task_id FROM master_case_activity_workers
+                                             WHERE work_id = ?1 AND activity_id = ?2
+                                             ORDER BY rowid DESC LIMIT 1",
+                                            params![work_id, activity_key],
+                                            |r| r.get(0),
+                                        )
+                                        .optional()?;
+                                }
+                                Err(_) => {
+                                    let _ = tx.execute_batch("ROLLBACK TO ra_spawn_child; RELEASE ra_spawn_child");
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let next_gen = latest_gen + 1;
                 let updated = tx.execute(
                     "UPDATE master_planning_dispatch
@@ -1177,12 +1245,25 @@ impl Store {
                         work_id
                     ],
                 )?;
-                if updated > 0 {
+                if updated > 0 || spawned_child_task_id.is_some() {
                     wakeup_triggered = true;
                     resumed_work_generation = Some(next_gen);
                 }
             }
         }
+
+        let final_verification_note = if let Some(cid) = spawned_child_task_id {
+            Some(format!(
+                "已派发续跑子任务 TSK-{cid:04}，执行机正在领取执行{}",
+                if effective_mode == "manual_takeover" {
+                    "（请留意本机即将弹出的隔离 Chrome 登录窗口）"
+                } else {
+                    "（将自动代填账号并复核）"
+                }
+            ))
+        } else {
+            verification_note
+        };
 
         tx.execute(
             "UPDATE runtime_assist_requests
@@ -1202,7 +1283,7 @@ impl Store {
                 closed_reason,
                 next_affinity,
                 resumed_work_generation,
-                verification_note,
+                final_verification_note,
                 assist_id
             ],
         )?;
@@ -1220,6 +1301,7 @@ impl Store {
                     "mode": effective_mode,
                     "wakeup_triggered": wakeup_triggered,
                     "resumed_work_generation": resumed_work_generation,
+                    "spawned_child_task_id": spawned_child_task_id,
                     "task_paused": task_is_paused
                 })
                 .to_string(),
@@ -1236,6 +1318,7 @@ impl Store {
             "affinity_node_id": next_affinity,
             "wakeup_triggered": wakeup_triggered,
             "resumed_work_generation": resumed_work_generation,
+            "spawned_child_task_id": spawned_child_task_id,
             "wakeup_deferred_reason": if task_is_paused { Some("task_paused") } else { None },
             "version": cur_ver + 1,
         }))
