@@ -243,34 +243,63 @@ pub(crate) fn project_task_summary(
         .unwrap_or(None)
             == Some(1)
     };
-    let has_open_assist_request: bool = if terminal {
-        false
+    let latest_login_assist_state: Option<String> = if terminal {
+        None
     } else {
         db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runtime_assist_requests
-             WHERE task_id = ?1 AND kind = 'login' AND state IN ('pending', 'in_progress', 'verifying'))",
+            "SELECT state FROM runtime_assist_requests
+             WHERE task_id = ?1 AND kind = 'login'
+             ORDER BY updated_at DESC, rowid DESC LIMIT 1",
             [task_id],
             |r| r.get(0),
         )
-        .unwrap_or(false)
+        .optional()
+        .unwrap_or(None)
     };
-    let has_browser_assist =
-        has_running_browser_assist || has_submitted_login_block || has_open_assist_request;
+    let latest_non_login_assist_kind: Option<String> = if terminal {
+        None
+    } else {
+        db.query_row(
+            "SELECT kind FROM runtime_assist_requests
+             WHERE task_id = ?1 AND kind IN ('material', 'decision')
+               AND state IN ('pending', 'in_progress', 'verifying', 'interrupted')
+             ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+            [task_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None)
+    };
+    let assist_resolved_or_closed = matches!(
+        latest_login_assist_state.as_deref(),
+        Some("resolved" | "resumed" | "closed")
+    );
+    let has_open_assist_request = matches!(
+        latest_login_assist_state.as_deref(),
+        Some("pending" | "in_progress" | "verifying" | "interrupted")
+    );
+    let assist_interrupted = latest_login_assist_state.as_deref() == Some("interrupted");
+    // De-sticking rule: once a login assist has been resolved, resumed, or closed (skipped),
+    // suppress stale submitted `login_required` attempts so the task returns to active flow.
+    let has_browser_assist = has_running_browser_assist
+        || has_open_assist_request
+        || (has_submitted_login_block && !assist_resolved_or_closed);
 
     let has_open_clarification: bool = if terminal {
         false
     } else {
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM leader_plans l
-             WHERE l.task_id = ?1
-               AND l.version = (SELECT MAX(version) FROM leader_plans WHERE task_id = ?1)
-               AND l.status = 'needs_clarification'
-               AND NOT EXISTS(SELECT 1 FROM leader_plan_clarifications c
-                              WHERE c.task_id = l.task_id AND c.version = l.version))",
-            [task_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(false)
+        latest_non_login_assist_kind.is_some()
+            || db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM leader_plans l
+                 WHERE l.task_id = ?1
+                   AND l.version = (SELECT MAX(version) FROM leader_plans WHERE task_id = ?1)
+                   AND l.status = 'needs_clarification'
+                   AND NOT EXISTS(SELECT 1 FROM leader_plan_clarifications c
+                                  WHERE c.task_id = l.task_id AND c.version = l.version))",
+                [task_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
     };
 
     if matches!(effective_status.as_str(), "in_progress" | "pending_dispatch")
@@ -282,7 +311,13 @@ pub(crate) fn project_task_summary(
     let action_badge = if draining != 0 {
         Some(json!({"code": "exit_unconfirmed", "label": "退出待确认"}))
     } else if has_browser_assist {
-        Some(json!({"code": "awaiting_assist", "label": "待登录协助"}))
+        Some(json!({
+            "code": "awaiting_assist",
+            "label": if assist_interrupted { "协作已中断（待恢复）" } else { "待登录协助" },
+            "interrupted": assist_interrupted
+        }))
+    } else if latest_non_login_assist_kind.as_deref() == Some("material") {
+        Some(json!({"code": "awaiting_material", "label": "待补齐材料"}))
     } else if has_open_clarification {
         Some(json!({"code": "awaiting_clarification", "label": "待补充澄清"}))
     } else {

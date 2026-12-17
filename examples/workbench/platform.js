@@ -8111,28 +8111,33 @@
     const unifiedPending=proj.action_badge?.label||controlPending;
     const parentLinkHtml=proj.parent_task?rowLink(proj.parent_task.id,proj.parent_task.display_code+"（"+proj.parent_task.effective_status_label+"）"):"";
     const assistsList=directDetail.runtime_assists||[];
-    const assistStateLabels={pending:"待协助",in_progress:"办理中",verifying:"验证中",resolved:"已提供凭据·待接续",resumed:"已验证并接续",closed:"已关闭"};
-    const assistModeLabels={existing_identity:"已有测试身份",temporary_credential:"临时凭据",manual_takeover:"本机我来登录",skipped:"已裁决跳过"};
-    const assistPanel=(assistsList.length || proj.action_badge?.code==="awaiting_assist") ? panel("运行时登录协助",
+    const assistStateLabels={pending:"待协助",in_progress:"办理中",verifying:"验证中",interrupted:"协作已中断·待恢复",resolved:"已提供凭据·待接续",resumed:"已验证并接续",closed:"已关闭"};
+    const assistModeLabels={existing_identity:"已有测试身份",temporary_credential:"临时凭据",manual_takeover:"本机我来登录",provide_material:"已补齐材料",provide_decision:"已提交澄清",skip:"已裁决跳过",skipped:"已裁决跳过"};
+    const assistPanel=(assistsList.length || ["awaiting_assist","awaiting_material"].includes(proj.action_badge?.code)) ? panel("运行时协作与恢复",
       (assistsList.length ? listing(["状态","目标站点","方式/身份","说明","操作"],assistsList.map(a=>{
         const open=!["closed","resumed"].includes(a.state);
         const payload=v=>esc(JSON.stringify({id:a.id,version:a.version,task_id:task.id,workspace_id:task.workspace_id,project_id:task.project_id,target_origin:a.target_origin,mode:v}));
         const ops=open ? '<div class="cluster">'+
-          '<button type="button" class="btn btn-sm btn-primary" data-action="platform_assist_resolve" data-value="'+payload("existing_identity")+'">选已有身份</button>'+
-          '<button type="button" class="btn btn-sm btn-outline-primary" data-action="platform_assist_resolve" data-value="'+payload("temporary_credential")+'">临时凭据</button>'+
-          '<button type="button" class="btn btn-sm btn-outline-secondary" data-action="platform_assist_resolve" data-value="'+payload("manual_takeover")+'">本机我来登录</button>'+
-          '<button type="button" class="btn btn-sm btn-outline-warning" data-action="platform_assist_resolve" data-value="'+payload("skip")+'">跳过</button>'+
+          (a.kind==="login" ? (
+            '<button type="button" class="btn btn-sm btn-primary" data-action="platform_assist_resolve" data-value="'+payload("existing_identity")+'">选已有身份</button>'+
+            '<button type="button" class="btn btn-sm btn-outline-primary" data-action="platform_assist_resolve" data-value="'+payload("temporary_credential")+'">临时凭据</button>'+
+            '<button type="button" class="btn btn-sm btn-outline-secondary" data-action="platform_assist_resolve" data-value="'+payload("manual_takeover")+'">本机我来登录</button>'
+          ) : (
+            '<button type="button" class="btn btn-sm btn-primary" data-action="platform_assist_resolve" data-value="'+payload(a.kind==="material"?"provide_material":"provide_decision")+'">补充并恢复</button>'
+          ))+
+          '<button type="button" class="btn btn-sm btn-outline-warning" data-action="platform_assist_resolve" data-value="'+payload("skip")+'">跳过收口</button>'+
         '</div>' : '<span class="text-secondary small">已完成</span>';
+        const badgeCls=a.state==="interrupted"?"bg-danger-lt":(open?"bg-warning-lt":"bg-success-lt");
         return [
-          '<span class="badge '+(open?"bg-warning-lt":"bg-success-lt")+'">'+esc(assistStateLabels[a.state]||a.state)+'</span>',
+          '<span class="badge '+badgeCls+'">'+esc(assistStateLabels[a.state]||a.state)+'</span>',
           esc(a.target_origin||a.target_url||"—"),
           esc((assistModeLabels[a.resolution_mode]||"待选择")+(a.identity_alias?" · "+a.identity_alias+" ("+a.identity_username_masked+")":"")),
           esc(a.verification_summary||a.closed_reason||a.affected_summary||"—"),
           ops
         ];
       }),"暂无协助记录") :
-      '<p class="mb-2">当前任务因目标系统需要登录而暂停依赖登录的检查。可在此选择空间/项目测试身份、临时提供凭据或本机接管登录（密码绝不进入模型或聊天）。</p>'+
-      '<div class="cluster"><button type="button" class="btn btn-sm btn-primary" data-action="platform_assist_open" data-value="'+esc(JSON.stringify({task_id:task.id,workspace_id:task.workspace_id}))+'">发起登录协助办理</button>'+
+      '<p class="mb-2">当前任务因目标系统需要登录或外部协助而暂停。可在此选择空间/项目测试身份、临时提供凭据、本机接管登录或跳过收口（密码绝不进入模型或聊天）。</p>'+
+      '<div class="cluster"><button type="button" class="btn btn-sm btn-primary" data-action="platform_assist_open" data-value="'+esc(JSON.stringify({task_id:task.id,workspace_id:task.workspace_id}))+'">发起协助恢复办理</button>'+
       btn("管理测试身份库","platform_test_identities","")+'</div>')
     ) : "";
     const subtasksList=directDetail.subtasks||[];
@@ -10555,6 +10560,17 @@
           });
           notice("已切换为本机人工接管登录，下一次执行将打开隔离 Chrome 窗口由您完成登录。");
           await runAction("refresh",String(p.task_id));
+          return;
+        }
+        if(p.mode==="provide_material"||p.mode==="provide_decision"){
+          const title=p.mode==="provide_material"?"补齐缺失材料并恢复":"提交澄清答复并恢复";
+          platformDialog(title,"<p>提交后将自动唤醒规划节点以新代次接续执行。</p>",noteInput("补充内容或澄清结论"),"提交并恢复",async form=>{
+            await request("/v1/workbench/runtime-assists/"+encodeURIComponent(p.id)+"/resolve",{
+              expected_version:p.version,mode:p.mode,note:form.get("note")
+            });
+            notice("已提交协助内容并触发续跑衔接。");
+            await runAction("refresh",String(p.task_id));
+          });
           return;
         }
         if(p.mode==="skip"){

@@ -197,6 +197,8 @@ pub(crate) fn routes(workspace_enabled: bool, engineering_mode: bool) -> Router<
             get(runtime_assists).post(open_runtime_assist))
         .route("/v1/workbench/runtime-assists/{id}/resolve",
             post(resolve_runtime_assist))
+        .route("/v1/workbench/runtime-assists/{id}/interrupt",
+            post(interrupt_runtime_assist))
         .route("/v1/workbench/scoped-duty-sources/{source}/revoke",post(revoke_duty_source))
         .route("/v1/workbench/memberships",get(membership_directory).post(membership_change))
         .route("/v1/workbench/master-planning/{id}/release",get(master_release_preview).post(master_plan_release))
@@ -361,6 +363,9 @@ async fn runtime_assists(
         } else if !ident.superadministrator {
             return Err(Error::BadRequest("workspace_id or task_id required"));
         }
+        if let Some(tid) = query.task_id {
+            let _ = db.backfill_interrupted_login_assist(tid, &ident.principal_id, now);
+        }
         let items = db.list_runtime_assists(query.workspace_id.as_deref(), query.task_id)?;
         Ok(serde_json::json!({"items": items}))
     })
@@ -396,6 +401,34 @@ async fn resolve_runtime_assist(
         let ws = db.assist_workspace_id(&id)?;
         db.authorize_runtime_assist_scope(&ident, &ws, false)?;
         db.resolve_runtime_assist(&id, &ident.principal_id, input, now)
+    })
+    .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(res)))
+}
+
+#[derive(Deserialize)]
+struct InterruptAssistInput {
+    #[serde(default)]
+    reason: String,
+}
+
+async fn interrupt_runtime_assist(
+    State(store): State<SharedStore>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<InterruptAssistInput>,
+) -> Result<impl IntoResponse, Error> {
+    let token = bearer(&headers)?;
+    let res = stored(store, move |db, now| {
+        let ident = account(db, &token, now)?;
+        let ws = db.assist_workspace_id(&id)?;
+        db.authorize_runtime_assist_scope(&ident, &ws, false)?;
+        let reason = if input.reason.trim().is_empty() {
+            "协作会话已标记中断，等待冷恢复"
+        } else {
+            input.reason.trim()
+        };
+        db.mark_runtime_assist_interrupted(&id, &ident.principal_id, reason, now)
     })
     .await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(res)))

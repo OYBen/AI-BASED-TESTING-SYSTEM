@@ -61,10 +61,13 @@ CREATE TABLE runtime_assist_requests (
     target_url TEXT NOT NULL,
     required_role TEXT NOT NULL DEFAULT '',
     affected_summary TEXT NOT NULL DEFAULT '',
-    state TEXT NOT NULL CHECK(state IN ('pending', 'in_progress', 'verifying', 'resolved', 'resumed', 'closed')),
-    resolution_mode TEXT CHECK(resolution_mode IN ('existing_identity', 'temporary_credential', 'manual_takeover', 'skipped')),
+    state TEXT NOT NULL CHECK(state IN ('pending', 'in_progress', 'verifying', 'interrupted', 'resolved', 'resumed', 'closed')),
+    resolution_mode TEXT CHECK(resolution_mode IN ('existing_identity', 'temporary_credential', 'manual_takeover', 'provide_material', 'provide_decision', 'skip', 'skipped')),
     identity_id TEXT REFERENCES workspace_test_identities(id),
     temporary_secret_ref TEXT REFERENCES runtime_assist_sealed_secrets(reference),
+    source_attempt_id INTEGER REFERENCES attempts(id),
+    affinity_node_id TEXT,
+    resumed_work_generation INTEGER,
     claimed_by TEXT,
     claimed_at INTEGER,
     version INTEGER NOT NULL DEFAULT 1,
@@ -77,6 +80,9 @@ CREATE TABLE runtime_assist_requests (
 
 CREATE INDEX idx_runtime_assist_task ON runtime_assist_requests(task_id, kind, state);
 CREATE INDEX idx_runtime_assist_ws ON runtime_assist_requests(workspace_id, state, updated_at DESC);
+CREATE UNIQUE INDEX uq_runtime_assist_active_slot
+    ON runtime_assist_requests(task_id, activity_id, target_origin)
+    WHERE state IN ('pending', 'in_progress', 'verifying', 'interrupted');
 
 CREATE TABLE runtime_assist_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

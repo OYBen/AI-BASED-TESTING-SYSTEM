@@ -212,6 +212,12 @@ pub struct CreateAssistInput {
     pub required_role: String,
     #[serde(default)]
     pub affected_summary: String,
+    #[serde(default)]
+    pub source_attempt_id: Option<i64>,
+    #[serde(default)]
+    pub affinity_node_id: Option<String>,
+    #[serde(default)]
+    pub checkpoint_json: Option<String>,
 }
 
 fn default_activity() -> String {
@@ -224,11 +230,13 @@ fn default_kind() -> String {
 #[derive(Debug, Deserialize)]
 pub struct ResolveAssistInput {
     pub expected_version: i64,
-    pub mode: String, // "existing_identity" | "temporary_credential" | "manual_takeover" | "skip"
+    pub mode: String, // "existing_identity" | "temporary_credential" | "manual_takeover" | "provide_material" | "provide_decision" | "skip"
     pub identity_id: Option<String>,
     pub username: Option<String>,
     pub password: Option<String>,
     pub note: Option<String>,
+    #[serde(default)]
+    pub affinity_node_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -236,6 +244,7 @@ pub struct LeaseCredentialInput {
     pub task_id: i64,
     pub generation: i64,
     pub target_origin: String,
+    #[allow(dead_code)]
     pub target_url: Option<String>,
     pub required_role: Option<String>,
 }
@@ -244,7 +253,7 @@ pub struct LeaseCredentialInput {
 pub struct ReportAssistInput {
     pub task_id: i64,
     pub generation: i64,
-    pub event: String, // "login_required" | "login_verified" | "login_failed"
+    pub event: String, // "login_required" | "login_verified" | "login_failed" | "interrupted"
     pub target_url: String,
     pub assist_id: Option<String>,
     pub identity_id: Option<String>,
@@ -675,7 +684,7 @@ impl Store {
                     r.state, r.resolution_mode, r.identity_id, i.alias, i.username_masked,
                     r.claimed_by, r.claimed_at, r.version, r.verification_summary,
                     r.closed_reason, r.created_at, r.updated_at,
-                    p.task_display_code
+                    p.task_display_code, r.source_attempt_id, r.affinity_node_id, r.resumed_work_generation
              FROM runtime_assist_requests r
              LEFT JOIN workspace_test_identities i ON i.id = r.identity_id
              LEFT JOIN task_effective_projection p ON p.task_id = r.task_id
@@ -710,6 +719,9 @@ impl Store {
                     "created_at": r.get::<_, i64>(20)?,
                     "updated_at": r.get::<_, i64>(21)?,
                     "task_display_code": r.get::<_, Option<String>>(22)?,
+                    "source_attempt_id": r.get::<_, Option<i64>>(23)?,
+                    "affinity_node_id": r.get::<_, Option<String>>(24)?,
+                    "resumed_work_generation": r.get::<_, Option<i64>>(25)?,
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -738,17 +750,28 @@ impl Store {
         let existing: Option<(String, String, i64)> = tx
             .query_row(
                 "SELECT id, state, version FROM runtime_assist_requests
-                 WHERE task_id = ?1 AND activity_id = ?2 AND kind = ?3 AND target_origin = ?4
-                   AND required_role = ?5 AND state IN ('pending', 'in_progress', 'verifying', 'resolved')
+                 WHERE task_id = ?1 AND activity_id = ?2 AND target_origin = ?3
+                   AND state IN ('pending', 'in_progress', 'verifying', 'interrupted', 'resolved')
                  ORDER BY updated_at DESC LIMIT 1",
-                params![root, input.activity_id, input.kind, target_origin, input.required_role.trim()],
+                params![root, input.activity_id, target_origin],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
         if let Some((id, state, version)) = existing {
             tx.execute(
-                "UPDATE runtime_assist_requests SET updated_at = ?1, affected_summary = CASE WHEN ?2 <> '' THEN ?2 ELSE affected_summary END WHERE id = ?3",
-                params![now, input.affected_summary.trim(), id],
+                "UPDATE runtime_assist_requests
+                 SET updated_at = ?1,
+                     affected_summary = CASE WHEN ?2 <> '' THEN ?2 ELSE affected_summary END,
+                     source_attempt_id = COALESCE(?3, source_attempt_id),
+                     checkpoint_json = COALESCE(?4, checkpoint_json)
+                 WHERE id = ?5",
+                params![
+                    now,
+                    input.affected_summary.trim(),
+                    input.source_attempt_id,
+                    input.checkpoint_json,
+                    id
+                ],
             )?;
             tx.commit()?;
             return Ok(json!({"id": id, "task_id": root, "state": state, "version": version, "merged": true}));
@@ -757,8 +780,9 @@ impl Store {
         tx.execute(
             "INSERT INTO runtime_assist_requests(
                 id, workspace_id, project_id, task_id, activity_id, kind, target_origin, target_url,
-                required_role, affected_summary, state, version, created_at, updated_at
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'pending',1,?11,?11)",
+                required_role, affected_summary, state, source_attempt_id, affinity_node_id, checkpoint_json,
+                version, created_at, updated_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'pending',?11,?12,?13,1,?14,?14)",
             params![
                 id,
                 workspace_id,
@@ -770,15 +794,168 @@ impl Store {
                 input.target_url.trim(),
                 input.required_role.trim(),
                 input.affected_summary.trim(),
+                input.source_attempt_id,
+                input.affinity_node_id,
+                input.checkpoint_json,
                 now
             ],
         )?;
         tx.execute(
             "INSERT INTO runtime_assist_events(assist_id, event, actor_id, detail, created_at) VALUES(?1,'opened',?2,?3,?4)",
-            params![id, actor, json!({"target_origin": target_origin}).to_string(), now],
+            params![
+                id,
+                actor,
+                json!({"target_origin": target_origin, "source_attempt_id": input.source_attempt_id}).to_string(),
+                now
+            ],
         )?;
         tx.commit()?;
         Ok(json!({"id": id, "task_id": root, "state": "pending", "version": 1, "merged": false}))
+    }
+
+    /// Cold-recovery helper: if a non-terminal task has a latest submitted `login_required`
+    /// attempt with no runtime_assist_requests record yet (e.g., pre-Schema-122 tasks like TSK-0022),
+    /// materialize an `interrupted` assist request anchored to that source attempt.
+    pub fn backfill_interrupted_login_assist(
+        &mut self,
+        task_id: i64,
+        actor: &str,
+        now: i64,
+    ) -> Result<Option<Value>, Error> {
+        let tx = self.db.transaction()?;
+        let root = root_task_id(&tx, task_id)?;
+        let already: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_assist_requests WHERE task_id = ?1 AND kind = 'login')",
+            [root],
+            |r| r.get(0),
+        )?;
+        if already {
+            return Ok(None);
+        }
+        let proj: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT effective_status, draining FROM task_effective_projection WHERE task_id = ?1",
+                [root],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((eff_status, draining)) = proj else {
+            return Ok(None);
+        };
+        if matches!(eff_status.as_str(), "completed" | "failed" | "cancelled") || draining != 0 {
+            return Ok(None);
+        }
+        let blocked: Option<(i64, String, String, Option<String>)> = tx
+            .query_row(
+                "SELECT e.id, e.runner_id, COALESCE(a.activity_id, 'browser_exploration'), e.checkpoint
+                 FROM master_case_activity_workers a
+                 JOIN master_planning_work w ON w.id = a.work_id
+                 JOIN attempts e ON e.task_id = a.task_id
+                 WHERE w.task_id = ?1
+                   AND e.status = 'submitted'
+                   AND e.outcome = 'inconclusive'
+                   AND json_extract(e.checkpoint, '$.browser_observation') = 'login_required'
+                 ORDER BY e.id DESC
+                 LIMIT 1",
+                [root],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((attempt_id, runner_id, activity_id, checkpoint_json)) = blocked else {
+            return Ok(None);
+        };
+        let scope: Option<(String, Option<String>, String)> = tx
+            .query_row(
+                "SELECT s.workspace_id, s.delivery_project_id, t.objective
+                 FROM task_scopes s JOIN tasks t ON t.id = s.task_id
+                 WHERE s.task_id = ?1",
+                [root],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((workspace_id, project_id, objective)) = scope else {
+            return Ok(None);
+        };
+        let target_url = objective
+            .split_whitespace()
+            .find(|tok| tok.starts_with("http://") || tok.starts_with("https://"))
+            .unwrap_or("http://127.0.0.1:8791/workbench")
+            .trim_end_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '。' | '，'));
+        let target_origin = normalize_origin(target_url)?;
+        let id = new_uuid_v4()?;
+        tx.execute(
+            "INSERT INTO runtime_assist_requests(
+                id, workspace_id, project_id, task_id, activity_id, kind, target_origin, target_url,
+                required_role, affected_summary, state, source_attempt_id, affinity_node_id, checkpoint_json,
+                version, created_at, updated_at
+             ) VALUES(?1,?2,?3,?4,?5,'login',?6,?7,'','历史尝试命中登录页后已终态提交，协作中断待冷恢复','interrupted',?8,?9,?10,1,?11,?11)",
+            params![
+                id,
+                workspace_id,
+                project_id,
+                root,
+                activity_id,
+                target_origin,
+                target_url,
+                attempt_id,
+                runner_id,
+                checkpoint_json,
+                now
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO runtime_assist_events(assist_id, event, actor_id, detail, created_at) VALUES(?1,'backfilled_interrupted',?2,?3,?4)",
+            params![id, actor, json!({"source_attempt_id": attempt_id}).to_string(), now],
+        )?;
+        tx.commit()?;
+        Ok(Some(json!({
+            "id": id,
+            "task_id": root,
+            "state": "interrupted",
+            "source_attempt_id": attempt_id,
+            "target_origin": target_origin,
+            "version": 1
+        })))
+    }
+
+    pub fn mark_runtime_assist_interrupted(
+        &mut self,
+        assist_id: &str,
+        actor: &str,
+        reason: &str,
+        now: i64,
+    ) -> Result<Value, Error> {
+        let tx = self.db.transaction()?;
+        let cur: Option<(i64, String, i64)> = tx
+            .query_row(
+                "SELECT task_id, state, version FROM runtime_assist_requests WHERE id = ?1",
+                [assist_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((task_id, state, version)) = cur else {
+            return Err(Error::NotFound);
+        };
+        if matches!(state.as_str(), "closed" | "resumed") {
+            return Err(Error::Conflict("assist request cannot be marked interrupted in current state"));
+        }
+        tx.execute(
+            "UPDATE runtime_assist_requests
+             SET state = 'interrupted', verification_summary = ?1, version = version + 1, updated_at = ?2
+             WHERE id = ?3",
+            params![reason, now, assist_id],
+        )?;
+        tx.execute(
+            "INSERT INTO runtime_assist_events(assist_id, event, actor_id, detail, created_at) VALUES(?1,'interrupted',?2,?3,?4)",
+            params![assist_id, actor, json!({"previous_state": state, "reason": reason}).to_string(), now],
+        )?;
+        tx.commit()?;
+        Ok(json!({
+            "id": assist_id,
+            "task_id": task_id,
+            "state": "interrupted",
+            "version": version + 1
+        }))
     }
 
     pub fn resolve_runtime_assist(
@@ -789,15 +966,15 @@ impl Store {
         now: i64,
     ) -> Result<Value, Error> {
         let tx = self.db.transaction()?;
-        let row: Option<(String, Option<String>, i64, String, String, i64, Option<String>)> = tx
+        let row: Option<(String, Option<String>, i64, String, String, i64, Option<String>, Option<i64>, Option<String>)> = tx
             .query_row(
-                "SELECT workspace_id, project_id, task_id, target_origin, state, version, temporary_secret_ref
+                "SELECT workspace_id, project_id, task_id, target_origin, state, version, temporary_secret_ref, source_attempt_id, affinity_node_id
                  FROM runtime_assist_requests WHERE id = ?1",
                 [assist_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
             )
             .optional()?;
-        let Some((workspace_id, _project_id, task_id, target_origin, cur_state, cur_ver, old_temp_ref)) = row else {
+        let Some((workspace_id, _project_id, task_id, target_origin, cur_state, cur_ver, old_temp_ref, source_attempt_id, cur_affinity)) = row else {
             return Err(Error::NotFound);
         };
         if cur_state == "closed" {
@@ -806,7 +983,26 @@ impl Store {
         if cur_ver != input.expected_version {
             return Err(Error::Conflict("assist request version conflict, refresh and retry"));
         }
-        let (next_state, next_identity, next_temp_ref, closed_reason): (&str, Option<String>, Option<String>, Option<String>) =
+        // Safety redlines (RA-06): block recovery on terminal tasks or unconfirmed exit (draining=1)
+        let task_guard: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT effective_status, draining FROM task_effective_projection WHERE task_id = ?1",
+                [task_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let mut task_is_paused = false;
+        if let Some((eff_status, draining)) = task_guard {
+            if matches!(eff_status.as_str(), "completed" | "failed" | "cancelled") {
+                return Err(Error::Conflict("terminal task cannot be recovered via runtime assist"));
+            }
+            if draining != 0 {
+                return Err(Error::Conflict("task exit is unconfirmed; reconcile before resuming"));
+            }
+            task_is_paused = eff_status == "paused";
+        }
+        let mut next_affinity = cur_affinity;
+        let (next_state, next_identity, next_temp_ref, closed_reason, verification_note): (&str, Option<String>, Option<String>, Option<String>, Option<String>) =
             match input.mode.as_str() {
                 "existing_identity" => {
                     let iid = input
@@ -830,16 +1026,40 @@ impl Store {
                     if !origin_allowed(&origins, &target_origin) {
                         return Err(Error::Forbidden("selected test identity is not allowed for target origin"));
                     }
-                    ("resolved", Some(iid.to_owned()), None, None)
+                    next_affinity = None;
+                    ("resolved", Some(iid.to_owned()), None, None, None)
                 }
                 "temporary_credential" => {
                     let u = input.username.as_deref().unwrap_or("");
                     let p = input.password.as_deref().unwrap_or("");
                     let sref = seal_credential_payload(&tx, u, p, now)?;
-                    ("resolved", None, Some(sref), None)
+                    next_affinity = None;
+                    ("resolved", None, Some(sref), None, None)
                 }
-                "manual_takeover" => ("in_progress", None, None, None),
-                "skip" => (
+                "manual_takeover" => {
+                    if let Some(node) = input.affinity_node_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                        next_affinity = Some(node.trim().to_owned());
+                    } else if next_affinity.is_none()
+                        && let Some(att_id) = source_attempt_id
+                    {
+                        next_affinity = tx
+                            .query_row("SELECT runner_id FROM attempts WHERE id = ?1", [att_id], |r| r.get(0))
+                            .optional()?;
+                    }
+                    ("in_progress", None, None, None, None)
+                }
+                "provide_material" | "provide_decision" => {
+                    let summary = input
+                        .note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or(Error::BadRequest("note required for material or decision resolution"))?
+                        .to_owned();
+                    next_affinity = None;
+                    ("resolved", None, None, None, Some(summary))
+                }
+                "skip" | "skipped" => (
                     "closed",
                     None,
                     None,
@@ -852,15 +1072,53 @@ impl Store {
                             .unwrap_or("经办人裁决跳过需登录项，保留未覆盖说明")
                             .to_owned(),
                     ),
+                    None,
                 ),
                 _ => return Err(Error::BadRequest("unsupported resolution mode")),
             };
 
+        // Cold-recovery planning wake-up: advance master_planning_dispatch when resolved or skipped (unless task is paused)
+        let mut wakeup_triggered = false;
+        let mut resumed_work_generation: Option<i64> = None;
+        if matches!(next_state, "resolved" | "closed") && !task_is_paused {
+            let work_row: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT w.id, COALESCE((SELECT MAX(generation) FROM master_planning_leases WHERE work_id = w.id), 0)
+                     FROM master_planning_work w
+                     WHERE w.task_id = ?1 AND w.state = 'ready'
+                     ORDER BY w.id DESC LIMIT 1",
+                    [task_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((work_id, latest_gen)) = work_row {
+                let next_gen = latest_gen + 1;
+                let updated = tx.execute(
+                    "UPDATE master_planning_dispatch
+                     SET version = version + 1, opened_at = ?1, deadline = ?2, reason = ?3
+                     WHERE work_id = ?4",
+                    params![
+                        now,
+                        now + 60,
+                        format!("runtime_assist:{}", input.mode),
+                        work_id
+                    ],
+                )?;
+                if updated > 0 {
+                    wakeup_triggered = true;
+                    resumed_work_generation = Some(next_gen);
+                }
+            }
+        }
+
         tx.execute(
             "UPDATE runtime_assist_requests
              SET state=?1, resolution_mode=?2, identity_id=?3, temporary_secret_ref=?4,
-                 claimed_by=?5, claimed_at=?6, closed_reason=?7, version=version+1, updated_at=?6
-             WHERE id=?8",
+                 claimed_by=?5, claimed_at=?6, closed_reason=?7, affinity_node_id=?8,
+                 resumed_work_generation=COALESCE(?9, resumed_work_generation),
+                 verification_summary=COALESCE(?10, verification_summary),
+                 version=version+1, updated_at=?6
+             WHERE id=?11",
             params![
                 next_state,
                 input.mode,
@@ -869,6 +1127,9 @@ impl Store {
                 actor,
                 now,
                 closed_reason,
+                next_affinity,
+                resumed_work_generation,
+                verification_note,
                 assist_id
             ],
         )?;
@@ -881,7 +1142,14 @@ impl Store {
                 assist_id,
                 format!("resolved:{}", input.mode),
                 actor,
-                json!({"state": next_state, "mode": input.mode}).to_string(),
+                json!({
+                    "state": next_state,
+                    "mode": input.mode,
+                    "wakeup_triggered": wakeup_triggered,
+                    "resumed_work_generation": resumed_work_generation,
+                    "task_paused": task_is_paused
+                })
+                .to_string(),
                 now
             ],
         )?;
@@ -891,6 +1159,10 @@ impl Store {
             "task_id": task_id,
             "state": next_state,
             "resolution_mode": input.mode,
+            "affinity_node_id": next_affinity,
+            "wakeup_triggered": wakeup_triggered,
+            "resumed_work_generation": resumed_work_generation,
+            "wakeup_deferred_reason": if task_is_paused { Some("task_paused") } else { None },
             "version": cur_ver + 1,
         }))
     }
@@ -927,22 +1199,37 @@ impl Store {
         };
 
         // Priority 1: Explicit runtime assist resolution on this task & origin
-        let assist: Option<(String, String, Option<String>, Option<String>)> = self
+        let assist: Option<(String, String, Option<String>, Option<String>, Option<String>)> = self
             .db
             .query_row(
-                "SELECT id, resolution_mode, identity_id, temporary_secret_ref
+                "SELECT id, resolution_mode, identity_id, temporary_secret_ref, affinity_node_id
                  FROM runtime_assist_requests
                  WHERE task_id = ?1 AND kind = 'login' AND target_origin = ?2
                    AND state IN ('resolved', 'in_progress') AND resolution_mode IS NOT NULL
                  ORDER BY updated_at DESC LIMIT 1",
                 params![root, target_origin],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        if let Some((assist_id, mode, identity_id, temp_ref)) = assist {
+        if let Some((assist_id, mode, identity_id, temp_ref, affinity_node)) = assist {
             match mode.as_str() {
                 "manual_takeover" => {
-                    return Ok(json!({"mode": "manual_takeover", "assist_id": assist_id, "root_task_id": root}));
+                    if let Some(expected_node) = affinity_node.as_deref()
+                        && expected_node != runner_id
+                    {
+                        return Ok(json!({
+                            "mode": "affinity_mismatch",
+                            "assist_id": assist_id,
+                            "affinity_node_id": expected_node,
+                            "reason": "manual takeover session is bound to another execution node"
+                        }));
+                    }
+                    return Ok(json!({
+                        "mode": "manual_takeover",
+                        "assist_id": assist_id,
+                        "root_task_id": root,
+                        "affinity_node_id": affinity_node
+                    }));
                 }
                 "temporary_credential" => {
                     if let Some(sref) = temp_ref {
@@ -1072,9 +1359,23 @@ impl Store {
                     affected_summary: input
                         .summary
                         .unwrap_or_else(|| "浏览器探索命中登录页，需要已授权测试身份或本机人工登录接管".to_owned()),
+                    source_attempt_id: Some(attempt_id),
+                    affinity_node_id: None,
+                    checkpoint_json: None,
                 },
                 now,
             ),
+            "interrupted" => {
+                let aid = input
+                    .assist_id
+                    .as_deref()
+                    .ok_or(Error::BadRequest("assist_id required for interrupted event"))?;
+                let reason = input
+                    .summary
+                    .as_deref()
+                    .unwrap_or("执行机协作会话中断或租约到期，等待冷恢复");
+                self.mark_runtime_assist_interrupted(aid, runner_id, reason, now)
+            }
             "login_verified" => {
                 let tx = self.db.transaction()?;
                 if let Some(aid) = input.assist_id.as_deref() {
@@ -1366,6 +1667,7 @@ mod tests {
                     username: Some("tempuser".into()),
                     password: Some("temppass".into()),
                     note: None,
+                    affinity_node_id: None,
                 },
                 310,
             )
@@ -1385,6 +1687,7 @@ mod tests {
                         username: None,
                         password: None,
                         note: None,
+                        affinity_node_id: None,
                     },
                     312,
                 )
@@ -1431,5 +1734,187 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM runtime_assist_sealed_secrets", [], |r| r.get(0))
             .unwrap();
         assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn cold_recovery_backfill_planning_wakeup_and_projection_destick_ra02_ra04() {
+        let (_tmp, mut store) = open_store();
+        // Simulate TSK-0022: parent task 21 with master_planning_work + dispatch + submitted login_required attempt
+        store
+            .db
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 INSERT INTO master_planning_work(id,intake_key,ordinal,attribution_version,task_id,scope_version,manifest,digest,created_by,created_at,state)
+                 VALUES(14,'ik-21',1,1,21,1,'{}','dig-14','u1',100,'ready');
+                 INSERT INTO master_planning_leases(work_id,generation,runner_id,binding_digest,manifest_digest,acquired_at,expires_at,loaded_at,accepted_at)
+                 VALUES(14,3,'runner-1','bd','dig-14',110,230,110,110);
+                 INSERT INTO master_planning_dispatch(work_id,version,tier,priority,opened_at,deadline,skipped,reason,eligible_fingerprint)
+                 VALUES(14,3,0,0,110,170,'[]','lease_replacement','fp');
+                 INSERT INTO master_case_activity_workers(case_id,activity_id,work_id,task_id,proposal_digest)
+                 VALUES(17,'browser-followup-14',14,29,'pdig');
+                 UPDATE attempts SET status='submitted', outcome='inconclusive',
+                        checkpoint='{\"execution_kind\":\"browser_exploration\",\"browser_observation\":\"login_required\"}'
+                 WHERE id=101;
+                 UPDATE tasks SET objective='请探索测试 http://127.0.0.1:8791/workbench?workspace=ws1#tasks' WHERE id=21;
+                 PRAGMA foreign_keys = ON;",
+            )
+            .unwrap();
+
+        // 1. Backfill materializes an `interrupted` assist anchored to source_attempt_id=101
+        let backfilled = store
+            .backfill_interrupted_login_assist(21, "admin-1", 400)
+            .unwrap()
+            .expect("should backfill interrupted assist");
+        assert_eq!(backfilled["state"], "interrupted");
+        assert_eq!(backfilled["source_attempt_id"], 101);
+        let aid = backfilled["id"].as_str().unwrap().to_owned();
+
+        // Projection reflects interrupted state before recovery
+        let before = crate::store::object_projection::project_task_summary(
+            &store.db,
+            21,
+            "请探索测试 http://127.0.0.1:8791/workbench?workspace=ws1#tasks",
+            None,
+            405,
+        )
+        .unwrap();
+        assert_eq!(before["effective_status"], "waiting");
+        assert_eq!(before["action_badge"]["code"], "awaiting_assist");
+        assert_eq!(before["action_badge"]["interrupted"], true);
+
+        // 2. Resolve with temporary credential -> wakes up master_planning_dispatch (version 3 -> 4, gen 4)
+        let resolved = store
+            .resolve_runtime_assist(
+                &aid,
+                "admin-1",
+                ResolveAssistInput {
+                    expected_version: 1,
+                    mode: "temporary_credential".into(),
+                    identity_id: None,
+                    username: Some("qa-admin".into()),
+                    password: Some("qa-pass-999".into()),
+                    note: None,
+                    affinity_node_id: None,
+                },
+                410,
+            )
+            .unwrap();
+        assert_eq!(resolved["state"], "resolved");
+        assert_eq!(resolved["wakeup_triggered"], true);
+        assert_eq!(resolved["resumed_work_generation"], 4);
+
+        let disp_ver: i64 = store
+            .db
+            .query_row("SELECT version FROM master_planning_dispatch WHERE work_id=14", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(disp_ver, 4);
+
+        // 3. Projection de-sticking: old submitted attempt #101 no longer glues task 21 to awaiting_assist!
+        let after = crate::store::object_projection::project_task_summary(
+            &store.db,
+            21,
+            "请探索测试 http://127.0.0.1:8791/workbench?workspace=ws1#tasks",
+            None,
+            415,
+        )
+        .unwrap();
+        assert_ne!(after["action_badge"]["code"], "awaiting_assist");
+    }
+
+    #[test]
+    fn manual_takeover_affinity_and_safety_redlines_ra05_ra06() {
+        let (_tmp, mut store) = open_store();
+        // Open login assist on task 21 with source attempt 101 (runner-1)
+        let opened = store
+            .open_or_merge_runtime_assist(
+                "runner-1",
+                CreateAssistInput {
+                    task_id: 29,
+                    activity_id: "browser_exploration".into(),
+                    kind: "login".into(),
+                    target_url: "http://127.0.0.1:8791/workbench".into(),
+                    required_role: String::new(),
+                    affected_summary: "需要本机接管".into(),
+                    source_attempt_id: Some(101),
+                    affinity_node_id: None,
+                    checkpoint_json: None,
+                },
+                500,
+            )
+            .unwrap();
+        let aid = opened["id"].as_str().unwrap().to_owned();
+
+        // Mark interrupted then reopen via manual_takeover -> binds affinity_node_id = runner-1
+        let inter = store
+            .mark_runtime_assist_interrupted(&aid, "system", "node_disconnected", 505)
+            .unwrap();
+        assert_eq!(inter["state"], "interrupted");
+        assert_eq!(inter["version"], 2);
+
+        let takeover = store
+            .resolve_runtime_assist(
+                &aid,
+                "admin-1",
+                ResolveAssistInput {
+                    expected_version: 2,
+                    mode: "manual_takeover".into(),
+                    identity_id: None,
+                    username: None,
+                    password: None,
+                    note: None,
+                    affinity_node_id: None,
+                },
+                510,
+            )
+            .unwrap();
+        assert_eq!(takeover["state"], "in_progress");
+        assert_eq!(takeover["affinity_node_id"], "runner-1");
+
+        // Another runner (runner-2) MUST get affinity_mismatch, not steal the takeover session
+        store
+            .db
+            .execute_batch(
+                "UPDATE attempts SET status='submitted', outcome='inconclusive' WHERE id=101;
+                 INSERT INTO attempts(id,task_id,runner_id,generation,lease_expires_at,status,checkpoint,role_id)
+                 VALUES(102,29,'runner-2',2,9999,'running','{}','test-worker');",
+            )
+            .unwrap();
+        let mismatch = store
+            .lease_attempt_login_credential(
+                "runner-2",
+                102,
+                LeaseCredentialInput {
+                    task_id: 29,
+                    generation: 2,
+                    target_origin: "http://127.0.0.1:8791".into(),
+                    target_url: None,
+                    required_role: None,
+                },
+                515,
+            )
+            .unwrap();
+        assert_eq!(mismatch["mode"], "affinity_mismatch");
+        assert_eq!(mismatch["affinity_node_id"], "runner-1");
+
+        // Safety redline RA-06: terminal task refuses recovery
+        store
+            .db
+            .execute("UPDATE tasks SET status='submitted', outcome='passed' WHERE id=21", [])
+            .unwrap();
+        let err = store.resolve_runtime_assist(
+            &aid,
+            "admin-1",
+            ResolveAssistInput {
+                expected_version: 3,
+                mode: "skip".into(),
+                identity_id: None,
+                username: None,
+                password: None,
+                note: Some("try on completed".into()),
+                affinity_node_id: None,
+            },
+            520,
+        );
+        assert!(err.is_err());
     }
 }
