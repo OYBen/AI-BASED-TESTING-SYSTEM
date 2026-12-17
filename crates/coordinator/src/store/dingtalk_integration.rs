@@ -378,6 +378,28 @@ impl super::Store {
             "workspace",
             workspace,
         )?;
+        self.dingtalk_integration_status_inner(workspace)
+    }
+
+    pub(crate) fn ops_dingtalk_integration_status(
+        &self,
+        workspace: &str,
+    ) -> Result<serde_json::Value, Error> {
+        let exists: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspaces WHERE id=?1)",
+            [workspace],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(Error::NotFound);
+        }
+        self.dingtalk_integration_status_inner(workspace)
+    }
+
+    fn dingtalk_integration_status_inner(
+        &self,
+        workspace: &str,
+    ) -> Result<serde_json::Value, Error> {
         let permitted = binding_profile().ok().filter(|(profile, formal)| {
             profile
                 .workspaces
@@ -1331,6 +1353,69 @@ impl super::Store {
             secret.as_str()?.to_owned(),
             revision,
         )))
+    }
+
+    pub(crate) fn ops_dingtalk_integration_operation(
+        &mut self,
+        workspace: &str,
+        input: WorkbenchOperation,
+    ) -> Result<serde_json::Value, Error> {
+        const OPS_ACTOR: &str = "system:ops-publisher";
+        match input {
+            WorkbenchOperation::Disable {
+                expected_generation,
+                expected_epoch,
+            } => {
+                let robot = self
+                    .db
+                    .query_row(
+                        "SELECT robot_id FROM dingtalk_integration_owners WHERE workspace_id=?1",
+                        [workspace],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .ok_or(Error::NotFound)?;
+                begin_stop(
+                    &self.db,
+                    workspace,
+                    Cursor {
+                        robot,
+                        generation: expected_generation,
+                        epoch: expected_epoch,
+                    },
+                )?;
+                let _ = self.db.execute(
+                    "INSERT INTO workspace_authorization_audit
+                     (at,principal_id,channel,workspace_id,object_kind,object_id,object_version,action,outcome,reason)
+                     VALUES(?1,?2,'ops',?3,'service_integration','dingtalk',?4,'service_integration.disable','allowed','ops_stop_requested')",
+                    params![crate::unix_seconds()?, OPS_ACTOR, workspace, expected_generation],
+                );
+                self.ops_dingtalk_integration_status(workspace)
+            }
+            WorkbenchOperation::Enable { expected_revision } => {
+                if credentials::in_fixture_mode() {
+                    return Err(Error::Conflict(
+                        "ops enable is unavailable in synthetic fixture mode",
+                    ));
+                }
+                if !crate::dingtalk_host::stream_available() {
+                    return Err(Error::Unavailable(
+                        "managed DingTalk Stream host unavailable",
+                    ));
+                }
+                workspace_inbox::enable_ops(
+                    &mut self.db,
+                    OPS_ACTOR,
+                    workspace,
+                    expected_revision,
+                    current_time_ms()?,
+                )?;
+                self.ops_dingtalk_integration_status(workspace)
+            }
+            WorkbenchOperation::Preflight => Err(Error::BadRequest(
+                "ops channel only supports disable and enable operations",
+            )),
+        }
     }
 
     pub(crate) fn dingtalk_integration_operation(

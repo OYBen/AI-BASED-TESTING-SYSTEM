@@ -8,11 +8,38 @@ use serde_json::{json, Value};
 const SOURCE_CLOCK_SKEW_MS: i64 = 5_000;
 
 pub(super) fn enable(db: &mut Connection, actor: &str, workspace: &str, revision: i64, now: i64) -> Result<Cursor, Error> {
+    enable_inner(db, actor, "workbench", true, workspace, revision, now)
+}
+
+pub(super) fn enable_ops(db: &mut Connection, actor: &str, workspace: &str, revision: i64, now: i64) -> Result<Cursor, Error> {
+    enable_inner(db, actor, "ops", false, workspace, revision, now)
+}
+
+fn enable_inner(
+    db: &mut Connection,
+    actor: &str,
+    channel: &str,
+    require_user_permission: bool,
+    workspace: &str,
+    revision: i64,
+    now: i64,
+) -> Result<Cursor, Error> {
     let config = credentials::load(db, workspace)?
         .ok_or(Error::Conflict("save DingTalk application credentials first"))?;
     let client = config.client_id.clone();
     let cursor = enable_with(db, workspace, revision, now, |tx| {
-        credentials::authorized(tx, actor, workspace)?;
+        if require_user_permission {
+            credentials::authorized(tx, actor, workspace)?;
+        } else {
+            let active: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspaces WHERE id=?1 AND status='active')",
+                [workspace],
+                |r| r.get(0),
+            )?;
+            if !active {
+                return Err(Error::NotFound);
+            }
+        }
         let config = credentials::load(tx, workspace)?
             .filter(|config| config.revision == revision && config.verified_at.is_some())
             .ok_or(Error::Conflict("DingTalk configuration is unverified or changed"))?;
@@ -45,8 +72,8 @@ pub(super) fn enable(db: &mut Connection, actor: &str, workspace: &str, revision
         tx.execute(
             "INSERT INTO workspace_authorization_audit
              (at,principal_id,channel,workspace_id,object_kind,object_id,object_version,action,outcome,reason)
-             VALUES(?1,?2,'workbench',?3,'service_integration','dingtalk',?4,'service_integration.enable','allowed','owner_acquired')",
-            params![now/1000, actor, workspace, revision],
+             VALUES(?1,?2,?3,?4,'service_integration','dingtalk',?5,'service_integration.enable','allowed','owner_acquired')",
+            params![now/1000, actor, channel, workspace, revision],
         )?;
         Ok(())
     })?;

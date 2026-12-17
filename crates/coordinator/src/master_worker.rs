@@ -6,13 +6,25 @@ pub(crate) async fn run(store: SharedStore, process: ProcessConfig, tick: Durati
     loop {
         tokio::time::sleep(tick).await;
         if let Err(error) = step(Arc::clone(&store), Arc::clone(&process)).await {
-            eprintln!(
-                "Master queue step failed: {}",
-                match error {
-                    Error::Internal(_) => "internal",
-                    _ => "rejected",
-                }
-            );
+            let (kind, raw_detail) = match &error {
+                Error::Internal(msg) => ("internal", msg.as_str()),
+                Error::Conflict(msg) => ("conflict", *msg),
+                Error::BadRequest(msg) => ("bad_request", *msg),
+                Error::Forbidden(msg) => ("forbidden", *msg),
+                Error::Unavailable(msg) => ("unavailable", *msg),
+                Error::Unauthorized => ("unauthorized", "unauthorized"),
+                Error::NotFound => ("not_found", "not_found"),
+            };
+            let detail: String = raw_detail.chars().take(256).collect();
+            let ts = unix_seconds().unwrap_or(0);
+            let event = serde_json::json!({
+                "ts": ts,
+                "component": "master_worker",
+                "event": "step_failed",
+                "kind": kind,
+                "detail": detail,
+            });
+            eprintln!("{event}");
         }
     }
 }

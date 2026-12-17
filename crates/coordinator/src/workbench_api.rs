@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{borrow::Cow, path::PathBuf, sync::Arc};
 
 use axum::{
     Extension, Json, Router,
@@ -32,13 +32,38 @@ use crate::{
         workspace_memberships::{MembershipChange,MembershipDecision,MembershipSwitch,FutureMigrationApproval},
         workspace_delegation::{ClientRegistration,DelegationRequest,DelegationChange,EvidencePolicy},
     },
-    stored,
+    stored, stored_read,
 };
 
 #[derive(Clone)]
 struct WorkspaceEnabled(bool);
 #[derive(Clone)]
 struct EngineeringMode(bool);
+#[derive(Clone, Default)]
+pub(crate) struct WorkbenchAssetDir(pub(crate) Option<Arc<PathBuf>>);
+
+fn load_workbench_asset(
+    dir: &WorkbenchAssetDir,
+    filename: &'static str,
+    fallback: &'static str,
+) -> (Cow<'static, str>, bool) {
+    if let Some(base) = &dir.0 {
+        let candidate = base.join(filename);
+        if let Ok(content) = std::fs::read_to_string(&candidate) {
+            return (Cow::Owned(content), true);
+        }
+    }
+    (Cow::Borrowed(fallback), false)
+}
+
+fn resolve_python_bin() -> PathBuf {
+    if let Some(configured) = std::env::var_os("COORDINATOR_PYTHON_BIN")
+        && !configured.is_empty()
+    {
+        return PathBuf::from(configured);
+    }
+    PathBuf::from("python")
+}
 
 pub(crate) fn routes(workspace_enabled: bool, engineering_mode: bool) -> Router<SharedStore> {
     Router::new()
@@ -482,10 +507,24 @@ async fn master_route_change(
     }).await?))
 }
 
-async fn platform_script() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+async fn platform_script(
+    assets: Option<Extension<WorkbenchAssetDir>>,
+) -> impl IntoResponse {
+    let dir = assets.map(|ext| ext.0).unwrap_or_default();
+    let (content, external) = load_workbench_asset(
+        &dir,
+        "platform.js",
         include_str!("../../../examples/workbench/platform.js"),
+    );
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (
+                header::CACHE_CONTROL,
+                if external { "no-store" } else { "no-cache" },
+            ),
+        ],
+        content,
     )
 }
 
@@ -499,10 +538,24 @@ async fn tabler_style() -> impl IntoResponse {
     )
 }
 
-async fn platform_style() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+async fn platform_style(
+    assets: Option<Extension<WorkbenchAssetDir>>,
+) -> impl IntoResponse {
+    let dir = assets.map(|ext| ext.0).unwrap_or_default();
+    let (content, external) = load_workbench_asset(
+        &dir,
+        "platform.css",
         include_str!("../../../examples/workbench/platform.css"),
+    );
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (
+                header::CACHE_CONTROL,
+                if external { "no-store" } else { "no-cache" },
+            ),
+        ],
+        content,
     )
 }
 
@@ -830,7 +883,7 @@ async fn overview(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, Error> {
     let token = bearer(&headers)?;
-    let document = stored(store, move |db, now| {
+    let document = stored_read(store, move |db, now| {
         let mut overview = db.workbench_overview(
             &token,
             &policy,
@@ -875,7 +928,7 @@ async fn workspace_summary(
         return Err(Error::NotFound);
     }
     let token = bearer(&headers)?;
-    let result = stored(store, move |db, now| {
+    let result = stored_read(store, move |db, now| {
         account(db, &token, now)?;
         db.workbench_summary(&token, &query.workspace_id, query.day.as_deref(), query.after.unwrap_or(0), now)
     }).await?;
@@ -1080,7 +1133,7 @@ async fn master_cases(
     };
     let limit = query.limit.unwrap_or(if pending_only { 20 } else { 50 });
     let token=bearer(&headers)?;
-    let result=stored(store,move |db,now|{
+    let result=stored_read(store,move |db,now|{
         let actor=account(db,&token,now)?;
         db.list_master_cases(&actor,&query.workspace_id,query.after.unwrap_or(0),pending_only,descending,limit,now)
     }).await?;
@@ -1107,7 +1160,7 @@ async fn master_case(
 )->Result<impl IntoResponse, Error>{
     if !workspace.0 { return Err(Error::NotFound); }
     let token=bearer(&headers)?;
-    let result=stored(store,move |db,now|{
+    let result=stored_read(store,move |db,now|{
         let actor=account(db,&token,now)?;
         db.read_master_case(&actor,id,now)
     }).await?;
@@ -1355,7 +1408,16 @@ const WORKBENCH_REVISION: &str = if cfg!(feature="access-recovery") {
     "2026-12-14-checklist-r4"
 };
 
-async fn page(Extension(mode): Extension<EngineeringMode>) -> impl IntoResponse {
+async fn page(
+    Extension(mode): Extension<EngineeringMode>,
+    assets: Option<Extension<WorkbenchAssetDir>>,
+) -> impl IntoResponse {
+    let dir = assets.map(|ext| ext.0).unwrap_or_default();
+    let (template, _) = load_workbench_asset(
+        &dir,
+        "index.html",
+        include_str!("../../../examples/workbench/index.html"),
+    );
     (
         [
             (header::CACHE_CONTROL.as_str(), "no-store"),
@@ -1368,7 +1430,7 @@ async fn page(Extension(mode): Extension<EngineeringMode>) -> impl IntoResponse 
             (header::X_CONTENT_TYPE_OPTIONS.as_str(), "nosniff"),
         ],
         Html(
-            include_str!("../../../examples/workbench/index.html").replace(
+            template.replace(
                 "__WORKBENCH_AUTH_MODE__",
                 if mode.0 { "engineering" } else { "account" },
             ),
@@ -1383,7 +1445,7 @@ async fn task(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, Error> {
     let bearer = bearer(&headers)?;
-    let view: Workbench = stored(store, move |db, now| {
+    let view: Workbench = stored_read(store, move |db, now| {
         let id = db.resolve_task_ref(&raw_id)?.ok_or(Error::NotFound)?;
         let actor = authorized_actor(db, id, &bearer, &policy)?;
         db.workbench(id, &actor, now)
@@ -1399,7 +1461,7 @@ async fn evidence(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, Error> {
     let bearer = bearer(&headers)?;
-    let contents = stored(store, move |db, _| {
+    let contents = stored_read(store, move |db, _| {
         authorized_actor(db, id, &bearer, &policy)?;
         db.workbench_evidence(id, attempt, &digest)
     })
@@ -1435,7 +1497,7 @@ async fn dingtalk_integration_status(
     State(store): State<SharedStore>, Path(workspace): Path<String>, headers: HeaderMap,
 ) -> Result<impl IntoResponse, Error> {
     let token = bearer(&headers)?;
-    let status = stored(store, move |db, now| {
+    let status = stored_read(store, move |db, now| {
         let actor = account(db, &token, now)?;
         db.dingtalk_integration_status(&actor.principal_id, &workspace)
     }).await?;
@@ -1686,7 +1748,7 @@ fn inspection_cmd()->Result<std::process::Command,Error>{
     if std::fs::read(dir.join("adoption.py")).map_err(|_|fail())?.as_slice()!=include_bytes!("../../../adoption.py"){return Err(fail())}
     let script=dir.join("observer.py");
     if std::fs::read(&script).map_err(|_|fail())?.as_slice()!=include_bytes!("../../../observer.py"){return Err(fail())}
-    let mut cmd=Command::new(r"C:\Users\apoll\AppData\Local\Programs\Python\Python313\python.exe");
+    let mut cmd=Command::new(resolve_python_bin());
     cmd.current_dir(&dir).args(["-I","-B","-X","utf8"]).arg(script).env_clear();
     for key in ["USERPROFILE","LOCALAPPDATA","APPDATA","TEMP","TMP","PATH","SystemRoot","COORDINATOR_DB","COORDINATOR_MANAGED_MASTER_CODEX_BIN"]{
         if let Some(value)=std::env::var_os(key){cmd.env(key,value);}

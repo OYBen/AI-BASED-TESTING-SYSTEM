@@ -21,6 +21,7 @@ mod master_worker;
 mod master_project_planning_api;
 mod mcp_api;
 mod model;
+mod ops_api;
 mod pilot_refund_fixture;
 mod plan_api;
 mod repeat_api;
@@ -185,6 +186,17 @@ async fn main() -> Result<(), Box<dyn StdError>> {
     let human_admin_token = optional_token("COORDINATOR_HUMAN_ADMIN_TOKEN")?;
     let runner_admin_token = optional_token("COORDINATOR_RUNNER_ADMIN_TOKEN")?;
     let workspace_admin_token = optional_token("COORDINATOR_WORKSPACE_AUTH_ADMIN_TOKEN")?;
+    let ops_token = optional_token("COORDINATOR_OPS_TOKEN")?;
+    let workbench_asset_dir = match env::var_os("COORDINATOR_WORKBENCH_ASSET_DIR") {
+        Some(raw) if !raw.is_empty() => {
+            let dir = PathBuf::from(raw);
+            if !dir.is_dir() {
+                return Err("COORDINATOR_WORKBENCH_ASSET_DIR must be an existing directory".into());
+            }
+            Some(Arc::new(dir))
+        }
+        _ => None,
+    };
     let product_bootstrap = if workbench && !workbench_engineering {
         Some(
             workspace_admin_token
@@ -238,6 +250,7 @@ async fn main() -> Result<(), Box<dyn StdError>> {
         human_admin_token.as_ref(),
         runner_admin_token.as_ref(),
         workspace_admin_token.as_ref(),
+        ops_token.as_ref(),
     ];
     let mut unique = std::collections::HashSet::new();
     if credentials
@@ -288,6 +301,9 @@ async fn main() -> Result<(), Box<dyn StdError>> {
     }
     let master_tick=workbench_session_seconds("COORDINATOR_MASTER_TICK_MS", 250)?;
     let master_trial=env::var_os("COORDINATOR_MASTER_TRIAL_PROFILE").map(PathBuf::from);
+    if master_trial.is_some() && address.port() == 8791 {
+        return Err("COORDINATOR_MASTER_TRIAL_PROFILE is prohibited on production port 8791 (2026-12-15 ruling)".into());
+    }
     if master_process.is_none() && master_trial.is_some() {
         return Err("Master trial requires the configured model driver".into());
     }
@@ -359,6 +375,7 @@ async fn main() -> Result<(), Box<dyn StdError>> {
     let start_event = store::checklist_provider::watermark(&store)?;
     let store = Arc::new(Mutex::new(store));
     tokio::spawn(store::checklist_provider::watch(store.clone(),start_event));
+    let started_at = std::time::Instant::now();
     let listener = TcpListener::bind(address).await?;
     println!("coordinator listening on {}", listener.local_addr()?);
     let lease_sweep = tokio::spawn(sweep_leases(Arc::clone(&store)));
@@ -393,11 +410,20 @@ async fn main() -> Result<(), Box<dyn StdError>> {
             runner_revocation_api::routes(token, Arc::clone(&runner_policy)).with_state(Arc::clone(&store)),
         );
     }
+    if let Some(token) = ops_token {
+        app = app.merge(ops_api::routes(
+            token,
+            database.clone(),
+            started_at,
+            Arc::clone(&store),
+        ));
+    }
     if workbench {
         if workspace_workbench_enabled && std::env::var_os("COORDINATOR_DB").is_some(){workbench_api::supervise_inspector();tokio::spawn(workbench_api::insight_watch());}
         app = app.merge(
             workbench_api::routes(workspace_workbench_enabled, workbench_engineering)
                 .merge(master_case_resume_api::workbench_routes())
+                .layer(Extension(workbench_api::WorkbenchAssetDir(workbench_asset_dir)))
                 .layer(Extension(human_policy))
                 .layer(Extension(execution_node_release))
                 .layer(Extension(runner_policy))
@@ -691,6 +717,25 @@ async fn stored<T: Send + 'static>(
             .map_err(|_| Error::Internal("store lock poisoned".to_string()))?;
         let now = unix_seconds()?;
         store.expire_leases(now)?;
+        operation(&mut store, now)
+    })
+    .await
+    .map_err(|error| Error::Internal(error.to_string()))?
+}
+
+/// Read-only store execution path that avoids triggering `expire_leases`
+/// (`TransactionBehavior::Immediate` SQLite write lock) on pure GET queries.
+/// Lease expiry continues on the 2-second `sweep_leases` background ticker and write paths.
+pub(crate) async fn stored_read<T: Send + 'static>(
+    store: SharedStore,
+    operation: impl FnOnce(&mut Store, i64) -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    tokio::task::spawn_blocking(move || {
+        let _browser_authority = store::workbench_accounts::BrowserAuthority::begin();
+        let mut store = store
+            .lock()
+            .map_err(|_| Error::Internal("store lock poisoned".to_string()))?;
+        let now = unix_seconds()?;
         operation(&mut store, now)
     })
     .await
@@ -1051,7 +1096,7 @@ async fn inspector_alerts(
     State(store): State<SharedStore>,
     Path(task_id): Path<i64>,
 ) -> Result<Response, Error> {
-    let alerts = stored(store, move |db, _| db.inspector_alerts(task_id)).await?;
+    let alerts = stored_read(store, move |db, _| db.inspector_alerts(task_id)).await?;
     Ok(Json(alerts).into_response())
 }
 

@@ -4,7 +4,8 @@ param(
  [Parameter(Mandatory)][string]$Manifest,
  [Parameter(Mandatory)][string]$Publisher,
  [Parameter(Mandatory)][string]$OutputDirectory,
- [Parameter(Mandatory)][string]$AccountCredential,
+ [string]$AccountCredential,
+ [string]$OpsTokenFile,
  [ValidateSet('Observe','Publish')][string]$Mode='Observe',
  [switch]$ExecuteDingTalkInterruption,
  [string]$RequestId,
@@ -13,6 +14,10 @@ param(
  [switch]$EnableCompatibleRecovery
 )
 $ErrorActionPreference='Stop'
+if([string]::IsNullOrWhiteSpace($OpsTokenFile) -and [string]::IsNullOrWhiteSpace($AccountCredential)){
+ throw 'Either -OpsTokenFile (recommended dedicated ops channel) or -AccountCredential is required'
+}
+$useOpsChannel = ![string]::IsNullOrWhiteSpace($OpsTokenFile)
 $plan=Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json -AsHashtable
 $origin='http://127.0.0.1:8791'
 $headers=@{Origin=$origin;'X-Workbench-Request'='1'}
@@ -46,7 +51,19 @@ function Test-ManagedCredentialReady($Status) {
    return ($bytes.Length -gt 0 -and $bytes.Length -le 4096)
  }catch{return $false}finally{if($bytes){[Array]::Clear($bytes,0,$bytes.Length)}}
 }
+function Read-OpsToken {
+ $raw=(Get-Content -LiteralPath $OpsTokenFile -Raw).Trim()
+ if($OpsTokenFile -like '*.dpapi'){
+   $seal=ConvertTo-SecureString $raw
+   try{[Net.NetworkCredential]::new('',$seal).Password}finally{$seal.Dispose()}
+ }else{
+   $raw
+ }
+}
 function Login {
+ if($useOpsChannel){
+   return @{opsHeaders=@{Authorization="Bearer $(Read-OpsToken)"}}
+ }
  $seal=ConvertTo-SecureString ((Get-Content -LiteralPath $AccountCredential -Raw).Trim())
  try{
    $body=@{username='superadmin';password=[Net.NetworkCredential]::new('',$seal).Password}|ConvertTo-Json -Compress
@@ -55,9 +72,15 @@ function Login {
  }finally{$seal.Dispose()}
 }
 function Read-Status($Session) {
+ if($useOpsChannel){
+   return Invoke-RestMethod $integration -Headers $Session.opsHeaders -NoProxy -TimeoutSec 8
+ }
  Invoke-RestMethod $integration -WebSession $Session -NoProxy -TimeoutSec 8
 }
 function Send-Operation($Session,$Data) {
+ if($useOpsChannel){
+   return Invoke-RestMethod "$integration/operations" -Method Post -Headers $Session.opsHeaders -Body ($Data|ConvertTo-Json -Compress) -ContentType 'application/json' -NoProxy -TimeoutSec 10
+ }
  Invoke-RestMethod "$integration/operations" -Method Post -Headers $headers -Body ($Data|ConvertTo-Json -Compress) -ContentType 'application/json' -WebSession $Session -NoProxy -TimeoutSec 10
 }
 function Safe-Status($s) {
@@ -115,7 +138,7 @@ if($InterruptedWindowReceipt){
 if($old.sha256 -ne $plan.source.sha256){throw 'Live baseline SHA changed'}
 if($owners.Count -ne 1){throw 'Expected one existing managed integration'}
 $workspace=[uri]::EscapeDataString($owners[0])
-$integration="$origin/v1/workbench/workspaces/$workspace/service-integrations/dingtalk"
+$integration=if($useOpsChannel){"$origin/v1/ops/dingtalk/$workspace"}else{"$origin/v1/workbench/workspaces/$workspace/service-integrations/dingtalk"}
 if(!$previous){
  $session=Login
  $before=Read-Status $session
