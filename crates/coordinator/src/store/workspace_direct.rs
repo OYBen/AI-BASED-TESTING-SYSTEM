@@ -857,6 +857,7 @@ impl Store {
             now,
         )?;
         let subtasks = super::object_projection::project_task_subtasks(&self.db, task, now)?;
+        let runtime_assists = self.list_runtime_assists(Some(&scope.workspace_id), Some(task))?;
         let evidence_drawer = json!({
             "attempts_count": visible_attempts.len(),
             "deliveries_count": deliveries.len(),
@@ -868,7 +869,7 @@ impl Store {
         });
         Ok(
             json!({"task":view,"task_control":super::task_lifecycle::projection(&self.db,actor,task,now)?,
-            "projection":projection,"subtasks":subtasks,"origin_intake":origin_intake,"evidence_drawer":evidence_drawer,
+            "projection":projection,"subtasks":subtasks,"runtime_assists":runtime_assists,"origin_intake":origin_intake,"evidence_drawer":evidence_drawer,
             "runtime_authorization_requests":runtime_requests,"progress":progress,"project_relations":project_relations,"attempts":visible_attempts,"baselines":baselines,
             "reviews":reviews,"transfer":transfer,"execution_state":control.state,
             "control_owner":control.decided_by,"execution_blockers":control.recovery_blockers,

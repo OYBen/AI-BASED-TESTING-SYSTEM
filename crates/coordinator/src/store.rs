@@ -32,6 +32,7 @@ mod master_case_project_questions;
 pub(crate) mod master_case_project_cards;
 pub(crate) mod knowledge_sources;
 mod task_agent_assignment;
+pub(crate) mod runtime_assist;
 pub(crate) mod runtime_authorization;
 pub(crate) mod dingtalk_integration;
 mod dingtalk_credentials;
@@ -405,7 +406,7 @@ impl Store {
         db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
-        if !matches!(version, 0..=121) {
+        if !matches!(version, 0..=122) {
             return Err(Error::Internal(format!(
                 "unsupported schema version {version}"
             )));
@@ -658,6 +659,10 @@ impl Store {
         if version<121 {
             tx.execute_batch(include_str!("store/object_projection121.sql"))?;
             tx.pragma_update(None,"user_version",121)?;
+        }
+        if version<122 {
+            tx.execute_batch(include_str!("store/runtime_assist122.sql"))?;
+            tx.pragma_update(None,"user_version",122)?;
         }
         tx.execute_batch("INSERT INTO evolution_walk_events(walk,payload)
             SELECT id,json_object('kind','coverage','status','uncovered','title','未完成路径','text','平台重启，保留已采集的证据','at',unixepoch()) FROM evolution_walks WHERE status='running';

@@ -143,6 +143,12 @@ impl<'a> Vault<'a> {
 
 pub(super) struct HostSecret(Vec<u8>);
 impl HostSecret {
+    pub(super) fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
     pub(super) fn as_str(&self) -> Result<&str, Error> {
         std::str::from_utf8(&self.0).map_err(|_| UNAVAILABLE)
     }

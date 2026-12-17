@@ -19,6 +19,10 @@ use crate::{
         execution_nodes::NodeChange,
         master_attribution::{AttributionChange, PilotSourceBinding, SourceSnapshot},
         master_routes::RouteChange,
+        runtime_assist::{
+            CreateAssistInput, CreateIdentityInput, ProjectBindingInput, ResolveAssistInput,
+            UpdateIdentityInput,
+        },
         workbench::Workbench,
         workbench_accounts::{AccountIdentity, INTERNAL_SESSION_PREFIX},
         workbench_publication::{PublicationQuery, PublicationState},
@@ -183,6 +187,16 @@ pub(crate) fn routes(workspace_enabled: bool, engineering_mode: bool) -> Router<
             get(task_business_duties).post(task_business_duty_change))
         .route("/v1/workbench/workspaces/{space}/projects/{project}/project-duties",
             get(project_duties).post(project_duty_change))
+        .route("/v1/workbench/workspaces/{space}/test-identities",
+            get(workspace_test_identities).post(create_workspace_test_identity))
+        .route("/v1/workbench/workspaces/{space}/test-identities/{id}",
+            post(update_workspace_test_identity))
+        .route("/v1/workbench/workspaces/{space}/projects/{project}/test-identities",
+            get(project_test_identities).post(update_project_test_identity))
+        .route("/v1/workbench/runtime-assists",
+            get(runtime_assists).post(open_runtime_assist))
+        .route("/v1/workbench/runtime-assists/{id}/resolve",
+            post(resolve_runtime_assist))
         .route("/v1/workbench/scoped-duty-sources/{source}/revoke",post(revoke_duty_source))
         .route("/v1/workbench/memberships",get(membership_directory).post(membership_change))
         .route("/v1/workbench/master-planning/{id}/release",get(master_release_preview).post(master_plan_release))
@@ -246,6 +260,146 @@ pub(crate) fn routes(workspace_enabled: bool, engineering_mode: bool) -> Router<
 
 #[derive(Deserialize)]
 struct MembershipQuery { workspace_id:Option<String> }
+
+#[derive(Deserialize)]
+struct RuntimeAssistQuery {
+    workspace_id: Option<String>,
+    task_id: Option<i64>,
+}
+
+async fn workspace_test_identities(
+    State(store): State<SharedStore>,
+    headers: HeaderMap,
+    Path(space): Path<String>,
+) -> Result<impl IntoResponse, Error> {
+    let token = bearer(&headers)?;
+    let res = stored_read(store, move |db, now| {
+        let ident = account(db, &token, now)?;
+        db.authorize_runtime_assist_scope(&ident, &space, false)?;
+        db.list_workspace_test_identities(&space)
+    })
+    .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(res)))
+}
+
+async fn create_workspace_test_identity(
+    State(store): State<SharedStore>,
+    headers: HeaderMap,
+    Path(space): Path<String>,
+    Json(input): Json<CreateIdentityInput>,
+) -> Result<impl IntoResponse, Error> {
+    let token = bearer(&headers)?;
+    let res = stored(store, move |db, now| {
+        let ident = account(db, &token, now)?;
+        db.authorize_runtime_assist_scope(&ident, &space, true)?;
+        db.create_workspace_test_identity(&space, &ident.principal_id, input, now)
+    })
+    .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(res)))
+}
+
+async fn update_workspace_test_identity(
+    State(store): State<SharedStore>,
+    headers: HeaderMap,
+    Path((space, id)): Path<(String, String)>,
+    Json(input): Json<UpdateIdentityInput>,
+) -> Result<impl IntoResponse, Error> {
+    let token = bearer(&headers)?;
+    let res = stored(store, move |db, now| {
+        let ident = account(db, &token, now)?;
+        db.authorize_runtime_assist_scope(&ident, &space, true)?;
+        db.update_workspace_test_identity(&space, &id, &ident.principal_id, input, now)
+    })
+    .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(res)))
+}
+
+async fn project_test_identities(
+    State(store): State<SharedStore>,
+    headers: HeaderMap,
+    Path((space, project)): Path<(String, String)>,
+) -> Result<impl IntoResponse, Error> {
+    let token = bearer(&headers)?;
+    let res = stored_read(store, move |db, now| {
+        let ident = account(db, &token, now)?;
+        db.authorize_runtime_assist_scope(&ident, &space, false)?;
+        db.list_project_test_identities(&space, &project)
+    })
+    .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(res)))
+}
+
+async fn update_project_test_identity(
+    State(store): State<SharedStore>,
+    headers: HeaderMap,
+    Path((space, project)): Path<(String, String)>,
+    Json(input): Json<ProjectBindingInput>,
+) -> Result<impl IntoResponse, Error> {
+    let token = bearer(&headers)?;
+    let res = stored(store, move |db, now| {
+        let ident = account(db, &token, now)?;
+        db.authorize_runtime_assist_scope(&ident, &space, true)?;
+        db.update_project_test_identity(&space, &project, &ident.principal_id, input, now)
+    })
+    .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(res)))
+}
+
+async fn runtime_assists(
+    State(store): State<SharedStore>,
+    headers: HeaderMap,
+    Query(query): Query<RuntimeAssistQuery>,
+) -> Result<impl IntoResponse, Error> {
+    let token = bearer(&headers)?;
+    let res = stored_read(store, move |db, now| {
+        let ident = account(db, &token, now)?;
+        if let Some(ws) = query.workspace_id.as_deref() {
+            db.authorize_runtime_assist_scope(&ident, ws, false)?;
+        } else if let Some(tid) = query.task_id {
+            let ws = db.task_workspace_id(tid)?;
+            db.authorize_runtime_assist_scope(&ident, &ws, false)?;
+        } else if !ident.superadministrator {
+            return Err(Error::BadRequest("workspace_id or task_id required"));
+        }
+        let items = db.list_runtime_assists(query.workspace_id.as_deref(), query.task_id)?;
+        Ok(serde_json::json!({"items": items}))
+    })
+    .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(res)))
+}
+
+async fn open_runtime_assist(
+    State(store): State<SharedStore>,
+    headers: HeaderMap,
+    Json(input): Json<CreateAssistInput>,
+) -> Result<impl IntoResponse, Error> {
+    let token = bearer(&headers)?;
+    let res = stored(store, move |db, now| {
+        let ident = account(db, &token, now)?;
+        let ws = db.task_workspace_id(input.task_id)?;
+        db.authorize_runtime_assist_scope(&ident, &ws, false)?;
+        db.open_or_merge_runtime_assist(&ident.principal_id, input, now)
+    })
+    .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(res)))
+}
+
+async fn resolve_runtime_assist(
+    State(store): State<SharedStore>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<ResolveAssistInput>,
+) -> Result<impl IntoResponse, Error> {
+    let token = bearer(&headers)?;
+    let res = stored(store, move |db, now| {
+        let ident = account(db, &token, now)?;
+        let ws = db.assist_workspace_id(&id)?;
+        db.authorize_runtime_assist_scope(&ident, &ws, false)?;
+        db.resolve_runtime_assist(&id, &ident.principal_id, input, now)
+    })
+    .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(res)))
+}
 
 async fn membership_directory(State(store):State<SharedStore>,headers:HeaderMap,Query(query):Query<MembershipQuery>)
  -> Result<Json<serde_json::Value>,Error> {

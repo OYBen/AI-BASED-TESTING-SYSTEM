@@ -540,6 +540,63 @@ fn accept_master_stages(&self, endpoint: &str, id: i64, generation: i64, digest:
         self.attempt_no_content(claim, "checkpoint", json!({ "checkpoint": checkpoint }))
     }
 
+    pub fn lease_runtime_assist_credential(
+        &self,
+        claim: &Claim,
+        target_origin: &str,
+        target_url: &str,
+    ) -> Result<Value> {
+        let response = self.post(
+            &[
+                "v1",
+                "attempts",
+                &claim.attempt_id.to_string(),
+                "runtime-assist",
+                "lease-credential",
+            ],
+            &json!({
+                "task_id": claim.task_id,
+                "generation": claim.generation,
+                "target_origin": target_origin,
+                "target_url": target_url,
+            }),
+        )?;
+        if !response.status().is_success() {
+            return Ok(json!({"mode": "none"}));
+        }
+        Ok(response.json()?)
+    }
+
+    pub fn report_runtime_assist_outcome(
+        &self,
+        claim: &Claim,
+        event: &str,
+        target_url: &str,
+        assist_id: Option<&str>,
+        identity_id: Option<&str>,
+        summary: Option<&str>,
+    ) -> Result<()> {
+        let _ = self.post(
+            &[
+                "v1",
+                "attempts",
+                &claim.attempt_id.to_string(),
+                "runtime-assist",
+                "report",
+            ],
+            &json!({
+                "task_id": claim.task_id,
+                "generation": claim.generation,
+                "event": event,
+                "target_url": target_url,
+                "assist_id": assist_id,
+                "identity_id": identity_id,
+                "summary": summary,
+            }),
+        );
+        Ok(())
+    }
+
     pub fn upload(&self, claim: &Claim, content: &str) -> Result<Evidence> {
         let digest = sha256(content.as_bytes());
         self.attempt_no_content(

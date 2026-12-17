@@ -93,9 +93,21 @@ def observe():
     target=sys.argv[1]
     base=urlsplit(target)
     grant=json.loads(os.environ.pop("SPECUS_BROWSER_INTERACTIVE","null"))
+    # Protected one-shot credential or manual takeover directive piped via stdin (never argv/env/logs).
+    stdin_raw=""
+    try:
+        if not sys.stdin.isatty():
+            stdin_raw=sys.stdin.read().strip()
+    except Exception:
+        stdin_raw=""
+    lease=json.loads(stdin_raw) if stdin_raw else None
+    autofill=lease if isinstance(lease,dict) and lease.get("mode")=="password" else None
+    if not grant and isinstance(lease,dict) and lease.get("mode")=="manual_takeover":
+        grant={"task_id":lease.get("root_task_id") or 0}
     origin=base.scheme+"://"+base.netloc
     headers={"Origin":origin,"X-Workbench-Request":"1"}
     signed=False
+    login_mode="interactive" if grant else "autofill" if autofill else None
     with sync_playwright() as pw:
         browser=pw.chromium.launch(channel="chrome",headless=not grant)
         try:
@@ -103,7 +115,7 @@ def observe():
             def guard(route):
                 r=route.request
                 u=urlsplit(r.url)
-                if grant and not signed and r.method=="POST" and r.url==origin+"/v1/workbench/auth/login":
+                if (grant or autofill) and not signed and r.method=="POST" and r.url==origin+"/v1/workbench/auth/login":
                     return route.continue_()
                 if r.method!="GET" or u.netloc!=base.netloc or u.scheme!=base.scheme:
                     return route.abort()
@@ -125,6 +137,22 @@ def observe():
                 page.locator("#test-task-query").wait_for(timeout=0)
                 signed=True
                 print(json.dumps({"phase":"login_complete"}),flush=True)
+            elif autofill:
+                try:
+                    page.goto(target,timeout=15000)
+                    pw_input=page.locator('input[type=password]:visible').first
+                    pw_input.wait_for(timeout=12000)
+                    user_input=page.locator('input[name="username"]:visible, input[autocomplete="username"]:visible, input[type="text"]:visible').first
+                    user_input.fill(str(autofill.get("username","")))
+                    pw_input.fill(str(autofill.get("password","")))
+                    autofill.clear()
+                    page.locator('button[type="submit"]:visible').first.click()
+                    page.locator("#test-task-query").wait_for(timeout=12000)
+                    signed=True
+                    print(json.dumps({"phase":"login_verified"}),flush=True)
+                except Exception:
+                    if autofill: autofill.clear()
+                    print(json.dumps({"phase":"login_failed"}),flush=True)
             page.set_default_timeout(7000)
             checks=[]
             for step in ("load","reload"):
@@ -138,14 +166,14 @@ def observe():
                     page_digest=hashlib.sha256(resp.body()).hexdigest(),route_preserved=page.url==target))
             if signed and not any(x["login"] for x in checks) and base.fragment=="tasks":
                 page.set_default_timeout(5000)
-                scenarios=tasks(page,grant["task_id"],checks)
-                return dict(observed=True,authenticated=True,facts_version=2,scenarios=scenarios,checks=checks,reason="read_only_partial",
+                scenarios=tasks(page,(grant or {}).get("task_id") or 0,checks)
+                return dict(observed=True,authenticated=True,auth_mode=login_mode,facts_version=2,scenarios=scenarios,checks=checks,reason="read_only_partial",
                     uncovered=["mutation","cross_role"])
             return dict(observed=True,checks=checks,reason="login_required" if any(x["login"] for x in checks) else
                 "read_only_partial" if all(x["table_visible"] for x in checks) else "task_list_not_visible",
                 uncovered=["authenticated_actions","mutation","permissions"])
         finally:
-            if grant:
+            if signed or grant:
                 try:ctx.request.post(origin+"/v1/workbench/auth/logout",headers=headers,max_redirects=0,timeout=4000)
                 except Exception:pass
             browser.close()

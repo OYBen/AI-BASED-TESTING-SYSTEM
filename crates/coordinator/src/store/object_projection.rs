@@ -243,7 +243,19 @@ pub(crate) fn project_task_summary(
         .unwrap_or(None)
             == Some(1)
     };
-    let has_browser_assist = has_running_browser_assist || has_submitted_login_block;
+    let has_open_assist_request: bool = if terminal {
+        false
+    } else {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_assist_requests
+             WHERE task_id = ?1 AND kind = 'login' AND state IN ('pending', 'in_progress', 'verifying'))",
+            [task_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(false)
+    };
+    let has_browser_assist =
+        has_running_browser_assist || has_submitted_login_block || has_open_assist_request;
 
     let has_open_clarification: bool = if terminal {
         false
@@ -543,7 +555,7 @@ mod tests {
             .db
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 121);
+        assert_eq!(version, 122);
 
         store
             .db

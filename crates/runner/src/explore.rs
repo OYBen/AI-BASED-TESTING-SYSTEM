@@ -1,6 +1,6 @@
-use crate::{Result,coordinator::Claim,workspace::Workspace,supervisor::{ManagedChild,read_frames}};
+use crate::{Result,coordinator::{Claim,Coordinator},workspace::Workspace,supervisor::{ManagedChild,read_frames}};
 use serde_json::{Value,json};
-use std::{env,process::{Command,Stdio},time::{Instant,Duration},sync::mpsc::RecvTimeoutError};
+use std::{env,io::Write,process::{Command,Stdio},time::{Instant,Duration},sync::mpsc::RecvTimeoutError};
 pub fn matches(c:&Claim)->bool{
     serde_json::from_str::<Value>(&c.expectation).is_ok_and(|v|v["kind"]=="workbench-explore-v1")
 }
@@ -21,7 +21,23 @@ pub fn prepare(c:&Claim)->Result<Value>{
         {return Err("invalid workbench exploration target".into())}
     Ok(v)
 }
-pub fn observe(workspace:&Workspace,spec:&Value,renew:&mut impl FnMut()->Result<i64>,mut progress:impl FnMut(&str)->Result<()>)->Result<Value>{
+pub fn observe(
+    coordinator:&Coordinator,
+    claim:&Claim,
+    workspace:&Workspace,
+    spec:&Value,
+    renew:&mut impl FnMut()->Result<i64>,
+    mut progress:impl FnMut(&str)->Result<()>,
+)->Result<Value>{
+    let target = spec["target"].as_str().ok_or("target")?;
+    let target_origin = reqwest::Url::parse(target)?.origin().ascii_serialization();
+    let lease = coordinator
+        .lease_runtime_assist_credential(claim, &target_origin, target)
+        .unwrap_or_else(|_| json!({"mode":"none"}));
+    let lease_mode = lease["mode"].as_str().unwrap_or("none").to_owned();
+    let assist_id = lease["assist_id"].as_str().map(str::to_owned);
+    let identity_id = lease["identity_id"].as_str().map(str::to_owned);
+
     let mut cmd=Command::new("python.exe");
     workspace.configure_process(&mut cmd);
     cmd.envs(["ProgramFiles","ProgramFiles(x86)","ProgramW6432"].into_iter()
@@ -39,25 +55,54 @@ pub fn observe(workspace:&Workspace,spec:&Value,renew:&mut impl FnMut()->Result<
         cmd.env("SPECUS_BROWSER_STEPS",serde_json::to_string(&steps)?);
     }
     if spec["retest_of"].as_i64().is_some_and(|id|id>0) {cmd.env("SPECUS_BROWSER_RETEST","1");}
-    cmd.args(["-I","-X","utf8","-c",include_str!("explore.py"),spec["target"].as_str().ok_or("target")?])
-       .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let needs_stdin = matches!(lease_mode.as_str(), "password" | "manual_takeover");
+    cmd.args(["-I","-X","utf8","-c",include_str!("explore.py"),target])
+       .stdin(if needs_stdin { Stdio::piped() } else { Stdio::null() })
+       .stdout(Stdio::piped()).stderr(Stdio::null());
     let failed=|reason:&str|json!({"observed":false,"reason":reason,"plan_digest":spec["plan_digest"]});
     let Ok(mut child)=ManagedChild::spawn(&mut cmd) else{return Ok(failed("python_unavailable"))};
+    if needs_stdin {
+        if let Some(mut stdin) = child.process.stdin.take() {
+            let _ = stdin.write_all(lease.to_string().as_bytes());
+            let _ = stdin.flush();
+        }
+    }
     let rx=read_frames(&mut child.process)?;
-    let interactive=cmd.get_envs().any(|(key,_)|key=="SPECUS_BROWSER_INTERACTIVE");
+    let interactive=cmd.get_envs().any(|(key,_)|key=="SPECUS_BROWSER_INTERACTIVE") || lease_mode=="manual_takeover";
     let deadline=Instant::now()+Duration::from_secs(75);
     loop{
         renew()?;
         match rx.recv_timeout(Duration::from_secs(1)){
             Ok(Ok(line))=>{
                 let mut result:Value=serde_json::from_slice(&line)?;
-                if interactive {
-                    if let Some(phase @ ("login_required"|"login_complete"))=result["phase"].as_str(){
-                        progress(phase)?;
-                        continue;
+                if let Some(phase)=result["phase"].as_str(){
+                    match phase {
+                        "login_required" if interactive => { progress(phase)?; continue; }
+                        "login_complete" | "login_verified" => {
+                            let _ = coordinator.report_runtime_assist_outcome(
+                                claim, "login_verified", target, assist_id.as_deref(), identity_id.as_deref(),
+                                Some("隔离浏览器已确认完成登录并进入目标工作台"),
+                            );
+                            if interactive { progress("login_complete")?; }
+                            continue;
+                        }
+                        "login_failed" => {
+                            let _ = coordinator.report_runtime_assist_outcome(
+                                claim, "login_failed", target, assist_id.as_deref(), identity_id.as_deref(),
+                                Some("自动代填未通过登录复核，请核对目标站点与权限或改选人工接管"),
+                            );
+                            continue;
+                        }
+                        _ => {}
                     }
                 }
                 child.wait_success(Duration::from_secs(5))?;
+                if result["reason"].as_str() == Some("login_required") {
+                    let _ = coordinator.report_runtime_assist_outcome(
+                        claim, "login_required", target, assist_id.as_deref(), identity_id.as_deref(),
+                        Some("浏览器探索命中登录页，请选用测试身份、提供临时凭据或本机接管登录"),
+                    );
+                }
                 result["plan_digest"]=spec["plan_digest"].clone();
                 return Ok(result)
             },

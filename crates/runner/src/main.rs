@@ -381,7 +381,7 @@ fn run_claim(
             (kind, report.outcome, report.observed, report.observations)
         }
         Prepared::Explore(spec) => {
-            let data=explore::observe(&workspace,&spec,&mut keep_alive,|phase|coordinator.checkpoint(&claim,json!({
+            let data=explore::observe(coordinator,&claim,&workspace,&spec,&mut keep_alive,|phase|coordinator.checkpoint(&claim,json!({
                 "execution_kind":"browser_exploration","phase":phase,"plan_digest":spec["plan_digest"]
             })))?;
             // A limited observation cannot certify the full exploratory plan.

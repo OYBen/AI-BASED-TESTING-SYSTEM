@@ -587,6 +587,8 @@ fn router(
         .route("/v1/attempts/{id}/load-failed", post(load_failed))
         .route("/v1/attempts/{id}/start", post(start))
         .route("/v1/attempts/{id}/checkpoint", post(checkpoint))
+        .route("/v1/attempts/{id}/runtime-assist/lease-credential", post(lease_runtime_assist_credential))
+        .route("/v1/attempts/{id}/runtime-assist/report", post(report_runtime_assist_outcome))
         .route(
             "/v1/attempts/{id}/evidence",
             post(upload_evidence).layer(DefaultBodyLimit::max(evidence::MAX_UPLOAD_REQUEST_BYTES)),
@@ -970,6 +972,40 @@ async fn checkpoint(
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn lease_runtime_assist_credential(
+    State(store): State<SharedStore>,
+    Extension(principal): Extension<RunnerPrincipal>,
+    Path(id): Path<i64>,
+    Json(input): Json<store::runtime_assist::LeaseCredentialInput>,
+) -> Result<Json<serde_json::Value>, Error> {
+    let runner_id = principal
+        .binding()
+        .map(|b| b.runner_id().to_owned())
+        .ok_or(Error::Forbidden("scoped runner credential required"))?;
+    let res = runner_auth::stored_runner(store, principal, Some(id), move |db, now| {
+        db.lease_attempt_login_credential(&runner_id, id, input, now)
+    })
+    .await?;
+    Ok(Json(res))
+}
+
+async fn report_runtime_assist_outcome(
+    State(store): State<SharedStore>,
+    Extension(principal): Extension<RunnerPrincipal>,
+    Path(id): Path<i64>,
+    Json(input): Json<store::runtime_assist::ReportAssistInput>,
+) -> Result<Json<serde_json::Value>, Error> {
+    let runner_id = principal
+        .binding()
+        .map(|b| b.runner_id().to_owned())
+        .ok_or(Error::Forbidden("scoped runner credential required"))?;
+    let res = runner_auth::stored_runner(store, principal, Some(id), move |db, now| {
+        db.report_attempt_login_outcome(&runner_id, id, input, now)
+    })
+    .await?;
+    Ok(Json(res))
 }
 
 async fn upload_evidence(
