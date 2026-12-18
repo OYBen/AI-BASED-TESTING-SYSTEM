@@ -476,7 +476,7 @@ pub(super) fn supplement(tx:&rusqlite::Transaction<'_>,case:i64,actor:&str,task:
 
 pub(super) fn issue_activity_worker(tx:&rusqlite::Transaction<'_>,work:i64,project_manifest:&Value,
     activity:&str,objective:&str,expectation:&str,proposal_digest:&str,now:i64)->Result<(),Error>{
-    if !matches!(activity,"functional"|"performance"|"case-scope"|"browser-retest") && !activity.starts_with("browser-followup-"){return Ok(());}
+    if !matches!(activity,"functional"|"performance"|"case-scope"|"browser-retest") && !activity.starts_with("browser-followup-") && !activity.starts_with("leader-assist-"){return Ok(());}
     let (case,parent,workspace,project,actor,build,legacy,policy_version):
         (i64,i64,String,String,String,String,String,i64)=tx.query_row(
         "SELECT b.case_id,w.task_id,i.workspace_id,s.delivery_project_id,i.principal_id,u.target_build,

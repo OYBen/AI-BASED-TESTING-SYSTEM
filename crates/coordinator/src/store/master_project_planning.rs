@@ -290,7 +290,7 @@ fn runtime_assist_wakeup_pending(tx: &rusqlite::Transaction<'_>, work_id: i64) -
                       WHERE aw.work_id = w.id AND ct.status IN ('received','ready','claimed','loaded','running')
                   )
                   AND COALESCE((SELECT MAX(l.generation) FROM master_planning_leases l WHERE l.work_id = w.id), 0)
-                      < ra.resumed_work_generation + 3
+                      < ra.resumed_work_generation + 6
             )",
             [work_id],
             |r| r.get::<_, bool>(0),
@@ -337,7 +337,7 @@ impl Store {
                           AND NOT EXISTS(SELECT 1 FROM master_case_activity_workers aw JOIN tasks ct ON ct.id=aw.task_id
                             WHERE aw.work_id=w.id AND ct.status IN ('received','ready','claimed','loaded','running'))
                           AND COALESCE((SELECT MAX(l.generation) FROM master_planning_leases l WHERE l.work_id=w.id), 0)
-                              < ra.resumed_work_generation + 3)
+                              < ra.resumed_work_generation + 6)
                       OR EXISTS(SELECT 1 FROM shared_current_delivery d WHERE d.task_id=w.task_id
                         AND d.state='OPEN' AND d.reason='scope_change_pending_leader'))
                   AND NOT EXISTS(SELECT 1 FROM master_planning_unreconciled_leases l JOIN master_planning_work previous ON previous.id=l.work_id
