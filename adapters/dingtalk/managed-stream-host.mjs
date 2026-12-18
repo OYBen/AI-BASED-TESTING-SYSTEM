@@ -28,7 +28,7 @@ try {
   if (sdk.TOPIC_ROBOT !== "/v1.0/im/bot/messages/get") process.exit(12);
   const send = async (route, body) => {
     const response = await fetch(new URL("/v1/workspace-dingtalk/managed/" + route,origin),{
-      method:"POST",redirect:"error",signal:AbortSignal.timeout(4000),
+      method:"POST",redirect:"error",signal:AbortSignal.timeout(12000),
       headers:{"Content-Type":"application/json",Authorization:"Bearer " + config.token},
       body:JSON.stringify(body)
     });
@@ -61,7 +61,19 @@ try {
     const request = { cursor: config.cursor, receipt_id, destination_digest };
     if (!ready || shouldStop || message.sessionWebhookExpiredTime <= Date.now()) return;
     let grant;
-    try { grant = await send("bot-reply", {...request,card_supported:config.cardCallbacks===true}); } catch { mark("result","claim_failed"); return; }
+    for (const delayMs of [0, 400, 1000]) {
+      if (delayMs > 0) {
+        await sleep(delayMs);
+        if (!ready || shouldStop || message.sessionWebhookExpiredTime <= Date.now()) return;
+      }
+      try {
+        grant = await send("bot-reply", {...request,card_supported:config.cardCallbacks===true});
+        break;
+      } catch {
+        grant = undefined;
+      }
+    }
+    if (!grant) { mark("result","claim_failed"); return; }
     mark("claimedMs");
     let result = "failed";
     if (typeof grant?.body === "string" && grant.body && ready && !shouldStop &&

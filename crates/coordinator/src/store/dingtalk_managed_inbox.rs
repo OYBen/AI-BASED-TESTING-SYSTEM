@@ -233,6 +233,18 @@ pub(super) fn receive(db: &mut Connection, fence: Option<&crate::store::conversa
                     |row|row.get(0),
                 )?;
                 if resumable { result["case_reply_receipt_id"]=json!(id); }
+                // Resume an unsent `delivery='pending'` bot reply on verified redelivery (at-most-once guarded by `bot_reply`).
+                let pending_bot_reply: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM master_bot_command_receipts c
+                     JOIN dingtalk_integration_receipts r ON r.id=c.receipt_id
+                     WHERE c.receipt_id=?1 AND r.workspace_id=?2 AND r.robot_id=?3
+                       AND r.generation=?4 AND r.epoch=?5 AND r.conflicted_at_ms IS NULL
+                       AND c.destination_digest=?6 AND c.delivery='pending'
+                       AND (c.principal_id IS NULL OR c.principal_id=?7))",
+                    params![id,workspace,cursor.robot,cursor.generation,cursor.epoch,input.reply_destination_digest,identity.principal],
+                    |row| row.get(0),
+                )?;
+                if pending_bot_reply { result["bot_reply_id"]=json!(id); }
                 if rebound>0{tx.commit()?;}
                 return Ok(result);
             }
