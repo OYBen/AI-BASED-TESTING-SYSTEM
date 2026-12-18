@@ -3459,10 +3459,10 @@
     return groups.map(([title,items])=>{
       const rows=projectRows(items);
       if (!rows.length) return "";
-      return '<section class="workbench-task-control-impact"><h3 class="h6">'+esc(title)+'</h3><ul>'+
-        rows.map(row=>'<li><strong>'+esc(row.title??(row.task_id?"任务 #"+row.task_id:""))+'</strong>'+
-          (row.state?'<span>'+esc(row.state)+'</span>':"")+(row.reason?'<p>'+esc(row.reason)+'</p>':"")+'</li>').join("")+
-        '</ul></section>';
+      return '<details class="card task-impact-card"><summary class="task-impact-summary"><span>'+esc(title)+'</span><span class="badge bg-secondary-lt">'+rows.length+'</span></summary><div class="card-body pt-2"><ul class="task-impact-list">'+
+        rows.map(row=>'<li><div class="task-impact-row"><strong>'+esc(row.title??(row.task_id?"任务 #"+row.task_id:""))+'</strong>'+
+          (row.state?'<span class="badge bg-secondary-lt">'+esc(row.state)+'</span>':"")+'</div>'+(row.reason?'<p class="text-secondary small mb-0 mt-1">'+esc(row.reason)+'</p>':"")+'</li>').join("")+
+        '</ul></div></details>';
     }).join("");
   }
 
@@ -5313,7 +5313,7 @@
     if(!project) {
       if(task.project_id||!task.workspace_id) return "";
       const target={id:null,workspace_id:task.workspace_id,directTask:task.id};
-      return '<a class="btn btn-outline-secondary" data-project-link-focus="collaboration" href="'+esc(projectViewUrl(target,"project-workbench",{
+      return '<a class="btn btn-outline-secondary btn-sm" data-project-link-focus="collaboration" href="'+esc(projectViewUrl(target,"project-workbench",{
         [taskReturnParam]:projectReturnSnapshot(target,"collaboration")} ).href)+'">智能体视图</a>';
     }
     const relations=detail.project_relations||{};
@@ -5327,16 +5327,16 @@
     function collaboration(label,focus,parameters){
       const href=projectViewUrl(project,"project-workbench",{...back,...parameters,...(parameters.task?{scope_task:task.id}:{}),
         [taskReturnParam]:projectReturnSnapshot(project,focus)});
-      return '<a class="btn btn-outline-secondary" data-project-link-focus="'+esc(focus)+'" href="'+esc(href.href)+'">'+esc(label)+'</a>';
+      return '<a class="btn btn-outline-secondary btn-sm" data-project-link-focus="'+esc(focus)+'" href="'+esc(href.href)+'">'+esc(label)+'</a>';
     }
-    return '<div class="cluster">'+collaboration("智能体视图","collaboration",{task:task.id})+
+    return collaboration("智能体视图","collaboration",{task:task.id})+
       links.filter(link=>link.session||link.decision||link.delegation).map(link=>
         collaboration(link.label,link.session?"session:"+link.session+":"+link.delegation:
           link.decision?"decision:"+link.decision:"delegation:"+link.delegation,{
           ...(link.session?{session:link.session}:{}),...(link.decision?{decision:link.decision}:{}),
           ...(link.delegation?{delegation:link.delegation}:{})})).join("")+
-      related.map(row=>'<a class="btn btn-outline-secondary" href="'+esc(projectTaskUrl(row.id,project).href)+'">'+
-        esc(projectAgentLabel(row.role_id)+" #"+row.id)+'</a>').join("")+'</div>';
+      related.map(row=>'<a class="btn btn-outline-secondary btn-sm" href="'+esc(projectTaskUrl(row.id,project).href)+'">'+
+        esc(projectAgentLabel(row.role_id)+" #"+row.id)+'</a>').join("");
   }
   async function restoreProjectBoard() {
     const key=projectBoardMemory();
@@ -5490,8 +5490,8 @@
     const space=workspaceId,task=page==="task"?scopedTask()?.id:agentViewScope(),project=page==="task"?null:agentViewTarget()?.id;
     if(page==="task"&&!task)return;
     const block=document.createElement("section");
-    block.className="card p-3 my-3";
-    block.textContent="正在读取委派进度…";
+    block.className="card task-delegation-card";
+    block.innerHTML='<div class="card-body text-secondary small">正在读取委派进度…</div>';
     if(page==="task")$("#direct-header").append(block);
     else region.querySelector(".workbench-view-heading")?.after(block);
     const current=()=>block.isConnected&&workspaceId===space&&page===route();
@@ -5511,13 +5511,13 @@
           scroll.before(button);
         }
       }
-      block.innerHTML='<details'+(page==="task"?" open":"")+'><summary>委派进度 · '+rows.length+'</summary>'+
-        (rows.map(x=>'<article class="mt-2"><strong>任务 #'+esc(x.task_id)+' · Tester Leader · '+esc(x.state||"待核实")+'</strong>'+
+      block.innerHTML='<details class="task-delegation-details"'+(page==="task"?" open":"")+'><summary class="task-delegation-summary"><span>委派进度</span><span class="badge bg-secondary-lt">'+rows.length+'</span></summary><div class="card-body pt-2">'+
+        (rows.map(x=>'<article class="task-delegation-item"><div class="task-delegation-head"><strong>任务 #'+esc(x.task_id)+' · Tester Leader</strong><span class="badge bg-info-lt">'+esc(x.state||"待核实")+'</span>'+
+          (x.runner?'<a class="btn btn-outline-secondary btn-sm ms-auto" href="?workspace='+encodeURIComponent(workspaceId)+'&focus_node='+encodeURIComponent(x.runner)+'#execution-nodes">查看执行机</a>':"")+'</div>'+
           terms([["委派",x.work_id],["当前原因",x.reason||"待核实"],["下一步",x.next_step],["选用方式",({automatic:"自动选用",explicit:"指定选用"})[x.mode]||x.mode],
             ["匹配 / 可用",(x.matched??"—")+" / "+(x.available??"—")],["执行机",x.runner]])+
-          (x.runner?'<a href="?workspace='+encodeURIComponent(workspaceId)+'&focus_node='+encodeURIComponent(x.runner)+'#execution-nodes">查看执行机</a>':"")+
-          (x.browser_report?'<h4>Tester Leader 评估</h4>'+terms([["执行尝试",x.browser_report.attempt],["已核对",x.browser_report.verified+" / "+x.browser_report.total],["结论",x.browser_report.decision.summary],["未覆盖",x.browser_report.decision.gaps],["后续",x.browser_report.decision.next],...(x.browser_report.decision.verdicts||[]).map(v=>[v.key+" · "+({met:"已验证",defect:"发现缺陷",missing:"缺证"}[v.status]||"待核"),v.evidence]),["证据摘要",x.browser_report.evidence_digest]]):"")+
-          (x.materials?.length?listing(["收件","版本","读取","评估","计划"],x.materials.map(m=>[m.receipt_id,m.version,m.reading,m.assessment,m.plan].map(v=>esc(v??"待核实")))):"")+"</article>").join("")||"暂无可见委派记录。")+"</details>";
+          (x.browser_report?'<h4 class="task-subhead">Tester Leader 评估</h4>'+terms([["执行尝试",x.browser_report.attempt],["已核对",x.browser_report.verified+" / "+x.browser_report.total],["结论",x.browser_report.decision.summary],["未覆盖",x.browser_report.decision.gaps],["后续",x.browser_report.decision.next],...(x.browser_report.decision.verdicts||[]).map(v=>[v.key+" · "+({met:"已验证",defect:"发现缺陷",missing:"缺证"}[v.status]||"待核"),v.evidence]),["证据摘要",x.browser_report.evidence_digest]]):"")+
+          (x.materials?.length?listing(["收件","版本","读取","评估","计划"],x.materials.map(m=>[m.receipt_id,m.version,m.reading,m.assessment,m.plan].map(v=>esc(v??"待核实")))):"")+"</article>").join("")||'<p class="text-secondary small mb-0">暂无可见委派记录。</p>')+"</div></details>";
     }catch{if(current())block.textContent="无法读取委派进度，请刷新核对当前权限。"}
   }
   function filterNodeRows(value){
@@ -8102,12 +8102,12 @@
     const auditWait = latest?.status==="review_pending" && !directDetail.auditor_submitted ?
       '<p class="text-secondary mb-2">责任角色：Auditor · 下一步：提交独立审核证据</p>' : "";
     const fromOperations = operationsReturn(), fromSummary=summaryReturn(), fromTodo=summaryTodoReturn(task);
-    const returnTo=(target,label)=>'<a class="btn btn-outline-secondary" href="'+esc(target.href)+'">'+esc(label)+'</a>';
+    const returnTo=(target,label)=>'<a class="btn btn-outline-secondary btn-sm" href="'+esc(target.href)+'">'+esc(label)+'</a>';
     const workbenchReturn=projectReturnTarget(workbenchReturnParam,"#project-workbench",{workspace_id:task.workspace_id,id:task.project_id??null})||
       observationTaskReturn(task);
     const sourceLink=workbenchReturn?returnTo(workbenchReturn,"返回原智能体视图"):fromOperations?returnTo(fromOperations,"返回运行监督原记录"):
       fromSummary?returnTo(fromSummary,"返回原日期执行明细"):fromTodo?returnTo(fromTodo,"返回原待办"):
-      projectTaskBack()||conversationTaskReturn()||(!engineeringMode?returnTo(taskListUrl(task.workspace_id),"返回测试任务"):"");
+      projectTaskBack()||conversationTaskReturn()||"";
     const waitingMessage=directDetail.plan_item_wait ?
       '<p class="text-secondary mb-2">等待原因：'+esc(todoReason[directDetail.plan_item_wait]||"待核实")+
       '。下一步：测试负责人核对放行依据。</p>' : "";
@@ -8122,22 +8122,32 @@
     const proj=directDetail.projection||task;
     const displayCode=proj.display_code||("#"+task.id);
     const originIntake=directDetail.origin_intake;
+    const originIntakeActions=originIntake?.public_id
+      ? '<button type="button" class="btn btn-outline-secondary btn-sm" data-action="platform_copy_uuid" data-value="'+esc(originIntake.public_id)+'">复制受理 UUID</button>'
+      : "";
     const originIntakePanel=originIntake?panel("受理来源与原会话（"+(originIntake.display_code||("REQ-"+originIntake.case_id))+"）",
       terms([
-        ["受理单号",esc(originIntake.display_code||("REQ-"+originIntake.case_id))+(originIntake.public_id?' · <button type="button" class="btn btn-link btn-sm p-0" data-action="platform_copy_uuid" data-value="'+esc(originIntake.public_id)+'">复制受理 UUID</button>':"")],
-        ["受理标题",esc(originIntake.title||"—")],
-        ["建单前/后原会话",esc((originIntake.messages?.length||0)+" 条")]
+        ["受理单号",originIntake.display_code||("REQ-"+originIntake.case_id)],
+        ["受理标题",originIntake.title||"—"],
+        ["建单前/后原会话",(originIntake.messages?.length||0)+" 条"]
       ])+
-      (originIntake.materials?.length?listing(["版本","目标构建","测试范围","来源引用"],originIntake.materials.map(m=>[
-        "v"+esc(m.version),esc(m.target_build||"—"),esc(m.test_scope||"—"),esc(m.source_ref||"—")
-      ]),"暂无补料记录"):"")+
-      (originIntake.messages?.length?listing(["阶段","方向","发送方","内容","时间"],originIntake.messages.map(m=>[
-        '<span class="badge '+(m.phase==="pre_task"?"bg-info-lt":"bg-secondary-lt")+'">'+(m.phase==="pre_task"?"建单前":"建单后")+'</span>',
-        m.direction==="inbound"?"入站":"出站",
-        esc(m.sender||"未确认"),
-        esc(m.body??"正文未取得"),
-        esc(timestamp(m.recorded_at)||"—")
-      ]),"暂无可见原会话消息"):'<p class="text-secondary small">当前权限下暂无可读原会话消息。</p>')
+      (originIntake.materials?.length?'<div class="task-table-compact mt-3">'+listing(["版本","目标构建","测试范围","来源引用"],originIntake.materials.map(m=>[
+        '<span class="col-nowrap">v'+esc(m.version)+'</span>',
+        '<span class="col-nowrap">'+esc(m.target_build||"—")+'</span>',
+        esc(m.test_scope||"—"),
+        '<span class="col-nowrap">'+esc(m.source_ref||"—")+'</span>'
+      ]),"暂无补料记录")+'</div>':"")+
+      (originIntake.messages?.length
+        ? '<details class="task-fold-table mt-3"'+(originIntake.messages.length<=2?" open":"")+'><summary>查看原会话记录（'+originIntake.messages.length+' 条）</summary><div class="task-table-compact task-table-scroll mt-2">'+
+          listing(["阶段","方向","发送方","内容","时间"],originIntake.messages.map(m=>[
+            '<span class="badge col-nowrap '+(m.phase==="pre_task"?"bg-info-lt":"bg-secondary-lt")+'">'+(m.phase==="pre_task"?"建单前":"建单后")+'</span>',
+            '<span class="col-nowrap">'+(m.direction==="inbound"?"入站":"出站")+'</span>',
+            '<span class="col-nowrap">'+esc(m.sender||"未确认")+'</span>',
+            esc(m.body??"正文未取得"),
+            '<span class="col-time">'+esc(timestamp(m.recorded_at)||"—")+'</span>'
+          ]),"暂无可见原会话消息")+'</div></details>'
+        : '<p class="text-secondary small mt-2 mb-0">当前权限下暂无可读原会话消息。</p>'),
+      originIntakeActions
     ):"";
     const qualityLabels={passed:"通过",failed:"未通过",unverified:"待核实",not_executed:"未执行"};
     const observationLabels={login_required:"需登录（被登录页拦截）",read_only_partial:"只读部分观测",task_list_not_visible:"目标列表不可见"};
@@ -8173,7 +8183,7 @@
     const assistModeLabels={existing_identity:"已选账号",temporary_credential:"临时账号",manual_takeover:"本机手动登录",provide_material:"已补齐材料",provide_decision:"已提交澄清",skip:"已跳过",skipped:"已跳过"};
     const assistPanel=(assistsList.length || ["awaiting_assist","awaiting_material"].includes(proj.action_badge?.code)) ? panel("登录协助与任务恢复",
       assistBanner+
-      (assistsList.length ? listing(["状态","续跑状态","目标站点","方式/账号","说明","操作"],assistsList.map(a=>{
+      (assistsList.length ? '<div class="task-table-compact">'+listing(["状态","目标站点","方式/账号","说明","更新时间","操作"],assistsList.map(a=>{
         const open=!["closed","resumed"].includes(a.state);
         const payload=v=>esc(JSON.stringify({id:a.id,version:a.version,task_id:task.id,workspace_id:task.workspace_id,project_id:task.project_id,target_origin:a.target_origin,mode:v}));
         const ops=open ? '<div class="cluster">'+
@@ -8184,73 +8194,71 @@
             '<button type="button" class="btn btn-sm btn-primary" data-action="platform_assist_resolve" data-value="'+payload(a.kind==="material"?"provide_material":"provide_decision")+'">补充并继续</button>'
           ))+
           '<button type="button" class="btn btn-sm btn-outline-secondary" data-action="platform_assist_resolve" data-value="'+payload("skip")+'">跳过此项</button>'+
-        '</div>' : '<span class="text-secondary small">已完成</span>';
+        '</div>' : '<span class="col-nowrap text-secondary small">已完成</span>';
         const badgeCls=a.state==="interrupted"?"bg-danger-lt":(open?"bg-warning-lt":"bg-success-lt");
-        const wakeupBadge=a.state==="resumed"
-          ? '<span class="badge bg-success-lt">已继续执行</span>'
-          : (a.resumed_work_generation
-              ? '<span class="badge bg-success-lt">已唤醒第 '+esc(String(a.resumed_work_generation))+' 代续跑</span>'
-              : (a.state==="closed"
-                  ? '<span class="badge bg-secondary-lt">已结束</span>'
-                  : '<span class="badge bg-warning-lt">尚未唤醒续跑</span>'));
+        const stateText=a.state==="resolved"&&a.resumed_work_generation
+          ? "已唤醒第 "+a.resumed_work_generation+" 代"
+          : (assistStateLabels[a.state]||a.state);
         return [
-          '<span class="badge '+badgeCls+'">'+esc(assistStateLabels[a.state]||a.state)+'</span>',
-          wakeupBadge,
-          esc(a.target_origin||a.target_url||"—"),
-          esc((assistModeLabels[a.resolution_mode]||"待选择")+(a.identity_alias?" · "+a.identity_alias+(a.identity_username_masked?" ("+a.identity_username_masked+")":""):"")),
+          '<span class="badge col-nowrap '+badgeCls+'">'+esc(stateText)+'</span>',
+          '<span class="col-code">'+esc(a.target_origin||a.target_url||"—")+'</span>',
+          '<span class="col-nowrap">'+esc((assistModeLabels[a.resolution_mode]||"待选择")+(a.identity_alias?" · "+a.identity_alias+(a.identity_username_masked?" ("+a.identity_username_masked+")":""):""))+'</span>',
           esc(a.verification_summary||a.closed_reason||a.affected_summary||"—"),
+          '<span class="col-time">'+esc(timestamp(a.updated_at)||"—")+'</span>',
           ops
         ];
-      }),"暂无协助记录") :
+      }),"暂无协助记录")+'</div>' :
       '<p class="mb-2">当前任务访问目标页面时需要登录。点击下方按钮即可直接提供账号或选择本机手动登录以继续执行（密码经本机加密保管，绝不进入模型或聊天）。</p>'+
       '<div class="cluster"><button type="button" class="btn btn-sm btn-primary" data-action="platform_assist_open" data-value="'+esc(JSON.stringify({task_id:task.id,workspace_id:task.workspace_id}))+'">立即处理登录协助</button>'+
       '<button type="button" class="btn btn-sm btn-outline-secondary" data-action="platform_test_identities" data-value="">高级：管理测试账号库</button></div>')
     ) : "";
     const subtasksList=directDetail.subtasks||[];
     const subtasksPanel=subtasksList.length?panel("子任务与执行活动（"+subtasksList.length+"）",
-      listing(["子任务","状态","质量结论","观测说明","创建时间","操作"],subtasksList.map(st=>[
-        '<strong>'+esc(st.display_code||("#"+st.id))+'</strong> · '+esc(st.title||"—"),
-        '<span class="badge bg-secondary-lt">'+esc(st.effective_status_label||st.status)+'</span>',
-        esc(qualityLabels[st.quality_verdict]||"待核实"),
+      '<div class="task-table-compact">'+listing(["子任务","状态","质量结论","观测说明","创建时间","操作"],subtasksList.map(st=>[
+        '<strong class="col-code">'+esc(st.display_code||("#"+st.id))+'</strong> · '+esc(st.title||"—"),
+        '<span class="badge col-nowrap bg-secondary-lt">'+esc(st.effective_status_label||st.status)+'</span>',
+        '<span class="col-nowrap">'+esc(qualityLabels[st.quality_verdict]||"待核实")+'</span>',
         esc(observationLabels[st.observation_reason]||"—"),
-        esc(timestamp(st.created_at)||"—"),
-        rowLink(st.id,"查看")
-      ]),"暂无挂接子任务")):"";
+        '<span class="col-time">'+esc(timestamp(st.created_at)||"—")+'</span>',
+        '<span class="col-nowrap">'+rowLink(st.id,"查看")+'</span>'
+      ]),"暂无挂接子任务")+'</div>'):"";
     const taskLogsList=directDetail.task_logs||[];
     const logStatusCls={success:"bg-success-lt",danger:"bg-danger-lt",warning:"bg-warning-lt",info:"bg-info-lt",neutral:"bg-secondary-lt"};
     const taskLogsPanel=panel("任务执行与协作日志（"+taskLogsList.length+"）",
       taskLogsList.length
-        ? listing(["时间","角色","事件","关联任务","详情说明"],taskLogsList.map(ev=>[
-            esc(timestamp(ev.ts)||"—"),
-            '<span class="badge '+(logStatusCls[ev.status]||"bg-secondary-lt")+'">'+esc(ev.role||"系统")+'</span>',
-            '<strong>'+esc(ev.title||"—")+'</strong>',
-            esc(ev.task_code||"—"),
+        ? '<div class="task-table-compact task-table-scroll">'+listing(["时间","角色","事件","关联任务","详情说明"],taskLogsList.map(ev=>[
+            '<span class="col-time">'+esc(timestamp(ev.ts)||"—")+'</span>',
+            '<span class="badge col-nowrap '+(logStatusCls[ev.status]||"bg-secondary-lt")+'">'+esc(ev.role||"系统")+'</span>',
+            '<strong class="col-event">'+esc(ev.title||"—")+'</strong>',
+            '<span class="col-code">'+esc(ev.task_code||"—")+'</span>',
             esc(ev.detail||"—")
-          ]),"暂无日志记录")
+          ]),"暂无日志记录")+'</div>'
         : '<p class="text-secondary small mb-0">当前任务暂无协作或执行过程日志。</p>');
+    const collabLinks=projectTaskCollaboration(task,directDetail);
+    const contentHeaderActions=(parentLinkHtml?parentLinkHtml:"")+collabLinks;
     $("#direct-header").innerHTML = workspaceTaskHeader(
-      {...task,objective:(proj.title||readableGoal)+(proj.public_id?"": ""),status:controlStatus??taskState(task)},
+      {...task,objective:(proj.title||readableGoal),status:controlStatus??taskState(task)},
       displayCode+" · "+unifiedStatusLabel,unifiedPending,actions+
       (proj.public_id?'<button type="button" class="btn btn-outline-secondary btn-sm" data-action="platform_copy_uuid" data-value="'+esc(proj.public_id)+'">复制任务UUID</button> ':"")+
       runtimeSourceLinks(directDetail.runtime_authorization_requests)+btn("刷新","refresh",task.id),
-      sourceLink?'<nav class="task-detail-navigation" aria-label="任务返回">'+sourceLink+'</nav>':"")+
-      taskControlNotice(control,true)+(completed?"":taskControlImpact(control?.impact??{}))+taskControlAttemptResults(control)+
+      sourceLink?'<div class="task-detail-navigation">'+sourceLink+'</div>':"")+
+      taskControlNotice(control,true)+
       extAlertsPanel+
       offlineReconcilePanel+
-      originIntakePanel+
       assistPanel+
-      panel("任务内容与用例",terms([["任务编号",esc(displayCode)],...(parentLinkHtml?[["所属主任务",parentLinkHtml]]:[]),["任务目标",readableGoal],["负责人",esc(proj.owner?.label||"待分派")],["范围",scope]])+rawGoal+
-        '<div id="task-detail-content">'+taskContentBody(task,directDetail.pageContent?.content)+'</div>')+
+      panel("任务内容与用例",terms([["任务编号",displayCode],["任务目标",readableGoal],["负责人",proj.owner?.label||"待分派"],["范围",scope]])+rawGoal+
+        '<div id="task-detail-content">'+taskContentBody(task,directDetail.pageContent?.content)+'</div>',contentHeaderActions)+
       subtasksPanel+
       taskLogsPanel+
-      projectTaskCollaboration(task,directDetail)+
       panel("测试结果与产物",stage+waitingMessage+auditWait+terms([["质量结论",qualityLabels[proj.quality_verdict]||tr(directDetail.progress?.quality||task.outcome)||"待判定"],
-      ...(proj.observation_reason?[["观测说明",esc(observationLabels[proj.observation_reason]||proj.observation_reason)]]:[]),
+      ...(proj.observation_reason?[["观测说明",observationLabels[proj.observation_reason]||proj.observation_reason]]:[]),
       ["归档状态",directDetail.progress?.kind==="master"&&directDetail.progress.report_archived?"系统自动归档":
         latest?.status==="archived"||group?.report_archived?"已归档":"尚未归档"],
       ["外部同步",deliveries.length?label(deliveries[0].state):"当前范围无可见回执"]])+
-      (reviewAction||existingReviewAction||groupReport?'<div class="cluster">'+reviewAction+existingReviewAction+groupReport+'</div>':"")+
-      '<h3 class="h6 mt-3">人工执行产物</h3><div id="task-detail-artifacts">'+taskArtifactsBody(task,directDetail.pageContent?.["manual-artifacts"])+'</div>');
+      (reviewAction||existingReviewAction||groupReport?'<div class="cluster mt-2">'+reviewAction+existingReviewAction+groupReport+'</div>':"")+
+      '<h3 class="task-subhead mt-3">人工执行产物</h3><div id="task-detail-artifacts">'+taskArtifactsBody(task,directDetail.pageContent?.["manual-artifacts"])+'</div>')+
+      originIntakePanel+
+      (completed?"":taskControlImpact(control?.impact??{}))+taskControlAttemptResults(control);
     if(!engineeringMode&&workspaceId)showDelegations("task");
     const available = [["attempts","尝试与证据",attempts.length],["reviews","审核与归档",reviews.length],
       ["defects","缺陷",directDetail.defects?.length],["deliveries","交付回执",deliveries.length],
