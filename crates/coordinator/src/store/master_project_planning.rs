@@ -330,8 +330,14 @@ impl Store {
                       OR EXISTS(SELECT 1 FROM team_resume_pending h WHERE h.work_id=w.id)
                       OR EXISTS(SELECT 1 FROM runtime_assist_requests ra
                         WHERE ra.task_id=w.task_id AND ra.resumed_work_generation IS NOT NULL
-                          AND ra.state IN ('resolved','in_progress','closed')
-                          AND ra.resumed_work_generation > COALESCE((SELECT MAX(l.generation) FROM master_planning_leases l WHERE l.work_id=w.id), 0))
+                          AND (ra.state IN ('resolved','in_progress') OR (ra.state='closed' AND ra.resolution_mode='skip'))
+                          AND NOT EXISTS(SELECT 1 FROM runtime_assist_events e WHERE e.assist_id=ra.id
+                            AND e.event IN ('leader_dispatched_worker','leader_completed_skipped','leader_blocked_recovery')
+                            AND json_extract(e.detail,'$.assist_version')=ra.version)
+                          AND NOT EXISTS(SELECT 1 FROM master_case_activity_workers aw JOIN tasks ct ON ct.id=aw.task_id
+                            WHERE aw.work_id=w.id AND ct.status IN ('received','ready','claimed','loaded','running'))
+                          AND COALESCE((SELECT MAX(l.generation) FROM master_planning_leases l WHERE l.work_id=w.id), 0)
+                              < ra.resumed_work_generation + 3)
                       OR EXISTS(SELECT 1 FROM shared_current_delivery d WHERE d.task_id=w.task_id
                         AND d.state='OPEN' AND d.reason='scope_change_pending_leader'))
                   AND NOT EXISTS(SELECT 1 FROM master_planning_unreconciled_leases l JOIN master_planning_work previous ON previous.id=l.work_id
