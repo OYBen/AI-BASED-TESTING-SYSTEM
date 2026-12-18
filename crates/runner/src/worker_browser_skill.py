@@ -2,7 +2,7 @@
 import sys, json, hashlib, os, uuid
 from urllib.parse import urlsplit, parse_qs
 
-def tasks(page, task, checks):
+def tasks(page, task, checks, list_url=None):
     search = page.locator("#test-task-query")
     row = page.locator(f'[data-action="platform_task"][data-value="{task}"]').first
     events = []
@@ -56,8 +56,17 @@ def tasks(page, task, checks):
         if result["route"] == "task":
             header = page.locator("#direct-header .task-page-main").first
             result["detail"] = header.evaluate(
-                """(h,t)=>({matches_parent:h.querySelector('.task-meta')?.innerText.trim()==='任务 #'+t,
-                has_title:!!h.querySelector('h1')?.innerText.trim(),status_present:[...h.querySelectorAll('dt')].some(d=>d.innerText==='任务状态'&&!!d.nextElementSibling?.innerText.trim()),objective_section:!!document.querySelector('#task-detail-content')})""",
+                """(h,t)=>{
+                    const meta=(h.querySelector('.task-meta')?.innerText||'').trim();
+                    const code='TSK-'+String(t).padStart(4,'0');
+                    const matches=meta==='任务 #'+t||meta.includes(code)||meta.includes('#'+t);
+                    return {
+                        matches_parent:matches,
+                        has_title:!!h.querySelector('h1')?.innerText.trim(),
+                        status_present:[...h.querySelectorAll('dt')].some(d=>d.innerText==='任务状态'&&!!d.nextElementSibling?.innerText.trim()),
+                        objective_section:!!document.querySelector('#task-detail-content')
+                    };
+                }""",
                 task,
             )
         if name in ("empty", "search_parent"):
@@ -70,6 +79,7 @@ def tasks(page, task, checks):
 
     scenarios = []
     target = sys.argv[1]
+    entry_list_url = list_url or target
     for req in json.loads(os.environ.pop("SPECUS_BROWSER_STEPS", "[]")):
         entries = []
         scenarios.append(dict(key=req["key"], events=entries))
@@ -78,11 +88,16 @@ def tasks(page, task, checks):
             entries.append(event)
             try:
                 if index == 0:
-                    if page.url != target:
-                        page.goto(target)
+                    start_on_detail = a == "observe_detail" and urlsplit(target).fragment == "task"
+                    start_url = target if start_on_detail else entry_list_url
+                    if page.url != start_url:
+                        page.goto(start_url)
                     page.reload()
-                    search.wait_for()
-                    page.locator(".task-created-sort").first.wait_for()
+                    if start_on_detail:
+                        page.locator("#direct-header .task-page-main").first.wait_for()
+                    else:
+                        search.wait_for()
+                        page.locator(".task-created-sort").first.wait_for()
                 event["before"] = facts("")
                 if a == "observe_list":
                     search.wait_for()
@@ -142,7 +157,10 @@ def execute_worker_skill():
     except Exception:
         stdin_raw = ""
     lease = json.loads(stdin_raw) if stdin_raw else None
-    autofill = lease if isinstance(lease, dict) and lease.get("mode") == "password" else None
+    autofill = dict(lease) if isinstance(lease, dict) and lease.get("mode") == "password" else None
+    if isinstance(lease, dict):
+        lease.pop("password", None)
+        lease.pop("username", None)
     if not grant and isinstance(lease, dict) and lease.get("mode") == "manual_takeover":
         grant = {"task_id": lease.get("root_task_id") or 0}
     origin = base.scheme + "://" + base.netloc
@@ -150,6 +168,13 @@ def execute_worker_skill():
     signed = False
     login_mode = "interactive" if grant else "autofill" if autofill else None
     handoff_alias = str((lease or {}).get("alias") or "").strip()
+    qs = parse_qs(base.query)
+    ws_param = (qs.get("workspace") or [""])[0]
+    list_url = f"{origin}{base.path}?workspace={ws_param}#tasks" if ws_param else f"{origin}{base.path}#tasks"
+    url_task_raw = (qs.get("task") or [""])[0]
+    url_task_id = int(url_task_raw) if url_task_raw.isdigit() else 0
+    root_task_id = int((grant or {}).get("task_id") or (lease or {}).get("root_task_id") or 0)
+    target_task_id = url_task_id or root_task_id
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel="chrome", headless=not grant)
@@ -242,22 +267,23 @@ def execute_worker_skill():
                 "命中登录页，无法执行登录后检查" if any(x["login"] for x in checks)
                 else f"完成 load/reload 页面观测（路由保持={all(x['route_preserved'] for x in checks)}，主体可见={all(x['table_visible'] for x in checks)}）",
             )
-            if signed and not any(x["login"] for x in checks) and base.fragment == "tasks":
-                page.set_default_timeout(5000)
-                scenarios = tasks(page, (grant or {}).get("task_id") or (lease or {}).get("root_task_id") or 0, checks)
-                log_step("authenticated_scenarios", True, f"完成 {len(scenarios)} 组登录后场景检查")
-                return dict(
-                    observed=True,
-                    authenticated=True,
-                    auth_mode=login_mode,
-                    facts_version=2,
-                    scenarios=scenarios,
-                    checks=checks,
-                    step_logs=step_logs,
-                    reason="read_only_partial",
-                    uncovered=["mutation", "cross_role"],
-                )
-            if signed and not any(x["login"] for x in checks) and base.fragment == "task":
+            if signed and not any(x["login"] for x in checks) and base.fragment in ("tasks", "task"):
+                has_steps = bool(json.loads(os.environ.get("SPECUS_BROWSER_STEPS", "[]")))
+                if base.fragment == "tasks" or has_steps:
+                    page.set_default_timeout(5000)
+                    scenarios = tasks(page, target_task_id, checks, list_url=list_url)
+                    log_step("authenticated_scenarios", True, f"完成 {len(scenarios)} 组登录后场景检查")
+                    return dict(
+                        observed=True,
+                        authenticated=True,
+                        auth_mode=login_mode,
+                        facts_version=2,
+                        scenarios=scenarios,
+                        checks=checks,
+                        step_logs=step_logs,
+                        reason="read_only_partial",
+                        uncovered=["mutation", "cross_role"],
+                    )
                 return dict(
                     observed=True,
                     authenticated=True,
