@@ -5489,36 +5489,74 @@
   async function showDelegations(page){
     const space=workspaceId,task=page==="task"?scopedTask()?.id:agentViewScope(),project=page==="task"?null:agentViewTarget()?.id;
     if(page==="task"&&!task)return;
-    const block=document.createElement("section");
-    block.className="card task-delegation-card";
-    block.innerHTML='<div class="card-body text-secondary small">正在读取委派进度…</div>';
-    if(page==="task")$("#direct-header").append(block);
-    else region.querySelector(".workbench-view-heading")?.after(block);
-    const current=()=>block.isConnected&&workspaceId===space&&page===route();
+    const isTask=page==="task";
+    let block=null;
+    if(isTask){
+      block=document.createElement("section");
+      block.className="card task-delegation-card";
+      block.innerHTML='<div class="card-body text-secondary small">正在读取委派进度…</div>';
+      $("#direct-header").append(block);
+    }
+    const current=()=>workspaceId===space&&page===route()&&(!isTask||block?.isConnected);
+    const verdictBadge=s=>{
+      const map={met:["已验证","bg-success-lt"],defect:["发现缺陷","bg-danger-lt"],missing:["缺证","bg-warning-lt"]};
+      const [txt,cls]=map[s]||["待核","bg-secondary-lt"];
+      return '<span class="badge col-nowrap '+cls+'">'+txt+'</span>';
+    };
+    const renderDelegationDetail=x=>{
+      const rpt=x.browser_report;
+      const verdicts=rpt?.decision?.verdicts||[];
+      const reportHtml=rpt?'<div class="task-delegation-report"><div class="task-delegation-head"><h4 class="task-subhead my-0">Tester Leader 评估</h4>'+
+        '<span class="badge bg-secondary-lt">执行尝试 #'+esc(rpt.attempt)+'</span>'+
+        '<span class="badge '+(rpt.total&&rpt.verified===rpt.total?'bg-success-lt':'bg-warning-lt')+'">已核对 '+esc(rpt.verified)+' / '+esc(rpt.total)+'</span></div>'+
+        terms([["评估结论",rpt.decision.summary],["待补齐缺口",rpt.decision.gaps],["后续建议",rpt.decision.next]])+
+        (verdicts.length?'<div class="task-table-compact mt-2">'+listing(["验收项","结论","实测证据"],verdicts.map(v=>[
+          '<span class="col-code">'+esc(v.key)+'</span>',verdictBadge(v.status),esc(v.evidence||"—")
+        ]),"暂无逐项核对记录")+'</div>':"")+
+        (rpt.evidence_digest?'<details class="task-fold-table mt-2"><summary>证据摘要（SHA256）</summary><code class="d-block mt-1 small text-secondary text-break">'+esc(rpt.evidence_digest)+'</code></details>':"")+
+        '</div>':"";
+      const matHtml=x.materials?.length?'<details class="task-fold-table mt-2"><summary>材料读取与规划记录（'+x.materials.length+' 条）</summary><div class="task-table-compact mt-2">'+
+        listing(["收件","版本","读取","评估","计划"],x.materials.map(m=>[m.receipt_id,m.version,m.reading,m.assessment,m.plan].map(v=>'<span class="col-nowrap">'+esc(v??"待核实")+'</span>')),"暂无材料记录")+'</div></details>':"";
+      return '<article class="task-delegation-item"><div class="task-delegation-head"><strong>委派 #'+esc(x.work_id)+' · Tester Leader</strong>'+
+        '<span class="badge '+(x.state==="等待分派"?"bg-warning-lt":"bg-info-lt")+'">'+esc(x.state||"待核实")+'</span>'+
+        (x.runner?'<a class="btn btn-outline-secondary btn-sm ms-auto" href="?workspace='+encodeURIComponent(workspaceId)+'&focus_node='+encodeURIComponent(x.runner)+'#execution-nodes">查看执行机</a>':"")+'</div>'+
+        terms([["当前原因",x.reason||"待核实"],["下一步",x.next_step||"—"],["选用方式",({automatic:"自动选用",explicit:"指定选用"})[x.mode]||x.mode||"—"],
+          ["匹配 / 可用节点",(x.matched??"—")+" / "+(x.available??"—")],["执行机",x.runner||"未分配"]])+
+        reportHtml+matHtml+'</article>';
+    };
     try{
       const result=await request(task?"/v1/workbench/tasks/"+encodeURIComponent(task)+"/delegation":
         "/v1/workbench/workspaces/"+encodeURIComponent(space)+"/delegations");
       if(!current())return;
       const rows=result.items.filter(x=>(!task||String(x.task_id)===String(task))&&(!project||x.project_id===project));
       const waiting=rows.filter(x=>x.state==="等待分派");
-      if(page==="project-workbench"&&waiting.length){
+      if(!isTask){
+        // Option A: Keep #project-workbench header clean; only surface a compact alert strip when delegations are actually stuck in 等待分派.
+        if(!waiting.length)return;
+        block=document.createElement("section");
+        block.className="card task-delegation-card task-delegation-alert";
+        block.innerHTML='<details class="task-delegation-details"><summary class="task-delegation-summary"><span>待分派委派告警</span><span class="badge bg-warning-lt">'+waiting.length+' 项等待分派</span></summary><div class="card-body pt-2"><div class="task-table-compact">'+
+          listing(["任务","状态","原因与下一步","匹配 / 可用","操作"],waiting.map(x=>[
+            '<span class="col-code">#'+esc(x.task_id)+'</span>',
+            '<span class="badge col-nowrap bg-warning-lt">'+esc(x.state)+'</span>',
+            esc((x.reason||"待核实")+(x.next_step?" · "+x.next_step:"")),
+            '<span class="col-nowrap">'+esc((x.matched??"—")+" / "+(x.available??"—"))+'</span>',
+            '<span class="col-nowrap"><a class="btn btn-outline-secondary btn-sm" href="'+esc(catalogUrl("task",{workspace:workspaceId,task:x.task_id}).href)+'">打开任务</a></span>'
+          ]),"暂无待分派委派")+'</div></div></details>';
+        region.querySelector(".workbench-view-heading")?.after(block);
         const rail=region.querySelector("#av-grid .projects-agent-rail"),scroll=rail?.querySelector(".agent-view-scroll");
         if(scroll){
           const button=document.createElement("button");
-          button.type="button";button.className="btn btn-light text-start m-2";
+          button.type="button";button.className="btn btn-outline-warning btn-sm text-start m-2";
           button.textContent="Tester Leader · 等待分派（"+waiting.length+"）";
           button.onclick=()=>{const d=block.querySelector("details");if(d){d.open=true;d.querySelector("summary").focus();}};
           scroll.before(button);
         }
+        return;
       }
-      block.innerHTML='<details class="task-delegation-details"'+(page==="task"?" open":"")+'><summary class="task-delegation-summary"><span>委派进度</span><span class="badge bg-secondary-lt">'+rows.length+'</span></summary><div class="card-body pt-2">'+
-        (rows.map(x=>'<article class="task-delegation-item"><div class="task-delegation-head"><strong>任务 #'+esc(x.task_id)+' · Tester Leader</strong><span class="badge bg-info-lt">'+esc(x.state||"待核实")+'</span>'+
-          (x.runner?'<a class="btn btn-outline-secondary btn-sm ms-auto" href="?workspace='+encodeURIComponent(workspaceId)+'&focus_node='+encodeURIComponent(x.runner)+'#execution-nodes">查看执行机</a>':"")+'</div>'+
-          terms([["委派",x.work_id],["当前原因",x.reason||"待核实"],["下一步",x.next_step],["选用方式",({automatic:"自动选用",explicit:"指定选用"})[x.mode]||x.mode],
-            ["匹配 / 可用",(x.matched??"—")+" / "+(x.available??"—")],["执行机",x.runner]])+
-          (x.browser_report?'<h4 class="task-subhead">Tester Leader 评估</h4>'+terms([["执行尝试",x.browser_report.attempt],["已核对",x.browser_report.verified+" / "+x.browser_report.total],["结论",x.browser_report.decision.summary],["未覆盖",x.browser_report.decision.gaps],["后续",x.browser_report.decision.next],...(x.browser_report.decision.verdicts||[]).map(v=>[v.key+" · "+({met:"已验证",defect:"发现缺陷",missing:"缺证"}[v.status]||"待核"),v.evidence]),["证据摘要",x.browser_report.evidence_digest]]):"")+
-          (x.materials?.length?listing(["收件","版本","读取","评估","计划"],x.materials.map(m=>[m.receipt_id,m.version,m.reading,m.assessment,m.plan].map(v=>esc(v??"待核实")))):"")+"</article>").join("")||'<p class="text-secondary small mb-0">暂无可见委派记录。</p>')+"</div></details>";
-    }catch{if(current())block.textContent="无法读取委派进度，请刷新核对当前权限。"}
+      block.innerHTML='<details class="task-delegation-details" open><summary class="task-delegation-summary"><span>调度委派与 Leader 评估</span><span class="badge bg-secondary-lt">'+rows.length+'</span></summary><div class="card-body pt-2">'+
+        (rows.map(renderDelegationDetail).join("")||'<p class="text-secondary small mb-0">暂无可见委派记录。</p>')+"</div></details>";
+    }catch{if(isTask&&current())block.innerHTML='<div class="card-body text-secondary small">无法读取委派进度，请刷新核对当前权限。</div>';}
   }
   function filterNodeRows(value){
     const search=region.querySelector("#node-search");
