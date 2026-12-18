@@ -72,6 +72,7 @@ pub(crate) mod master_intake;
 pub(crate) mod master_attribution;
 pub(crate) mod master_cases;
 pub(crate) mod master_status_query;
+pub(crate) mod master_assist_bridge;
 pub(crate) mod master_intents;
 pub(crate) mod shared_case_actions;
 mod master_bot_commands;
@@ -409,7 +410,7 @@ impl Store {
         db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
-        if !matches!(version, 0..=126) {
+        if !matches!(version, 0..=127) {
             return Err(Error::Internal(format!(
                 "unsupported schema version {version}"
             )));
@@ -697,6 +698,10 @@ impl Store {
             tx.execute_batch(include_str!("store/master_case_basis126.sql"))?;
             tx.pragma_update(None, "user_version", 126)?;
         }
+        if version < 127 {
+            tx.execute_batch(include_str!("store/runtime_assist_dingtalk127.sql"))?;
+            tx.pragma_update(None, "user_version", 127)?;
+        }
         tx.execute_batch("INSERT INTO evolution_walk_events(walk,payload)
             SELECT id,json_object('kind','coverage','status','uncovered','title','未完成路径','text','平台重启，保留已采集的证据','at',unixepoch()) FROM evolution_walks WHERE status='running';
             INSERT INTO evolution_walk_events(walk,payload)
@@ -708,6 +713,7 @@ impl Store {
         tx.execute("UPDATE master_bot_command_receipts SET delivery='unknown' WHERE delivery='dispatching'", [])?;
         tx.execute("UPDATE master_case_delivery_attempts SET state='unknown' WHERE state='dispatching'",[])?;
         tx.execute("UPDATE trusted_channel_generic_replies SET state='unknown' WHERE state='dispatching'", [])?;
+        tx.execute("UPDATE runtime_assist_dingtalk_deliveries SET state='unknown' WHERE state='dispatching'", [])?;
         shared_codex_turn::require_recovery_closed(&tx)?;
         workspace_duty_authority_sources::sync_sources(&tx, crate::unix_seconds()?)?;
         tx.execute(

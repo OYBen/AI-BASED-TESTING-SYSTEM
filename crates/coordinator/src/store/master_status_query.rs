@@ -5,8 +5,8 @@
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
-    Error, delegation, intake_profiles, master_case_planning, object_projection, public_id,
-    workbench_overview::VISIBLE_TASK,
+    Error, delegation, intake_profiles, master_assist_bridge, master_case_planning,
+    object_projection, public_id, runtime_assist, workbench_overview::VISIBLE_TASK,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,7 +195,7 @@ fn looks_like_id_attempt(raw: &str) -> bool {
         || raw.to_ascii_lowercase().starts_with("task ")
 }
 
-fn is_superadmin(db: &Connection, actor: &str) -> bool {
+pub(crate) fn is_superadmin(db: &Connection, actor: &str) -> bool {
     db.query_row(
         "SELECT COALESCE(superadministrator, 0) FROM workbench_accounts WHERE principal_id = ?1 AND active = 1 AND deleted_at IS NULL",
         [actor],
@@ -208,7 +208,7 @@ fn is_superadmin(db: &Connection, actor: &str) -> bool {
         != 0
 }
 
-fn can_read_task(db: &Connection, actor: &str, workspace: &str, task_id: i64, superadmin: bool) -> bool {
+pub(crate) fn can_read_task(db: &Connection, actor: &str, workspace: &str, task_id: i64, superadmin: bool) -> bool {
     if superadmin {
         return db
             .query_row(
@@ -383,9 +383,68 @@ fn render_task_detail(
         lines.push(format!("负责节点：{owner_label}"));
     }
 
-    // Action badge / active runtime assist
-    if let Some(badge) = proj["action_badge"]["label"].as_str() {
+    // Action badge / active runtime assist (with direct DingTalk reply guidance)
+    let active_assist_id: Option<String> = db
+        .query_row(
+            "SELECT id FROM runtime_assist_requests
+             WHERE task_id = ?1 AND state IN ('pending','interrupted','in_progress','verifying')
+             ORDER BY updated_at DESC LIMIT 1",
+            [task_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(aid) = active_assist_id
+        && let Some(item) = master_assist_bridge::load_assist_item(db, &aid)?
+    {
+        let kind_zh = match item.kind.as_str() {
+            "login" => "登录协助",
+            "material" => "补充材料",
+            _ => "业务裁决",
+        };
+        let quick_hint = if item.kind == "login" && !item.identities.is_empty() {
+            format!(
+                "可回复「协助 {} 使用项目默认账号」或「协助 {} 跳过」，也可在工作台办理",
+                item.task_display_code, item.task_display_code
+            )
+        } else if item.kind == "login" {
+            format!(
+                "请前往工作台安全录入账号/手动登录，或回复「协助 {} 跳过」",
+                item.task_display_code
+            )
+        } else if item.kind == "material" {
+            format!(
+                "可回复「协助 {} 补充材料：<说明>」或「协助 {} 跳过」",
+                item.task_display_code, item.task_display_code
+            )
+        } else {
+            format!(
+                "可回复「协助 {} 裁决：<结论>」或「协助 {} 跳过」",
+                item.task_display_code, item.task_display_code
+            )
+        };
+        lines.push(format!("待处理协助：{kind_zh}（{quick_hint}）"));
+    } else if let Some(badge) = proj["action_badge"]["label"].as_str() {
         lines.push(format!("待处理事项：{badge}（可前往工作台任务详情办理）"));
+    }
+
+    // Recent desensitized Leader/Worker collaboration timeline milestones (W6 collect_task_timeline)
+    if let Ok(timeline) = runtime_assist::collect_task_timeline_opt(db, None, task_id)
+        && !timeline.is_empty()
+    {
+        let mut recent_lines = Vec::new();
+        for ev in timeline.iter().take(2) {
+            let role = ev["role"].as_str().unwrap_or("协作");
+            let ev_title = ev["title"].as_str().unwrap_or("");
+            let ev_detail = ev["detail"].as_str().unwrap_or("");
+            let short_detail: String = ev_detail.chars().take(72).collect();
+            if !ev_title.is_empty() {
+                recent_lines.push(format!("• [{role}] {ev_title}：{short_detail}"));
+            }
+        }
+        if !recent_lines.is_empty() {
+            lines.push("最近协作进展：".to_owned());
+            lines.extend(recent_lines);
+        }
     }
 
     // Open External Inspector alerts bound to this task

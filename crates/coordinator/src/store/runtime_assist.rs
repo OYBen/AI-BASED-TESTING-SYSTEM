@@ -142,7 +142,7 @@ fn normalize_origins(login_url: &str, origins: &[String]) -> Result<(String, Vec
     Ok((login_origin, out))
 }
 
-fn origin_allowed(allowed_origins_json: &str, target_origin: &str) -> bool {
+pub(crate) fn origin_allowed(allowed_origins_json: &str, target_origin: &str) -> bool {
     let Ok(target) = normalize_origin(target_origin) else {
         return false;
     };
@@ -970,336 +970,9 @@ impl Store {
         now: i64,
     ) -> Result<Value, Error> {
         let tx = self.db.transaction()?;
-        let row: Option<(String, Option<String>, i64, String, String, String, i64, Option<String>, Option<i64>, Option<String>)> = tx
-            .query_row(
-                "SELECT workspace_id, project_id, task_id, target_origin, target_url, state, version, temporary_secret_ref, source_attempt_id, affinity_node_id
-                 FROM runtime_assist_requests WHERE id = ?1",
-                [assist_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
-            )
-            .optional()?;
-        let Some((workspace_id, project_id, task_id, target_origin, target_url, cur_state, cur_ver, old_temp_ref, source_attempt_id, cur_affinity)) = row else {
-            return Err(Error::NotFound);
-        };
-        if cur_state == "closed" {
-            return Err(Error::Conflict("assist request is already closed"));
-        }
-        if cur_ver != input.expected_version {
-            return Err(Error::Conflict("assist request version conflict, refresh and retry"));
-        }
-        // Safety redlines (RA-06): block recovery on terminal tasks or unconfirmed exit (draining=1)
-        let task_guard: Option<(String, i64)> = tx
-            .query_row(
-                "SELECT effective_status, draining FROM task_effective_projection WHERE task_id = ?1",
-                [task_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let mut task_is_paused = false;
-        if let Some((eff_status, draining)) = task_guard {
-            if matches!(eff_status.as_str(), "completed" | "failed" | "cancelled") {
-                return Err(Error::Conflict("terminal task cannot be recovered via runtime assist"));
-            }
-            if draining != 0 {
-                return Err(Error::Conflict("task exit is unconfirmed; reconcile before resuming"));
-            }
-            task_is_paused = eff_status == "paused";
-        }
-        let mut next_affinity = cur_affinity;
-        let (next_state, next_identity, next_temp_ref, closed_reason, verification_note): (&str, Option<String>, Option<String>, Option<String>, Option<String>) =
-            match input.mode.as_str() {
-                "existing_identity" => {
-                    let iid = input
-                        .identity_id
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .ok_or(Error::BadRequest("identity_id required"))?;
-                    let id_row: Option<(String, String)> = tx
-                        .query_row(
-                            "SELECT allowed_origins, status FROM workspace_test_identities WHERE id=?1 AND workspace_id=?2",
-                            params![iid, workspace_id],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
-                        )
-                        .optional()?;
-                    let Some((origins, status)) = id_row else {
-                        return Err(Error::NotFound);
-                    };
-                    if status != "active" {
-                        return Err(Error::Conflict("selected test identity is disabled"));
-                    }
-                    if !origin_allowed(&origins, &target_origin) {
-                        return Err(Error::Forbidden("selected test identity is not allowed for target origin"));
-                    }
-                    next_affinity = None;
-                    ("resolved", Some(iid.to_owned()), None, None, None)
-                }
-                "temporary_credential" => {
-                    let u = input.username.as_deref().unwrap_or("");
-                    let p = input.password.as_deref().unwrap_or("");
-                    let sref = seal_credential_payload(&tx, u, p, now)?;
-                    next_affinity = None;
-                    if input.save_for_reuse {
-                        // RA-UX-05: Lightweight inline save — auto-generate alias & bind to project without heavy form
-                        let host = reqwest::Url::parse(&target_origin)
-                            .ok()
-                            .and_then(|url| url.host_str().map(str::to_owned))
-                            .unwrap_or_else(|| "site".to_owned());
-                        let masked = mask_username(u);
-                        let base_alias = input
-                            .alias
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("{host}-{masked}"));
-                        let mut final_alias = base_alias.clone();
-                        for suffix in 2..=99 {
-                            let exists: bool = tx.query_row(
-                                "SELECT EXISTS(SELECT 1 FROM workspace_test_identities WHERE workspace_id=?1 AND alias=?2)",
-                                params![workspace_id, final_alias],
-                                |r| r.get(0),
-                            )?;
-                            if !exists {
-                                break;
-                            }
-                            final_alias = format!("{base_alias}-{suffix}");
-                        }
-                        let new_iid = new_uuid_v4()?;
-                        let origins_json = json!([target_origin]).to_string();
-                        tx.execute(
-                            "INSERT INTO workspace_test_identities(
-                                id, workspace_id, alias, target_system, environment, login_url, allowed_origins,
-                                business_role, auth_method, username_masked, secret_ref, usage_notes,
-                                status, verification_state, version, created_by, created_at, updated_at
-                             ) VALUES(?1,?2,?3,?4,'default',?5,?6,'tester','password',?7,?8,'由恢复弹窗快捷保存','active','unverified',1,?9,?10,?10)",
-                            params![
-                                new_iid,
-                                workspace_id,
-                                final_alias,
-                                host,
-                                target_url,
-                                origins_json,
-                                masked,
-                                sref,
-                                actor,
-                                now
-                            ],
-                        )?;
-                        if let Some(pid) = project_id.as_deref() {
-                            let has_default: bool = tx.query_row(
-                                "SELECT EXISTS(SELECT 1 FROM project_test_identity_bindings WHERE workspace_id=?1 AND project_id=?2 AND is_default=1)",
-                                params![workspace_id, pid],
-                                |r| r.get(0),
-                            )?;
-                            let _ = tx.execute(
-                                "INSERT OR IGNORE INTO project_test_identity_bindings(
-                                    workspace_id, project_id, identity_id, environment, business_role, is_default, bound_by, bound_at
-                                 ) VALUES(?1,?2,?3,'default','tester',?4,?5,?6)",
-                                params![workspace_id, pid, new_iid, i64::from(!has_default), actor, now],
-                            );
-                        }
-                        ("resolved", Some(new_iid), None, None, Some(format!("已保存并选用账号 {final_alias}")))
-                    } else {
-                        ("resolved", None, Some(sref), None, None)
-                    }
-                }
-                "manual_takeover" => {
-                    if let Some(node) = input.affinity_node_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                        next_affinity = Some(node.trim().to_owned());
-                    } else if next_affinity.is_none()
-                        && let Some(att_id) = source_attempt_id
-                    {
-                        next_affinity = tx
-                            .query_row("SELECT runner_id FROM attempts WHERE id = ?1", [att_id], |r| r.get(0))
-                            .optional()?;
-                    }
-                    ("in_progress", None, None, None, None)
-                }
-                "provide_material" | "provide_decision" => {
-                    let summary = input
-                        .note
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or(Error::BadRequest("note required for material or decision resolution"))?
-                        .to_owned();
-                    next_affinity = None;
-                    ("resolved", None, None, None, Some(summary))
-                }
-                "skip" | "skipped" => (
-                    "closed",
-                    None,
-                    None,
-                    Some(
-                        input
-                            .note
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("经办人裁决跳过需登录项，保留未覆盖说明")
-                            .to_owned(),
-                    ),
-                    None,
-                ),
-                _ => return Err(Error::BadRequest("unsupported resolution mode")),
-            };
-
-        let effective_mode = if input.mode == "temporary_credential" && input.save_for_reuse {
-            "existing_identity"
-        } else {
-            input.mode.as_str()
-        };
-
-        // W6 Architecture Alignment: NEVER bypass Leader Agent!
-        // All runtime assist resolutions wake Leader Agent (new planning generation),
-        // so account/precondition context flows: Platform -> Runner -> Leader Agent -> Worker Agent.
-        let mut wakeup_triggered = false;
-        let mut resumed_work_generation: Option<i64> = None;
-        let spawned_child_task_id: Option<i64> = None;
-        let mut drifted = false;
-        let target_node_idle = super::project_execution_nodes::workspace_has_idle_node(&tx, &workspace_id, now)
-            .unwrap_or(false);
-        if matches!(next_state, "resolved" | "in_progress" | "closed") && !task_is_paused {
-            let work_row: Option<(i64, i64, i64)> = tx
-                .query_row(
-                    "SELECT w.id,
-                            COALESCE((SELECT MAX(generation) FROM master_planning_leases WHERE work_id = w.id), 0),
-                            w.scope_version
-                     FROM master_planning_work w
-                     WHERE w.task_id = ?1 AND w.state = 'ready'
-                     ORDER BY w.id DESC LIMIT 1",
-                    [task_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?;
-            if let Some((work_id, latest_gen, work_scope_ver)) = work_row {
-                let current_scope: Option<(i64, Option<String>)> = tx
-                    .query_row(
-                        "SELECT scope_version, delivery_project_id FROM task_scopes WHERE task_id = ?1",
-                        [task_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                let scope_changed = current_scope.as_ref().is_some_and(|(sv, _)| *sv != work_scope_ver);
-                let project_revoked = if let Some((_, Some(pid))) = current_scope.as_ref() {
-                    !tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM workspace_projects WHERE workspace_id=?1 AND id=?2 AND status='active')",
-                        params![workspace_id, pid],
-                        |r| r.get::<_, bool>(0),
-                    )?
-                } else {
-                    false
-                };
-                if project_revoked {
-                    return Err(Error::Forbidden("project is inactive or revoked; cannot resume task"));
-                }
-                drifted = scope_changed;
-
-                let next_gen = latest_gen + 1;
-                let updated = tx.execute(
-                    "UPDATE master_planning_dispatch
-                     SET version = version + 1, opened_at = ?1, deadline = ?2, reason = ?3
-                     WHERE work_id = ?4",
-                    params![
-                        now,
-                        now + 60,
-                        if drifted {
-                            format!("runtime_assist_drifted:{effective_mode}")
-                        } else {
-                            format!("runtime_assist:{effective_mode}")
-                        },
-                        work_id
-                    ],
-                )?;
-                if updated > 0 {
-                    wakeup_triggered = true;
-                    resumed_work_generation = Some(next_gen);
-                }
-            }
-        }
-
-        let final_verification_note = if let Some(gen_no) = resumed_work_generation {
-            Some(if drifted {
-                format!("检测到任务范围/版本已变更，已唤醒 Leader Agent（第 {gen_no} 代）重新规划")
-            } else {
-                match effective_mode {
-                    "manual_takeover" => format!(
-                        "已切换为本机手动登录并唤醒 Leader Agent（第 {gen_no} 代），将由 Leader 下发委派给 Worker 打开隔离登录窗口"
-                    ),
-                    "existing_identity" | "temporary_credential" => format!(
-                        "已提交测试账号并唤醒 Leader Agent（第 {gen_no} 代），将由 Leader 统筹并把账号交接契约下发给 Worker 执行登录与测试"
-                    ),
-                    "skip" => format!(
-                        "已提交跳过说明并唤醒 Leader Agent（第 {gen_no} 代）基于已有证据收口"
-                    ),
-                    _ => format!("已提交协助内容并唤醒 Leader Agent（第 {gen_no} 代）继续推进"),
-                }
-            })
-        } else {
-            verification_note
-        };
-
-        tx.execute(
-            "UPDATE runtime_assist_requests
-             SET state=?1, resolution_mode=?2, identity_id=?3, temporary_secret_ref=?4,
-                 claimed_by=?5, claimed_at=?6, closed_reason=?7, affinity_node_id=?8,
-                 resumed_work_generation=COALESCE(?9, resumed_work_generation),
-                 verification_summary=COALESCE(?10, verification_summary),
-                 version=version+1, updated_at=?6
-             WHERE id=?11",
-            params![
-                next_state,
-                effective_mode,
-                next_identity,
-                next_temp_ref,
-                actor,
-                now,
-                closed_reason,
-                next_affinity,
-                resumed_work_generation,
-                final_verification_note,
-                assist_id
-            ],
-        )?;
-        if let Some(old_ref) = old_temp_ref {
-            destroy_sealed_secret(&tx, &old_ref)?;
-        }
-        tx.execute(
-            "INSERT INTO runtime_assist_events(assist_id, event, actor_id, detail, created_at) VALUES(?1,?2,?3,?4,?5)",
-            params![
-                assist_id,
-                format!("resolved:{effective_mode}"),
-                actor,
-                json!({
-                    "state": next_state,
-                    "mode": effective_mode,
-                    "wakeup_triggered": wakeup_triggered,
-                    "resumed_work_generation": resumed_work_generation,
-                    "spawned_child_task_id": spawned_child_task_id,
-                    "target_node_idle": target_node_idle,
-                    "drifted": drifted,
-                    "task_paused": task_is_paused
-                })
-                .to_string(),
-                now
-            ],
-        )?;
+        let out = resolve_runtime_assist_in_tx(&tx, assist_id, actor, input, now)?;
         tx.commit()?;
-        Ok(json!({
-            "id": assist_id,
-            "task_id": task_id,
-            "state": next_state,
-            "resolution_mode": effective_mode,
-            "identity_id": next_identity,
-            "affinity_node_id": next_affinity,
-            "wakeup_triggered": wakeup_triggered,
-            "resumed_work_generation": resumed_work_generation,
-            "spawned_child_task_id": spawned_child_task_id,
-            "target_node_idle": target_node_idle,
-            "drifted": drifted,
-            "wakeup_deferred_reason": if task_is_paused { Some("task_paused") } else { None },
-            "version": cur_ver + 1,
-        }))
+        Ok(out)
     }
 
     /// Runner-authenticated single-attempt credential lease.
@@ -1333,14 +1006,20 @@ impl Store {
             return Ok(json!({"mode": "none", "reason": "task_unscoped"}));
         };
 
-        // Priority 1: Explicit runtime assist resolution on this task & origin
+        // Priority 1: Explicit runtime assist resolution on this task & origin.
+        // Carry over already-verified `existing_identity` / `manual_takeover` across follow-up
+        // rounds of the same root task (while keeping `temporary_credential` strictly one-time).
         let assist: Option<(String, String, Option<String>, Option<String>, Option<String>)> = self
             .db
             .query_row(
                 "SELECT id, resolution_mode, identity_id, temporary_secret_ref, affinity_node_id
                  FROM runtime_assist_requests
                  WHERE task_id = ?1 AND kind = 'login' AND target_origin = ?2
-                   AND state IN ('resolved', 'in_progress') AND resolution_mode IS NOT NULL
+                   AND (
+                       state IN ('resolved', 'in_progress')
+                       OR (state = 'resumed' AND resolution_mode IN ('existing_identity', 'manual_takeover'))
+                   )
+                   AND resolution_mode IS NOT NULL
                  ORDER BY updated_at DESC LIMIT 1",
                 params![root, target_origin],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -1588,6 +1267,343 @@ impl Store {
             _ => Err(Error::BadRequest("unsupported runtime assist report event")),
         }
     }
+}
+
+/// Shared transactional implementation for `Store::resolve_runtime_assist` (used by both
+/// Workbench HTTP API and Master v1.2 Gap D channel assist resolution).
+pub(crate) fn resolve_runtime_assist_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    assist_id: &str,
+    actor: &str,
+    input: ResolveAssistInput,
+    now: i64,
+) -> Result<Value, Error> {
+    let row: Option<(String, Option<String>, i64, String, String, String, i64, Option<String>, Option<i64>, Option<String>)> = tx
+        .query_row(
+            "SELECT workspace_id, project_id, task_id, target_origin, target_url, state, version, temporary_secret_ref, source_attempt_id, affinity_node_id
+             FROM runtime_assist_requests WHERE id = ?1",
+            [assist_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
+        )
+        .optional()?;
+    let Some((workspace_id, project_id, task_id, target_origin, target_url, cur_state, cur_ver, old_temp_ref, source_attempt_id, cur_affinity)) = row else {
+        return Err(Error::NotFound);
+    };
+    if cur_state == "closed" {
+        return Err(Error::Conflict("assist request is already closed"));
+    }
+    if cur_ver != input.expected_version {
+        return Err(Error::Conflict("assist request version conflict, refresh and retry"));
+    }
+    // Safety redlines (RA-06): block recovery on terminal tasks or unconfirmed exit (draining=1)
+    let task_guard: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT effective_status, draining FROM task_effective_projection WHERE task_id = ?1",
+            [task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let mut task_is_paused = false;
+    if let Some((eff_status, draining)) = task_guard {
+        if matches!(eff_status.as_str(), "completed" | "failed" | "cancelled") {
+            return Err(Error::Conflict("terminal task cannot be recovered via runtime assist"));
+        }
+        if draining != 0 {
+            return Err(Error::Conflict("task exit is unconfirmed; reconcile before resuming"));
+        }
+        task_is_paused = eff_status == "paused";
+    }
+    let mut next_affinity = cur_affinity;
+    let (next_state, next_identity, next_temp_ref, closed_reason, verification_note): (&str, Option<String>, Option<String>, Option<String>, Option<String>) =
+        match input.mode.as_str() {
+            "existing_identity" => {
+                let iid = input
+                    .identity_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or(Error::BadRequest("identity_id required"))?;
+                let id_row: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT allowed_origins, status FROM workspace_test_identities WHERE id=?1 AND workspace_id=?2",
+                        params![iid, workspace_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((origins, status)) = id_row else {
+                    return Err(Error::NotFound);
+                };
+                if status != "active" {
+                    return Err(Error::Conflict("selected test identity is disabled"));
+                }
+                if !origin_allowed(&origins, &target_origin) {
+                    return Err(Error::Forbidden("selected test identity is not allowed for target origin"));
+                }
+                next_affinity = None;
+                ("resolved", Some(iid.to_owned()), None, None, None)
+            }
+            "temporary_credential" => {
+                let u = input.username.as_deref().unwrap_or("");
+                let p = input.password.as_deref().unwrap_or("");
+                let sref = seal_credential_payload(tx, u, p, now)?;
+                next_affinity = None;
+                if input.save_for_reuse {
+                    let host = reqwest::Url::parse(&target_origin)
+                        .ok()
+                        .and_then(|url| url.host_str().map(str::to_owned))
+                        .unwrap_or_else(|| "site".to_owned());
+                    let masked = mask_username(u);
+                    let base_alias = input
+                        .alias
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("{host}-{masked}"));
+                    let mut final_alias = base_alias.clone();
+                    for suffix in 2..=99 {
+                        let exists: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM workspace_test_identities WHERE workspace_id=?1 AND alias=?2)",
+                            params![workspace_id, final_alias],
+                            |r| r.get(0),
+                        )?;
+                        if !exists {
+                            break;
+                        }
+                        final_alias = format!("{base_alias}-{suffix}");
+                    }
+                    let new_iid = new_uuid_v4()?;
+                    let origins_json = json!([target_origin]).to_string();
+                    tx.execute(
+                        "INSERT INTO workspace_test_identities(
+                            id, workspace_id, alias, target_system, environment, login_url, allowed_origins,
+                            business_role, auth_method, username_masked, secret_ref, usage_notes,
+                            status, verification_state, version, created_by, created_at, updated_at
+                         ) VALUES(?1,?2,?3,?4,'default',?5,?6,'tester','password',?7,?8,'由恢复弹窗快捷保存','active','unverified',1,?9,?10,?10)",
+                        params![
+                            new_iid,
+                            workspace_id,
+                            final_alias,
+                            host,
+                            target_url,
+                            origins_json,
+                            masked,
+                            sref,
+                            actor,
+                            now
+                        ],
+                    )?;
+                    if let Some(pid) = project_id.as_deref() {
+                        let has_default: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM project_test_identity_bindings WHERE workspace_id=?1 AND project_id=?2 AND is_default=1)",
+                            params![workspace_id, pid],
+                            |r| r.get(0),
+                        )?;
+                        let _ = tx.execute(
+                            "INSERT OR IGNORE INTO project_test_identity_bindings(
+                                workspace_id, project_id, identity_id, environment, business_role, is_default, bound_by, bound_at
+                             ) VALUES(?1,?2,?3,'default','tester',?4,?5,?6)",
+                            params![workspace_id, pid, new_iid, i64::from(!has_default), actor, now],
+                        );
+                    }
+                    ("resolved", Some(new_iid), None, None, Some(format!("已保存并选用账号 {final_alias}")))
+                } else {
+                    ("resolved", None, Some(sref), None, None)
+                }
+            }
+            "manual_takeover" => {
+                if let Some(node) = input.affinity_node_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    next_affinity = Some(node.trim().to_owned());
+                } else if next_affinity.is_none()
+                    && let Some(att_id) = source_attempt_id
+                {
+                    next_affinity = tx
+                        .query_row("SELECT runner_id FROM attempts WHERE id = ?1", [att_id], |r| r.get(0))
+                        .optional()?;
+                }
+                ("in_progress", None, None, None, None)
+            }
+            "provide_material" | "provide_decision" => {
+                let summary = input
+                    .note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or(Error::BadRequest("note required for material or decision resolution"))?
+                    .to_owned();
+                next_affinity = None;
+                ("resolved", None, None, None, Some(summary))
+            }
+            "skip" | "skipped" => (
+                "closed",
+                None,
+                None,
+                Some(
+                    input
+                        .note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("经办人裁决跳过需登录项，保留未覆盖说明")
+                        .to_owned(),
+                ),
+                None,
+            ),
+            _ => return Err(Error::BadRequest("unsupported resolution mode")),
+        };
+
+    let effective_mode = if input.mode == "temporary_credential" && input.save_for_reuse {
+        "existing_identity"
+    } else {
+        input.mode.as_str()
+    };
+
+    // W6 Architecture Alignment: NEVER bypass Leader Agent!
+    let mut wakeup_triggered = false;
+    let mut resumed_work_generation: Option<i64> = None;
+    let spawned_child_task_id: Option<i64> = None;
+    let mut drifted = false;
+    let target_node_idle = super::project_execution_nodes::workspace_has_idle_node(tx, &workspace_id, now)
+        .unwrap_or(false);
+    if matches!(next_state, "resolved" | "in_progress" | "closed") && !task_is_paused {
+        let work_row: Option<(i64, i64, i64)> = tx
+            .query_row(
+                "SELECT w.id,
+                        COALESCE((SELECT MAX(generation) FROM master_planning_leases WHERE work_id = w.id), 0),
+                        w.scope_version
+                 FROM master_planning_work w
+                 WHERE w.task_id = ?1 AND w.state = 'ready'
+                 ORDER BY w.id DESC LIMIT 1",
+                [task_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((work_id, latest_gen, work_scope_ver)) = work_row {
+            let current_scope: Option<(i64, Option<String>)> = tx
+                .query_row(
+                    "SELECT scope_version, delivery_project_id FROM task_scopes WHERE task_id = ?1",
+                    [task_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let scope_changed = current_scope.as_ref().is_some_and(|(sv, _)| *sv != work_scope_ver);
+            let project_revoked = if let Some((_, Some(pid))) = current_scope.as_ref() {
+                !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workspace_projects WHERE workspace_id=?1 AND id=?2 AND status='active')",
+                    params![workspace_id, pid],
+                    |r| r.get::<_, bool>(0),
+                )?
+            } else {
+                false
+            };
+            if project_revoked {
+                return Err(Error::Forbidden("project is inactive or revoked; cannot resume task"));
+            }
+            drifted = scope_changed;
+
+            let next_gen = latest_gen + 1;
+            let updated = tx.execute(
+                "UPDATE master_planning_dispatch
+                 SET version = version + 1, opened_at = ?1, deadline = ?2, reason = ?3
+                 WHERE work_id = ?4",
+                params![
+                    now,
+                    now + 60,
+                    if drifted {
+                        format!("runtime_assist_drifted:{effective_mode}")
+                    } else {
+                        format!("runtime_assist:{effective_mode}")
+                    },
+                    work_id
+                ],
+            )?;
+            if updated > 0 {
+                wakeup_triggered = true;
+                resumed_work_generation = Some(next_gen);
+            }
+        }
+    }
+
+    let final_verification_note = if let Some(gen_no) = resumed_work_generation {
+        Some(if drifted {
+            format!("检测到任务范围/版本已变更，已唤醒 Leader Agent（第 {gen_no} 代）重新规划")
+        } else {
+            match effective_mode {
+                "manual_takeover" => format!(
+                    "已切换为本机手动登录并唤醒 Leader Agent（第 {gen_no} 代），将由 Leader 下发委派给 Worker 打开隔离登录窗口"
+                ),
+                "existing_identity" | "temporary_credential" => format!(
+                    "已提交测试账号并唤醒 Leader Agent（第 {gen_no} 代），将由 Leader 统筹并把账号交接契约下发给 Worker 执行登录与测试"
+                ),
+                "skip" => format!(
+                    "已提交跳过说明并唤醒 Leader Agent（第 {gen_no} 代）基于已有证据收口"
+                ),
+                _ => format!("已提交协助内容并唤醒 Leader Agent（第 {gen_no} 代）继续推进"),
+            }
+        })
+    } else {
+        verification_note
+    };
+
+    tx.execute(
+        "UPDATE runtime_assist_requests
+         SET state=?1, resolution_mode=?2, identity_id=?3, temporary_secret_ref=?4,
+             claimed_by=?5, claimed_at=?6, closed_reason=?7, affinity_node_id=?8,
+             resumed_work_generation=COALESCE(?9, resumed_work_generation),
+             verification_summary=COALESCE(?10, verification_summary),
+             version=version+1, updated_at=?6
+         WHERE id=?11",
+        params![
+            next_state,
+            effective_mode,
+            next_identity,
+            next_temp_ref,
+            actor,
+            now,
+            closed_reason,
+            next_affinity,
+            resumed_work_generation,
+            final_verification_note,
+            assist_id
+        ],
+    )?;
+    if let Some(old_ref) = old_temp_ref {
+        destroy_sealed_secret(tx, &old_ref)?;
+    }
+    tx.execute(
+        "INSERT INTO runtime_assist_events(assist_id, event, actor_id, detail, created_at) VALUES(?1,?2,?3,?4,?5)",
+        params![
+            assist_id,
+            format!("resolved:{effective_mode}"),
+            actor,
+            json!({
+                "state": next_state,
+                "mode": effective_mode,
+                "wakeup_triggered": wakeup_triggered,
+                "resumed_work_generation": resumed_work_generation,
+                "spawned_child_task_id": spawned_child_task_id,
+                "target_node_idle": target_node_idle,
+                "drifted": drifted,
+                "task_paused": task_is_paused
+            })
+            .to_string(),
+            now
+        ],
+    )?;
+    Ok(json!({
+        "id": assist_id,
+        "task_id": task_id,
+        "state": next_state,
+        "resolution_mode": effective_mode,
+        "identity_id": next_identity,
+        "affinity_node_id": next_affinity,
+        "wakeup_triggered": wakeup_triggered,
+        "resumed_work_generation": resumed_work_generation,
+        "spawned_child_task_id": spawned_child_task_id,
+        "target_node_idle": target_node_idle,
+        "drifted": drifted,
+        "wakeup_deferred_reason": if task_is_paused { Some("task_paused") } else { None },
+        "version": cur_ver + 1,
+    }))
 }
 
 /// Returns pending runtime-assist recovery context for Leader Agent to review and dispatch.
@@ -1924,6 +1940,14 @@ pub(crate) fn collect_task_timeline(
     evidence_dir: &std::path::Path,
     task_id: i64,
 ) -> Result<Vec<Value>, Error> {
+    collect_task_timeline_opt(db, Some(evidence_dir), task_id)
+}
+
+pub(crate) fn collect_task_timeline_opt(
+    db: &Connection,
+    evidence_dir: Option<&std::path::Path>,
+    task_id: i64,
+) -> Result<Vec<Value>, Error> {
     let mut entries: Vec<(i64, i64, Value)> = Vec::new();
     let mut seq = 0_i64;
 
@@ -2140,11 +2164,12 @@ pub(crate) fn collect_task_timeline(
             .or_else(|| ckpt["phase"].as_str())
             .unwrap_or("");
         let mut step_summary = String::new();
-        if let Some(ev_str) = ev_raw.as_deref()
+        if let Some(ev_dir) = evidence_dir
+            && let Some(ev_str) = ev_raw.as_deref()
             && let Ok(files) = serde_json::from_str::<Vec<crate::model::Evidence>>(ev_str)
             && let Some(first) = files.first()
         {
-            let ev_path = evidence_dir.join(att_id.to_string()).join(&first.reference);
+            let ev_path = ev_dir.join(att_id.to_string()).join(&first.reference);
             if let Ok(bytes) = std::fs::read(&ev_path)
                 && let Ok(doc) = serde_json::from_slice::<Value>(&bytes)
                 && let Some(steps) = doc["observations"]["step_logs"].as_array()
@@ -2776,5 +2801,64 @@ mod tests {
         assert!(serialized.contains("提交协助恢复方案"));
         assert!(serialized.contains("发起运行时登录协助"));
         assert!(!serialized.contains("SecretPass123!"));
+
+        // Follow-up round after `login_verified` (`state='resumed'`) MUST still lease active `existing_identity`
+        store
+            .report_attempt_login_outcome(
+                "runner-1",
+                101,
+                ReportAssistInput {
+                    task_id: 29,
+                    generation: 1,
+                    event: "login_verified".into(),
+                    target_url: "http://127.0.0.1:8791/workbench?workspace=ws1#tasks".into(),
+                    assist_id: Some(aid.clone()),
+                    identity_id: Some(id["id"].as_str().unwrap().to_owned()),
+                    summary: Some("ok".into()),
+                },
+                140,
+            )
+            .unwrap();
+        let carried = store
+            .lease_attempt_login_credential(
+                "runner-1",
+                101,
+                LeaseCredentialInput {
+                    task_id: 29,
+                    generation: 1,
+                    target_origin: "http://127.0.0.1:8791".into(),
+                    target_url: Some("http://127.0.0.1:8791/workbench?workspace=ws1#tasks".into()),
+                    required_role: None,
+                },
+                145,
+            )
+            .unwrap();
+        assert_eq!(carried["mode"], "password");
+        assert_eq!(carried["source"], "assist_identity");
+        assert_eq!(carried["alias"], "超管");
+
+        // Disabled/revoked identity must NOT be leased even after `resumed`
+        store
+            .db
+            .execute(
+                "UPDATE workspace_test_identities SET status='disabled' WHERE id=?1",
+                [id["id"].as_str().unwrap()],
+            )
+            .unwrap();
+        let revoked = store
+            .lease_attempt_login_credential(
+                "runner-1",
+                101,
+                LeaseCredentialInput {
+                    task_id: 29,
+                    generation: 1,
+                    target_origin: "http://127.0.0.1:8791".into(),
+                    target_url: Some("http://127.0.0.1:8791/workbench?workspace=ws1#tasks".into()),
+                    required_role: None,
+                },
+                146,
+            )
+            .unwrap();
+        assert_eq!(revoked["mode"], "none");
     }
 }

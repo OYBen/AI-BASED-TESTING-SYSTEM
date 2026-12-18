@@ -245,6 +245,30 @@ try {
               await send("completion",{cursor,outcome:[grant.task,state,reference]});
             }
           }
+          // Master v1.2 Gap D: proactively notify original direct-chat user of pending/interrupted runtime assists
+          const assist=await send("assist-notify",{cursor});
+          if(typeof assist?.assist_id==="string" && assist.assist_id.length>0 && Number.isSafeInteger(assist?.assist_version)){
+            const token=await client.getAccessToken();
+            if(!token||shouldStop||!client.connected)return;
+            const grant=await send("assist-notify",{cursor,take:[assist.assist_id,assist.assist_version]});
+            if(grant?.app===config.clientId && grant.assist_id===assist.assist_id && grant.assist_version===assist.assist_version && grant.recipient && grant.body && !shouldStop){
+              let state="unknown",reference=null;
+              try{
+                const resp=await fetch("https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend",{
+                  method:"POST",redirect:"error",signal:AbortSignal.timeout(8000),
+                  headers:{"content-type":"application/json","x-acs-dingtalk-access-token":token},
+                  body:JSON.stringify({robotCode:grant.app,userIds:[grant.recipient],msgKey:"sampleText",msgParam:JSON.stringify({content:grant.body})})
+                });
+                const data=await resp.json();
+                if(data.invalidStaffIdList?.includes(grant.recipient)||data.flowControlledStaffIdList?.includes(grant.recipient)
+                   || [400,401,403].includes(resp.status))state="failed";
+                else if(resp.ok && typeof data.processQueryKey==="string" && data.processQueryKey.length>0){
+                  reference=data.processQueryKey;state="channel_accepted";
+                }
+              }catch{}
+              await send("assist-notify",{cursor,outcome:[grant.assist_id,grant.assist_version,state,reference]});
+            }
+          }
         }catch{}
         await sleep(5000,undefined,{ref:false});
       }

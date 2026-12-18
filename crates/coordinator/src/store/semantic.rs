@@ -174,7 +174,8 @@ pub(crate) fn context(tx:&Transaction<'_>,key:&str,now:i64)->Result<Value,Error>
  let supplement=material(tx,&o,now)?;
  let attachment=supplement.is_some();
  let source=supplement.map(|(rid,body)|json!([rid,store::digest(body.as_bytes())]));
- Ok(json!({"role_guidance":store::role_skills::guidance(tx,&o.space,"master"),"intake_profiles":rules.prompt_summary(),"project_credentials_ready":cred_ready,"material_source":source,"attachment_candidate":attachment,"cases":items,"assigned":assigned,"coverage":{"visible":covered,"recent":recent.len(),"assigned":assigned.len()},"recent":recent,"projects":available,"pending":choice,"explicit":reference(&o.body),
+ let active_assists=store::master_assist_bridge::active_assists_context_json(tx,&o.space,&o.user)?;
+ Ok(json!({"role_guidance":store::role_skills::guidance(tx,&o.space,"master"),"intake_profiles":rules.prompt_summary(),"project_credentials_ready":cred_ready,"active_assists":active_assists,"material_source":source,"attachment_candidate":attachment,"cases":items,"assigned":assigned,"coverage":{"visible":covered,"recent":recent.len(),"assigned":assigned.len()},"recent":recent,"projects":available,"pending":choice,"explicit":reference(&o.body),
  "command":if o.body.trim_start().starts_with("/material "){"material"}else{""}}))
 }
 fn stamp(v:&Value)->Value{json!([v["uuid"],v["version"],v["question"]])}
@@ -201,6 +202,46 @@ fn resolve(tx:&Transaction<'_>,o:&Origin,key:&str,now:i64,ctx:&Value,d:&Value)->
  let say=|s:&str|Ok((None,Outcome::Reply(s.to_owned())));
  let action=field(d,"action");
  let channel=o.channel(key,now);
+ // v1.2 Gap D hard security redline: reject plaintext passwords/secrets sent in chat before any write.
+ if store::master_assist_bridge::looks_like_plaintext_credential(&o.body) {
+    return say(store::master_assist_bridge::PLAINTEXT_CREDENTIAL_REFUSAL);
+ }
+ if action=="assist_resolve" {
+    let req = store::master_assist_bridge::AssistResolveRequest {
+        task_or_case_ref: {
+            let t = field(d, "task");
+            if !t.is_empty() { Some(t.to_owned()) } else {
+                let c = field(d, "case");
+                (!c.is_empty()).then(|| c.to_owned())
+            }
+        },
+        assist_id: {
+            let a = field(d, "assist_id");
+            (!a.is_empty()).then(|| a.to_owned())
+        },
+        mode: {
+            let m = field(d, "mode");
+            (!m.is_empty()).then(|| m.to_owned())
+        },
+        identity_alias: {
+            let id = field(d, "identity_alias");
+            (!id.is_empty()).then(|| id.to_owned())
+        },
+        note: {
+            let n = field(d, "note");
+            (!n.is_empty()).then(|| n.to_owned())
+        },
+        raw_text: o.body.clone(),
+    };
+    let res = store::master_assist_bridge::resolve_from_channel(tx, &o.space, &o.user, &req, now)?;
+    if res.resolved && let Some(tid) = res.task_id {
+        tx.execute(
+            "UPDATE conversation_messages SET business_state='accepted',task_id=?2 WHERE id IN (SELECT message_id FROM master_conversation_inbound WHERE intake_key=?1)",
+            params![key, tid],
+        )?;
+    }
+    return say(&res.reply);
+ }
  if ctx["attachment_candidate"]==true || action=="attach" {
     return attach(tx,o,now,d);
  }
@@ -545,7 +586,7 @@ pub(crate) fn finish(tx:&Transaction<'_>,key:&str,generation:i64,now:i64,ctx:&Va
     Ok(v)=>v,Err(Error::Forbidden(_)|Error::Conflict(_)|Error::BadRequest(_)|Error::NotFound)=>{tx.execute_batch("ROLLBACK TO semantic_apply")?;conflict()},Err(e)=>return Err(e)
  }};
  tx.execute_batch("RELEASE semantic_apply")?;
- let action=match field(d,"action"){"progress"=>"progress","attach"=>"attach","related"=>"related","multi"=>"multi","project_operation"=>"project_operation","continue"=>"continue","confirm"=>"confirm","deny"=>"deny","help"=>"help",_=>"clarify"};
+ let action=match field(d,"action"){"progress"=>"progress","assist_resolve"=>"assist_resolve","attach"=>"attach","related"=>"related","multi"=>"multi","project_operation"=>"project_operation","continue"=>"continue","confirm"=>"confirm","deny"=>"deny","help"=>"help","chitchat"=>"chitchat","out_of_scope"=>"out_of_scope",_=>"clarify"};
  let proposed=match delta_field(d,"version_policy") {
     "" => match field(d,"mode"){"any"=>"any","unknown"=>"unknown","deployed"=>"deployed","specific"=>"specific","future"=>"future","fix_pending"=>"fix_pending","comparison"=>"comparison",_=>"keep"},
     v => match v{"any"=>"any","unknown"=>"unknown","deployed"=>"deployed","specific"=>"specific","future"=>"future","fix_pending"=>"fix_pending","comparison"=>"comparison",_=>"keep"},

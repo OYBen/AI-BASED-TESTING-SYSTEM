@@ -58,6 +58,7 @@ fn parse(bytes: &[u8]) -> Result<Config, &'static str> {
             "answer" => "question_material",
             "material" => "material",
             "status" => "case",
+            "assist" => "assist",
             _ => return Err("unknown_handler"),
         };
         if !ids.insert(command.id.as_str()) || command.parameters != expected || command.aliases.is_empty() || command.aliases.len() > 8
@@ -224,6 +225,7 @@ impl Command {
             "answer" => Some("clarify"),
             "material" => Some("material"),
             "status" => Some("query"),
+            "assist" => Some("assist"),
             _ => None,
         }
     }
@@ -232,6 +234,10 @@ impl Command {
         if self.parameters == "case" {
             // v1.2 Gap A: `/status` accepts omitted arg (recent items) or any bounded query token/ref.
             return argument.is_none_or(|a| a.chars().count() <= 200);
+        }
+        if self.parameters == "assist" {
+            // v1.2 Gap D: `/assist` accepts omitted arg (list pending) or bounded task/action instructions.
+            return argument.is_none_or(|a| a.chars().count() <= 1000);
         }
         let Some(argument) = argument else { return false; };
         match self.parameters.as_str() {

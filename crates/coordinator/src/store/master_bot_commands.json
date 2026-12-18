@@ -1,10 +1,11 @@
 {
-  "version": 2,
+  "version": 3,
   "commands": [
     {"id":"test","aliases":["/test"],"enabled":true,"contexts":["direct","group_mention"],"parameters":"text","usage":"/test <测试目标>","example":"/test 验证系统 A 的退款结果","description":"提交一条测试请求。"},
     {"id":"answer","aliases":["/answer"],"enabled":true,"contexts":["direct","group_mention"],"parameters":"question_material","usage":"/answer <问题号> <版本> <依据> <材料>","example":"/answer 12 2 source-1 补充测试条件","description":"答复一个已知版本的待答问题。"},
     {"id":"material","aliases":["/material"],"enabled":true,"contexts":["direct","group_mention"],"parameters":"material","usage":"/material 资料 <材料内容>","example":"/material 资料 补充复现步骤","description":"原单聊补材料。项目、被测版本和测试范围可直接回复。"},
     {"id":"status","aliases":["/status"],"enabled":true,"contexts":["direct","group_mention"],"parameters":"case","usage":"/status [受理单号、任务号或项目名，可省略]","example":"/status","description":"查询最近进度、指定办件或任务状态、项目汇总及待拍板事项。"},
+    {"id":"assist","aliases":["/assist"],"enabled":true,"contexts":["direct","group_mention"],"parameters":"assist","usage":"/assist [任务号] [使用项目默认账号|使用账号 <别名>|跳过|补充材料|裁决]","example":"/assist","description":"查看或办理执行中的运行时协助（登录、补料、业务裁决）。"},
     {"id":"chat","aliases":["/chat"],"enabled":true,"contexts":["direct","group_mention"],"parameters":"text","usage":"/chat <问题>","example":"/chat SPECUS 在哪里查看执行证据？","description":"查询测试知识和 SPECUS 使用知识。"}
   ]
 }

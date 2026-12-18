@@ -307,6 +307,17 @@ pub(super) fn receive(db: &mut Connection, fence: Option<&crate::store::conversa
                 command_body=format!("受理 {rest}");
                 continuation=true;
             }
+        } else if raw == "协助" {
+            command_body = "/assist".to_owned();
+        } else if let Some(rest) = raw.strip_prefix("协助")
+            && rest.starts_with([' ', '\t', '　', ':', '：', '#'])
+        {
+            let cleaned = rest.trim_start_matches([' ', '\t', '　', ':', '：']);
+            command_body = if cleaned.is_empty() {
+                "/assist".to_owned()
+            } else {
+                format!("/assist {cleaned}")
+            };
         }
     }
     for prefix in ["/material case ","/material 资料 #","受理 ","受理"] {
@@ -417,8 +428,26 @@ pub(super) fn receive(db: &mut Connection, fence: Option<&crate::store::conversa
         None
     };
     let had_fast_status = fast_status.is_some();
+    // v1.2 Gap D: Deterministic fast path for `/assist` and direct-chat `协助 ...`
+    // using shared `master_assist_bridge` (sub-100ms, plaintext-password guard, W6 Leader wakeup).
+    let fast_assist = if let (Some("assist"), Some(identity)) = (intent, identity) {
+        let req = crate::store::master_assist_bridge::parse_fast_assist_command(
+            &input.body,
+            argument.unwrap_or(""),
+        );
+        Some(crate::store::master_assist_bridge::resolve_from_channel(
+            &tx,
+            &workspace,
+            &identity.principal,
+            &req,
+            now / 1000,
+        )?)
+    } else {
+        None
+    };
+    let had_fast_assist = fast_assist.is_some();
     let authorized_master=authorized_test;
-    let mut accepted=authorized_master || wrote_followup || had_fast_status;
+    let mut accepted=authorized_master || wrote_followup || had_fast_status || had_fast_assist;
     let disposition=if authorized_master {
         let identity=identity.ok_or(Error::Unauthorized)?;
         let source=format!("managed-dingtalk:{}",digest(&serde_json::to_vec(&(corp,bot))?));
@@ -492,6 +521,22 @@ pub(super) fn receive(db: &mut Connection, fence: Option<&crate::store::conversa
             )?;
         }
         reply_body = Some(status_res.reply);
+    }
+    if let Some(assist_res) = fast_assist {
+        project_prompt = true;
+        command_disposition = "intent_summary";
+        if let Some(task) = assist_res.task_id {
+            tx.execute(
+                "UPDATE conversation_messages SET business_state='accepted',task_id=?2 WHERE id=?1",
+                params![message_id, task],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE conversation_messages SET business_state='accepted' WHERE id=?1",
+                [message_id],
+            )?;
+        }
+        reply_body = Some(assist_res.reply);
     }
     if !continuation && natural_project && let Some(identity)=identity && let Some(body)=crate::store::shared_case_actions::channel(
         &tx,&identity.principal,&workspace,(application.as_str(),corp,chat),&input.body,&intake,now/1000)? {
@@ -608,7 +653,7 @@ pub(super) fn receive(db: &mut Connection, fence: Option<&crate::store::conversa
     let mut prompt=None;
     let mut case_reply_receipt=None;
     if !batch && let Some(intent)=intent.or_else(||(numbered_project || checklist_written).then_some("material")) {
-        let reason=if had_fast_status {"case_result_issued"} else if authorized_test {"master_received"} else if wrote_followup {"material_supplied"}
+        let reason=if had_fast_status {"case_result_issued"} else if had_fast_assist {"assist_handled"} else if authorized_test {"master_received"} else if wrote_followup {"material_supplied"}
             else if identity.is_none() {"identity_unverified"}
             else if matches!(intent,"test" | "material" | "clarify") {"scope_or_command_denied"}
             else {"normal_handler_unavailable"};
@@ -1146,4 +1191,240 @@ pub(super) fn completion(db:&mut Connection,fence:Option<&crate::store::conversa
     tx.execute("INSERT INTO browser_report_deliveries VALUES(?,?,?,?,?,'dispatching',?,NULL,NULL)",params![task,message,cursor.robot,cursor.generation,cursor.epoch,now])?;
     crate::store::conversation_recovery_fence::Fence::commit(fence,tx,false)?;
     Ok(json!({"task":task,"body":body,"recipient":staff,"app":app}))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AssistNotify {
+    cursor: Cursor,
+    take: Option<(String, i64)>,
+    outcome: Option<(String, i64, String, Option<String>)>,
+}
+
+/// Master v1.2 Gap D: Proactive DingTalk original-conversation delivery for active runtime assists
+/// (`pending` / `interrupted`), rebinding durable direct-channel identity with at-most-once
+/// deduplication per `(assist_id, assist_version)` and full conversation archival.
+pub(super) fn assist_notify(
+    db: &mut Connection,
+    fence: Option<&crate::store::conversation_recovery_fence::Fence>,
+    token: &str,
+    request: AssistNotify,
+    now: i64,
+) -> Result<Value, Error> {
+    let cursor = request.cursor;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    authenticate(&tx, cursor, token)?;
+    if let Some((assist_id, assist_version, state, reference)) = request.outcome {
+        if !matches!(state.as_str(), "channel_accepted" | "unknown" | "failed")
+            || (state == "channel_accepted"
+                && !reference.as_deref().is_some_and(|s| valid_text(s, 512)))
+        {
+            return Err(Error::BadRequest("invalid assist notification result"));
+        }
+        let id: i64 = tx
+            .query_row(
+                "UPDATE runtime_assist_dingtalk_deliveries
+                 SET state=?6, finished=?7, reference_digest=?8
+                 WHERE assist_id=?1 AND assist_version=?2 AND robot=?3 AND generation=?4 AND epoch=?5
+                   AND state='dispatching'
+                 RETURNING message_id",
+                params![
+                    assist_id,
+                    assist_version,
+                    cursor.robot,
+                    cursor.generation,
+                    cursor.epoch,
+                    state,
+                    now,
+                    reference.map(|r| digest(r.as_bytes()))
+                ],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::Conflict("assist notification delivery already recorded"))?;
+        tx.execute(
+            "UPDATE conversation_messages SET transmission=?2 WHERE id=?1 AND transmission='dispatching'",
+            params![id, (state != "failed").then_some(state.as_str())],
+        )?;
+        tx.execute(
+            "INSERT INTO conversation_send_observations(message_id,generation,result,recorded_at) VALUES(?1,1,?2,?3)",
+            params![id, state, now],
+        )?;
+        crate::store::conversation_recovery_fence::Fence::commit(fence, tx, false)?;
+        return Ok(json!({"state": state}));
+    }
+
+    let (take_id, take_ver) = match request.take.as_ref() {
+        Some((aid, ver)) => (Some(aid.as_str()), Some(*ver)),
+        None => (None, None),
+    };
+    let row = tx
+        .query_row(
+            "SELECT ra.id, ra.version, ra.task_id, i.workspace_id, i.principal_id, i.sender_staff_id,
+                    i.conversation_id, i.app_id, i.corp_id, cfg.display_name, m.sender_name
+             FROM runtime_assist_requests ra
+             JOIN task_effective_projection ep ON ep.task_id = ra.task_id
+               AND ep.effective_status NOT IN ('completed','cancelled','closed','failed','suspended')
+             JOIN master_case_main_tasks mct ON mct.task_id = ra.task_id
+             JOIN master_cases c ON c.id = mct.case_id
+             JOIN master_intakes i ON i.intake_key = c.intake_key AND i.conflicted = 0
+             JOIN trusted_channel_intake_authority ia ON ia.intake_key = i.intake_key
+             JOIN trusted_channel_request_decisions d ON d.receipt_id = ia.receipt_id
+               AND d.result = 'accepted' AND d.intent = 'test' AND d.principal_id = i.principal_id
+             JOIN trusted_channel_identities a ON a.id = d.identity_id AND a.revision = d.identity_revision
+               AND a.status = 'active' AND a.principal_id = i.principal_id
+             JOIN workspace_principals p ON p.id = i.principal_id AND p.active = 1 AND p.kind = 'person'
+             JOIN workbench_accounts u ON u.principal_id = p.id AND u.active = 1
+             JOIN dingtalk_integration_receipts r ON r.id = d.receipt_id AND r.conflicted_at_ms IS NULL
+               AND r.workspace_id = i.workspace_id
+             JOIN dingtalk_integration_owners o ON o.robot_id = r.robot_id AND o.workspace_id = i.workspace_id
+               AND o.state = 'connected'
+             JOIN dingtalk_integration_configs cfg ON cfg.workspace_id = i.workspace_id AND cfg.robot_id = o.robot_id
+             JOIN dingtalk_integration_robots z ON z.id = o.robot_id AND z.application_key = i.app_id
+               AND ((z.robot_code = i.app_id AND z.corp_id = i.corp_id) OR z.corp_id = 'workspace-managed')
+               AND EXISTS(SELECT 1 FROM dingtalk_managed_robot_identities ri WHERE ri.application_key = i.app_id AND ri.corp_id = i.corp_id)
+             JOIN conversation_segments s ON s.id = i.original_segment_id AND s.id = r.segment_id
+               AND s.workspace_id = i.workspace_id AND s.source_conversation = i.conversation_id
+               AND s.kind = 'direct' AND s.body_allowed = 1 AND s.app_id = i.app_id AND s.corp_id = i.corp_id
+             JOIN master_bot_command_receipts b ON b.receipt_id = r.id
+               AND b.identity_id = a.id AND b.identity_revision = a.revision
+             JOIN conversation_messages m ON m.id = b.message_id AND m.segment_id = s.id
+               AND m.sender_principal_id = i.principal_id AND m.content_state = 'available'
+             WHERE o.robot_id = ?1 AND o.generation = ?2 AND o.epoch = ?3
+               AND ?4 < m.recorded_at + s.retention_seconds
+               AND ra.workspace_id = i.workspace_id
+               AND ra.state IN ('pending', 'interrupted')
+               AND (?5 IS NULL OR (ra.id = ?5 AND ra.version = ?6))
+               AND NOT EXISTS(
+                   SELECT 1 FROM runtime_assist_dingtalk_deliveries del
+                   WHERE del.assist_id = ra.id AND del.assist_version = ra.version
+               )
+             ORDER BY ra.updated_at ASC
+             LIMIT 1",
+            params![cursor.robot, cursor.generation, cursor.epoch, now, take_id, take_ver],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, String>(10)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((assist_id, assist_version, task_id, ws, actor, staff, chat, app, corp, robot, sender)) =
+        row
+    else {
+        return Ok(Value::Null);
+    };
+    let scope = crate::store::workspace_scope::task_scope(&tx, task_id)?.ok_or(Error::NotFound)?;
+    if scope.workspace_id != ws || !valid_text(&staff, 128) {
+        return Err(Error::Forbidden("recipient unavailable"));
+    }
+    crate::store::workspace_auth::require_workspace_permission(
+        &tx,
+        &actor,
+        "task.read",
+        &ws,
+        scope.delivery_project_id.as_deref(),
+        "task",
+        &task_id.to_string(),
+    )?;
+    if request.take.is_none() {
+        return Ok(json!({
+            "assist_id": assist_id,
+            "assist_version": assist_version,
+            "task": task_id,
+        }));
+    }
+
+    let current: Option<i64> = tx
+        .query_row(
+            "SELECT s.id FROM conversation_segments s JOIN dingtalk_managed_segments m ON m.segment_id = s.id
+             WHERE m.robot_id = ?1 AND m.generation = ?2 AND s.corp_id = ?3 AND s.source_conversation = ?4
+               AND s.app_id = ?5 AND s.kind = 'direct' AND s.workspace_id = ?6
+               AND s.deactivated_at IS NULL AND s.body_allowed = 1",
+            params![cursor.robot, cursor.generation, corp, chat, app, ws],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let segment = if let Some(id) = current {
+        id
+    } else {
+        tx.execute(
+            "INSERT INTO conversation_segments(app_id,corp_id,source_conversation,binding_version,workspace_id,
+              display_name,kind,robot_name,retention_seconds,body_allowed)
+             SELECT ?1,?2,?3,coalesce(max(binding_version),0)+1,?4,'钉钉单聊','direct',?5,?6,1
+             FROM conversation_segments WHERE app_id=?1 AND corp_id=?2 AND source_conversation=?3",
+            params![
+                app,
+                corp,
+                chat,
+                ws,
+                robot,
+                super::super::CONVERSATION_RETENTION_SECONDS
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO dingtalk_managed_segments VALUES(?1,?2,?3)",
+            params![cursor.robot, cursor.generation, id],
+        )?;
+        id
+    };
+
+    let item = crate::store::master_assist_bridge::load_assist_item(&tx, &assist_id)?
+        .ok_or(Error::NotFound)?;
+    let body = crate::store::master_assist_bridge::format_assist_notification_body(&item);
+
+    tx.execute(
+        "INSERT INTO conversation_messages(segment_id,logical_key,direction,sender_name,recipient_name,
+          recorded_at,business_state,task_id,content_state,transmission,attempt_generation,sender_name_source)
+         VALUES(?1,?2,'outbound',?3,?4,?5,'reply',?6,'available','dispatching',1,'registered_robot')",
+        params![
+            segment,
+            format!("managed-bot:assist:{assist_id}:v{assist_version}"),
+            robot,
+            sender,
+            now,
+            task_id
+        ],
+    )?;
+    let message = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO conversation_message_versions(message_id,revision,source_event,body,recorded_at)
+         VALUES(?1,1,'recorded',?2,?3)",
+        params![message, body, now],
+    )?;
+    tx.execute(
+        "INSERT INTO runtime_assist_dingtalk_deliveries(
+            assist_id, assist_version, task_id, message_id, robot, generation, epoch, state, started
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,'dispatching',?8)",
+        params![
+            assist_id,
+            assist_version,
+            task_id,
+            message,
+            cursor.robot,
+            cursor.generation,
+            cursor.epoch,
+            now
+        ],
+    )?;
+    crate::store::conversation_recovery_fence::Fence::commit(fence, tx, false)?;
+    Ok(json!({
+        "assist_id": assist_id,
+        "assist_version": assist_version,
+        "task": task_id,
+        "body": body,
+        "recipient": staff,
+        "app": app,
+    }))
 }

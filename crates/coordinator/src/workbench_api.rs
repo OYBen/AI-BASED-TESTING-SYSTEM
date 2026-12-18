@@ -136,6 +136,7 @@ pub(crate) fn routes(workspace_enabled: bool, engineering_mode: bool) -> Router<
         .route("/v1/workspace-dingtalk/managed/case-card-action", post(dingtalk_case_card_action))
         .route("/v1/workspace-dingtalk/managed/pending-routes",post(dingtalk_pending_routes))
         .route("/v1/workspace-dingtalk/managed/completion",post(dingtalk_completion))
+        .route("/v1/workspace-dingtalk/managed/assist-notify",post(dingtalk_assist_notify))
         .route("/v1/workspace-dingtalk/managed/case-reply",post(dingtalk_case_reply))
         .route("/v1/workspace-dingtalk/managed-fixture/connection", post(dingtalk_driver_state))
         .route("/v1/workspace-dingtalk/managed-fixture/messages", post(dingtalk_driver_receive))
@@ -1852,6 +1853,14 @@ async fn dingtalk_completion(
 )->Result<impl IntoResponse,Error>{
     let token=bearer(&headers)?;
     let data=stored(store,move |db,now|db.managed_completion(&token,input,now)).await?;
+    Ok(([(header::CACHE_CONTROL,"no-store")],Json(data)))
+}
+async fn dingtalk_assist_notify(
+    State(store):State<SharedStore>,headers:HeaderMap,
+    Json(input):Json<crate::store::dingtalk_integration::AssistNotify>,
+)->Result<impl IntoResponse,Error>{
+    let token=bearer(&headers)?;
+    let data=stored(store,move |db,now|db.managed_assist_notify(&token,input,now)).await?;
     Ok(([(header::CACHE_CONTROL,"no-store")],Json(data)))
 }
 async fn dingtalk_pending_routes(

@@ -2,7 +2,7 @@
 
 #[path = "dingtalk_managed_inbox.rs"]
 mod workspace_inbox;
-pub(crate) use workspace_inbox::{GenericReply,CaseReply,Completion};
+pub(crate) use workspace_inbox::{GenericReply,CaseReply,Completion,AssistNotify};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -1586,6 +1586,10 @@ impl super::Store {
     pub(crate) fn managed_completion(&mut self,token:&str,input:Completion,now:i64)->Result<serde_json::Value,Error>{
         self.verify_conversation_recovery_fence()?;
         workspace_inbox::completion(&mut self.db,self.conversation_fence.as_ref(),token,input,now)
+    }
+    pub(crate) fn managed_assist_notify(&mut self,token:&str,input:AssistNotify,now:i64)->Result<serde_json::Value,Error>{
+        self.verify_conversation_recovery_fence()?;
+        workspace_inbox::assist_notify(&mut self.db,self.conversation_fence.as_ref(),token,input,now)
     }
     pub(crate) fn pending_routes(&mut self,token:&str,cursor:Cursor)->Result<serde_json::Value,Error>{
         self.verify_conversation_recovery_fence()?;
