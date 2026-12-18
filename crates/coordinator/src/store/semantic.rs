@@ -213,20 +213,17 @@ fn resolve(tx:&Transaction<'_>,o:&Origin,key:&str,now:i64,ctx:&Value,d:&Value)->
     }
  }
  if action=="progress" {
-    let refs=link_ids(&o.body);
-    let [uid]=refs.as_slice() else{return say("请指定要查询的受理单号。")};
-    let Some(entry)=ctx["assigned"].as_array().into_iter().flatten().find(|i|i["uuid"]==*uid) else{return say("当前会话没有可查询的对应任务。")};
-    let label=|s:&str|match s{"functional"=>"功能","performance"=>"性能",_=>"验证"};
-    let state=|s:&str|match s{"received"=>"已受理","completed"=>"已完成","archived"=>"已归档","running"=>"执行中","cancelled"=>"已取消","paused"=>"已暂停","submitted"=>"已提交",_=>"请查看任务详情"};
-    let mut lines=vec![format!("受理单号：{}\n任务 {} · {}",uid,field(entry,"task"),state(field(entry,"status")))];
-    for a in entry["activities"].as_array().into_iter().flatten(){lines.push(format!("{}：{}",label(a[0].as_str().unwrap_or("")),state(a[1].as_str().unwrap_or(""))));}
-    if field(entry,"status")=="received" {
-      for a in entry["waiting"].as_array().into_iter().flatten(){lines.push(format!("{}：待补充执行条件",label(a.as_str().unwrap_or(""))));}
-      match field(entry,"dependency"){"deployment_pending"=>lines.push("待确认修复已部署".into()),"build_pending"=>lines.push("待提供目标构建".into()),_=>{}}
-    }
-    let (tid,cid):(i64,i64)=tx.query_row("SELECT t.local_id,c.local_id FROM master_public_ids t,master_public_ids c WHERE t.kind='task' AND t.public_id=? AND c.kind='case' AND c.public_id=?",params![field(entry,"task"),uid],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    lines.push(store::delegation::summary(tx,tid,Some(cid),now)?);
-    return say(&lines.join("\n"))
+    // v1.2 Gap B: Reuse the exact same shared read-only status query engine as `/status`.
+    let query_arg = {
+        let explicit_ref = field(d, "case");
+        if !explicit_ref.is_empty() {
+            explicit_ref
+        } else {
+            o.body.as_str()
+        }
+    };
+    let res = store::master_status_query::query_status(tx, &o.space, &o.user, channel.origin, query_arg, now)?;
+    return Ok((res.case_id, Outcome::Reply(res.reply)));
  }
  if action=="related" {
     if let Some(answer)=store::shared_case_actions::channel(tx,&o.user,&o.space,channel.origin,&canonical,key,now)? {
@@ -260,7 +257,24 @@ fn resolve(tx:&Transaction<'_>,o:&Origin,key:&str,now:i64,ctx:&Value,d:&Value)->
     tx.execute("UPDATE master_dialog_choices SET closed=1 WHERE thread_key=?",[thread])?;
     return say("未采用上次候选。原办件保持不变，请直接说明要调整的内容。")
  }
- if action=="help"{return say("可直接说明需要测试的页面和目标，或回复受理单号继续补充。")}
+ if matches!(action, "chitchat" | "out_of_scope" | "help") {
+    let available = projects(tx, &o.user, &o.space)?;
+    let all_ws_names = workspace_project_names(tx, &o.space)?;
+    let auth_refs: Vec<&str> = available.iter().map(|p| p.name.as_str()).collect();
+    let all_ws_refs: Vec<&str> = all_ws_names.iter().map(String::as_str).collect();
+    if let Some(grounded) = store::intake_profiles::validate_clarify_reply(
+        field(d, "clarify_reply"),
+        &auth_refs,
+        &all_ws_refs,
+    ) {
+        return say(&grounded);
+    }
+    return say(match action {
+        "out_of_scope" => "这项业务操作超出了 SPECUS 测试助手的受理范围，未改动任何业务或测试记录。如果需要对该功能做测试验证或异常排查，可直接说明目标。",
+        "chitchat" => "收到反馈，我会持续改进交互体验。您可以直接发测试目标发起测试，或发 /status（也可带任务号、受理号或项目名）随时查进展。",
+        _ => "您可以直接说明想测试的页面或功能发起测试，或发送 /status 查看最近进展、/status 待处理 查看待拍板事项。",
+    });
+ }
  let text=&o.body;
  let available=projects(tx,&o.user,&o.space)?;
  let rules=store::intake_profiles::active(tx,now)?;

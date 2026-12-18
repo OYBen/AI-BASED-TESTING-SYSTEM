@@ -297,13 +297,14 @@ pub(super) fn receive(db: &mut Connection, fence: Option<&crate::store::conversa
             }
         }
     }
-    for prefix in ["/material case ","/material 资料 #","/status case ","受理 ","受理"] {
+    for prefix in ["/material case ","/material 资料 #","受理 ","受理"] {
         if let Some(tail)=command_body.strip_prefix(prefix) {
-            let key=tail.trim_start_matches('#').split([' ',',','，','；',';']).next().unwrap_or("");
+            let trimmed=tail.trim_start_matches(['#',' ','　',':','：']);
+            let key=trimmed.split([' ',',','，','；',';']).next().unwrap_or("");
             if key.len()==36 {
                 let id:Option<i64>=tx.query_row("SELECT local_id FROM master_public_ids WHERE kind='case' AND public_id=lower(?)",[key],|r|r.get(0)).optional()?;
                 let prefix=prefix.trim_end_matches('#');
-                command_body=format!("{prefix}#{}{}",id.unwrap_or(0),&tail.trim_start_matches('#')[36..]);
+                command_body=format!("{prefix}#{}{}",id.unwrap_or(0),&trimmed[36..]);
             }
             break;
         }
@@ -389,19 +390,23 @@ pub(super) fn receive(db: &mut Connection, fence: Option<&crate::store::conversa
         }
         }
     } else { false };
-    let mut numbered_query=None;
-    let authorized_query=if let (Some("query"),Some(identity),Some(case))=
-        (intent,identity,argument.and_then(crate::store::master_cases::case_status_argument))
-    {
-        let context=crate::store::master_cases::query_context(&tx,case,&identity.principal,&workspace,(application.as_str(),corp,chat))?;
-        if kind=="direct" && let Some(context)=context.as_ref()
-            && let (Some(task),Some(version))=(context["main_task_id"].as_i64(),context["case_version"].as_i64()) {
-            numbered_query=Some((case,version,task));
-        }
-        context.is_some() && numbered_query.is_none()
-    } else {false};
-    let authorized_master=authorized_test || authorized_query;
-    let mut accepted=authorized_master || wrote_followup || numbered_query.is_some();
+    // v1.2 Gaps A & B: Deterministic fast path for `/status` using shared `master_status_query`
+    // (sub-100ms, no Codex cold start, supports bare `/status`, UUIDs, REQ-/TSK-, `# id`, projects, pending decisions).
+    let fast_status = if let (Some("query"), Some(identity)) = (intent, identity) {
+        Some(crate::store::master_status_query::query_status(
+            &tx,
+            &workspace,
+            &identity.principal,
+            (application.as_str(), corp, chat),
+            argument.unwrap_or(""),
+            now / 1000,
+        )?)
+    } else {
+        None
+    };
+    let had_fast_status = fast_status.is_some();
+    let authorized_master=authorized_test;
+    let mut accepted=authorized_master || wrote_followup || had_fast_status;
     let disposition=if authorized_master {
         let identity=identity.ok_or(Error::Unauthorized)?;
         let source=format!("managed-dingtalk:{}",digest(&serde_json::to_vec(&(corp,bot))?));
@@ -460,33 +465,21 @@ pub(super) fn receive(db: &mut Connection, fence: Option<&crate::store::conversa
     }
     let mut numbered_project=false;
     let mut checklist_written=false;
-    if let Some((case,version,task))=numbered_query {
-        let uuid=crate::store::public_id(&tx,"case",case)?;
-        let task_uuid=crate::store::public_id(&tx,"task",task)?;
-        if let Some(summary)=crate::store::master_case_planning::summary(&tx,task)? {
-            project_prompt=true;
-            command_disposition="intent_summary";
-            tx.execute("UPDATE conversation_messages SET business_state='accepted',task_id=?2 WHERE id=?1",params![message_id,task])?;
-            let verdict=if summary["outcome"]=="passed" {"通过"}else{"未通过"};
-            if summary["kind"]=="browser_exploration" {
-                reply_body=Some(format!("受理单号：{uuid}\n主任务 {task_uuid} 已结案。任务页只读探索已核对 {} 项，仅限本次只读范围。",summary["verified"]));
-            }else{
-            reply_body=Some(format!("受理单号：{uuid}\n主任务 {task_uuid} 已结案。海外店铺会员订单回归{verdict}，共 {} 项，通过 {} 项。覆盖订单参与、预售与非预售金额及笔数、未绑定及未选店铺排除。仅限本地合成环境。",summary["total"],summary["passed"]));
-            }
-        } else if let Some(identity)=identity && let Some(prompt)=crate::store::checklist_reply::ask(&tx,case,version,&identity.principal,&workspace,sender,receipt_id,now/1000)? {
-            project_prompt=true;
-            command_disposition="case_project_clarification";
-            reply_body=Some(format!("受理单号：{uuid}\n已建任务 {task_uuid}。{prompt}"));
+    if let Some(status_res) = fast_status {
+        project_prompt = true;
+        command_disposition = "intent_summary";
+        if let Some(task) = status_res.task_id {
+            tx.execute(
+                "UPDATE conversation_messages SET business_state='accepted',task_id=?2 WHERE id=?1",
+                params![message_id, task],
+            )?;
         } else {
-        tx.execute("INSERT INTO master_case_project_questions(
-            case_id,version,case_version,options,created_receipt_id,expires_at)
-            SELECT ?1,coalesce(max(version),0)+1,?2,'[]',?3,?4
-            FROM master_case_project_questions WHERE case_id=?1",
-            params![case,version,receipt_id,0])?;
-        project_prompt=true;
-        command_disposition="case_project_clarification";
-        reply_body=Some(format!("受理单号：{uuid}\n已建任务 {task_uuid}。此卡仅查看原受理结果。"));
-    }
+            tx.execute(
+                "UPDATE conversation_messages SET business_state='accepted' WHERE id=?1",
+                [message_id],
+            )?;
+        }
+        reply_body = Some(status_res.reply);
     }
     if !continuation && natural_project && let Some(identity)=identity && let Some(body)=crate::store::shared_case_actions::channel(
         &tx,&identity.principal,&workspace,(application.as_str(),corp,chat),&input.body,&intake,now/1000)? {
@@ -603,7 +596,7 @@ pub(super) fn receive(db: &mut Connection, fence: Option<&crate::store::conversa
     let mut prompt=None;
     let mut case_reply_receipt=None;
     if !batch && let Some(intent)=intent.or_else(||(numbered_project || checklist_written).then_some("material")) {
-        let reason=if numbered_query.is_some() {"case_result_issued"} else if authorized_query {"case_query_received"} else if authorized_test {"master_received"} else if wrote_followup {"material_supplied"}
+        let reason=if had_fast_status {"case_result_issued"} else if authorized_test {"master_received"} else if wrote_followup {"material_supplied"}
             else if identity.is_none() {"identity_unverified"}
             else if matches!(intent,"test" | "material" | "clarify") {"scope_or_command_denied"}
             else {"normal_handler_unavailable"};

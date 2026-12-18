@@ -71,6 +71,7 @@ pub(crate) mod execution_node_verification;
 pub(crate) mod master_intake;
 pub(crate) mod master_attribution;
 pub(crate) mod master_cases;
+pub(crate) mod master_status_query;
 pub(crate) mod master_intents;
 pub(crate) mod shared_case_actions;
 mod master_bot_commands;

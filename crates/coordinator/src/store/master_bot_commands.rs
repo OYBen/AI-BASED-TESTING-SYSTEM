@@ -99,11 +99,21 @@ pub(super) fn load(db: &Connection, now: i64) -> Result<Config, Error> {
         "SELECT payload FROM master_bot_command_config WHERE singleton=1",
         [], |row| row.get(0),
     ).optional()?;
-    let previous = stored.as_deref().unwrap_or(DEFAULT);
-    let config = parse(previous.as_bytes()).map_err(Error::Conflict)?;
-    if stored.is_none() {
-        save(db, config.version, previous, now)?;
-    }
+    let default_config = parse(DEFAULT.as_bytes()).map_err(Error::Conflict)?;
+    let (previous_owned, config) = match stored {
+        Some(raw) => match parse(raw.as_bytes()) {
+            Ok(parsed) if parsed.version >= default_config.version => (raw, parsed),
+            _ => {
+                save(db, default_config.version, DEFAULT, now)?;
+                (DEFAULT.to_owned(), default_config)
+            }
+        },
+        None => {
+            save(db, default_config.version, DEFAULT, now)?;
+            (DEFAULT.to_owned(), default_config)
+        }
+    };
+    let previous = previous_owned.as_str();
     const SETTING: &str = "COORDINATOR_BOT_COMMAND_CONFIG";
     let bytes = if env::var_os(SETTING).is_some() { bounded_read(SETTING) }
         else { vault_file("master-bot-commands.json") };
@@ -219,10 +229,13 @@ impl Command {
     }
 
     pub fn arguments_valid(&self, argument: Option<&str>) -> bool {
+        if self.parameters == "case" {
+            // v1.2 Gap A: `/status` accepts omitted arg (recent items) or any bounded query token/ref.
+            return argument.is_none_or(|a| a.chars().count() <= 200);
+        }
         let Some(argument) = argument else { return false; };
         match self.parameters.as_str() {
             "text" => true,
-            "case" => super::master_cases::case_status_argument(argument).is_some(),
             "material" if argument.starts_with("资料 ") => !argument.trim_start_matches("资料 ").trim().is_empty(),
             "material" if argument.starts_with("case ") => {
                 let mut fields = argument.splitn(5, ' ');

@@ -1,10 +1,10 @@
 {
-  "version": 1,
+  "version": 2,
   "commands": [
     {"id":"test","aliases":["/test"],"enabled":true,"contexts":["direct","group_mention"],"parameters":"text","usage":"/test <测试目标>","example":"/test 验证系统 A 的退款结果","description":"提交一条测试请求。"},
     {"id":"answer","aliases":["/answer"],"enabled":true,"contexts":["direct","group_mention"],"parameters":"question_material","usage":"/answer <问题号> <版本> <依据> <材料>","example":"/answer 12 2 source-1 补充测试条件","description":"答复一个已知版本的待答问题。"},
     {"id":"material","aliases":["/material"],"enabled":true,"contexts":["direct","group_mention"],"parameters":"material","usage":"/material 资料 <材料内容>","example":"/material 资料 补充复现步骤","description":"原单聊补材料。项目、被测版本和测试范围可直接回复。"},
-    {"id":"status","aliases":["/status"],"enabled":true,"contexts":["direct","group_mention"],"parameters":"case","usage":"/status case #<受理号>","example":"/status case #12","description":"查询原会话中已有的受理。"},
+    {"id":"status","aliases":["/status"],"enabled":true,"contexts":["direct","group_mention"],"parameters":"case","usage":"/status [受理单号、任务号或项目名，可省略]","example":"/status","description":"查询最近进度、指定办件或任务状态、项目汇总及待拍板事项。"},
     {"id":"chat","aliases":["/chat"],"enabled":true,"contexts":["direct","group_mention"],"parameters":"text","usage":"/chat <问题>","example":"/chat SPECUS 在哪里查看执行证据？","description":"查询测试知识和 SPECUS 使用知识。"}
   ]
 }
