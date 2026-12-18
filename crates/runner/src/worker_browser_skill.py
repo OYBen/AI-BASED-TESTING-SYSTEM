@@ -203,8 +203,10 @@ def execute_worker_skill():
             def wait_logged_in(timeout_ms):
                 if base.fragment == "task":
                     page.locator("#direct-header .task-page-main, #test-task-query").first.wait_for(timeout=timeout_ms)
-                else:
+                elif base.fragment == "tasks":
                     page.locator("#test-task-query").wait_for(timeout=timeout_ms)
+                else:
+                    page.locator("#workbench-main :is(#shadow-panel, #av-grid, .ev-tabs, .walk-metrics, .summary-page, table, .card):visible").first.wait_for(timeout=timeout_ms)
 
             if grant:
                 log_step("open_target", True, "打开目标工作台并等待人工接管登录")
@@ -252,8 +254,10 @@ def execute_worker_skill():
                 login = page.locator('input[type=password]:visible').count() > 0
                 if base.fragment == "task":
                     listing = page.locator('#direct-header .task-page-main:visible').count() > 0 and page.url == target
-                else:
+                elif base.fragment == "tasks":
                     listing = page.locator('table:visible').count() > 0 and page.url == target
+                else:
+                    listing = (not login) and page.locator('#workbench-main :is(#shadow-panel, #av-grid, .ev-tabs, .walk-metrics, .summary-page, table, .card):visible').count() > 0 and page.url == target
                 checks.append(dict(
                     step=step,
                     status=resp.status,
@@ -294,6 +298,22 @@ def execute_worker_skill():
                     checks=checks,
                     step_logs=step_logs,
                     reason="read_only_partial" if all(x["table_visible"] for x in checks) else "task_detail_not_visible",
+                    uncovered=["mutation", "cross_role"],
+                )
+            if signed and not any(x["login"] for x in checks):
+                if base.fragment == "evolution":
+                    tabs = [t.strip() for t in page.locator(".ev-tabs .nav-link:visible").all_inner_texts() if t.strip()]
+                    if tabs:
+                        log_step("evolution_observe", True, f"已进入持续改进页面，可见页签：{' / '.join(tabs[:7])}")
+                return dict(
+                    observed=True,
+                    authenticated=True,
+                    auth_mode=login_mode,
+                    facts_version=2,
+                    scenarios=[],
+                    checks=checks,
+                    step_logs=step_logs,
+                    reason="read_only_partial" if all(x["table_visible"] for x in checks) else "page_content_not_visible",
                     uncovered=["mutation", "cross_role"],
                 )
             return dict(

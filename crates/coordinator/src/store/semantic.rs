@@ -198,6 +198,30 @@ fn workspace_project_names(tx:&Transaction<'_>,space:&str)->Result<Vec<String>,E
     let rows=q.query_map([space],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
+fn looks_like_post_submit_defer_ack(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.chars().count() > 60 || t.contains("://") || t.starts_with('/') {
+        return false;
+    }
+    const ACK_HINTS: &[&str] = &[
+        "触发", "登录协助", "执行时", "稍后提供", "到时候", "时提供",
+        "再提供", "收到", "好的", "知道了", "没问题", "明白", "可以",
+    ];
+    ACK_HINTS.iter().any(|k| t.contains(k))
+}
+
+fn unique_verbatim_project_match<'a>(available: &'a [Project], text: &str) -> Option<&'a Project> {
+    let mut matches = available.iter().filter(|p| {
+        (p.name.chars().count() >= 2 && text.contains(p.name.as_str()))
+            || (!p.id.is_empty() && text.contains(p.id.as_str()))
+    });
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(first)
+}
+
 fn resolve(tx:&Transaction<'_>,o:&Origin,key:&str,now:i64,ctx:&Value,d:&Value)->Result<(Option<i64>,Outcome),Error>{
  let say=|s:&str|Ok((None,Outcome::Reply(s.to_owned())));
  let action=field(d,"action");
@@ -413,7 +437,20 @@ fn resolve(tx:&Transaction<'_>,o:&Origin,key:&str,now:i64,ctx:&Value,d:&Value)->
     });
  }
 
- if candidates.is_empty(){return say("当前会话没有待继续办理的受理单，本次未写入。请直接发起新测试请求或核对受理单号。")}
+ if candidates.is_empty(){
+    if let Some(latest_task) = ctx["assigned"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|v| v["task"].as_str())
+        .filter(|s| !s.is_empty())
+        && looks_like_post_submit_defer_ack(&text)
+    {
+        return say(&format!(
+            "已收到，任务 {latest_task} 已在推进中。如执行阶段触发登录协助，会第一时间在当前会话通知您提供账号或选择处理方式。"
+        ));
+    }
+    return say("当前会话没有待继续办理的受理单，本次未写入。请直接发起新测试请求或核对受理单号。")
+ }
  if candidates.len()>1 {
     if let Some(ref name)=project && let Some(p)=select(&available,name,5).0{
         let targets:Vec<_>=candidates.iter().map(|v|stamp(v)).collect();
@@ -445,6 +482,8 @@ fn resolve(tx:&Transaction<'_>,o:&Origin,key:&str,now:i64,ctx:&Value,d:&Value)->
     } else if prev_project.is_none() && text.contains(p_token) {
         return Ok((Some(id),Outcome::Reply(format!("受理单号：{uid}\n未在已授权项目中找到「{p_token}」，请确认项目名称或项目 ID。"))));
     }
+ } else if prev_project.is_none() && let Some(p) = unique_verbatim_project_match(&available, &text) {
+    basis.project_id = Some(p.id.clone());
  } else if action=="confirm" && !choose {
     if let Some(active)=question(tx,&Case{id,version:case_version},now)? && active.options.len()==1 {
         let only=&active.options[0];

@@ -221,33 +221,86 @@ fn dispatch_existing(tx:&rusqlite::Transaction<'_>,basis:&Basis,work_id:i64,prop
         item["expectation"].as_str().ok_or(STALE)?,checks,proposal_digest,now,true)
 }
 
-// Use only the target in the frozen request, never a URL proposed by a model.
-pub(super) fn browser_target(manifest:&Value)->Option<String>{
-    let basis=&manifest["case_basis"];
-    if !matches!(basis["version_policy"].as_str(),Some("url"|"any"|"deployed"))
-        || basis["execution_dependency"]!="observe_at_runtime"
-        || manifest["activities"][0]["id"]!="case-scope" || manifest["activities"][0]["state"]!="ready"
-        || manifest["target_environment"]!="synthetic-local" {return None}
-    let mut urls=basis["objective"].as_str()?.split_whitespace().filter(|s|s.contains("://"));
-    let raw=urls.next()?;
-    let u=reqwest::Url::parse(raw).ok()?;
-    let ws=basis["workspace_id"].as_str()?;
-    let mut has_workspace=false;
-    for (k,v) in u.query_pairs() {
-        let valid_val=(1..=64).contains(&v.len()) && v.bytes().all(|b|b.is_ascii_alphanumeric() || b"_-.".contains(&b));
-        if !valid_val {return None}
+fn extract_urls(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find("http://").into_iter().chain(rest.find("https://")).min() {
+        let cand = &rest[pos..];
+        let end = cand
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '；' | '：' | '，' | '。' | '（' | '）' | '【' | '】' | '《' | '》' | '、'
+                            | '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';' | '|'
+                    )
+            })
+            .unwrap_or(cand.len());
+        let url = &cand[..end];
+        if !url.is_empty() {
+            out.push(url);
+        }
+        rest = &cand[end..];
+    }
+    out
+}
+
+fn valid_local_workbench_url(raw: &str, ws: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if u.as_str() != raw
+        || u.scheme() != "http"
+        || u.host_str() != Some("127.0.0.1")
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.path() != "/workbench"
+    {
+        return false;
+    }
+    let mut has_workspace = false;
+    for (k, v) in u.query_pairs() {
+        let valid_val =
+            (1..=64).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
+        if !valid_val {
+            return false;
+        }
         match k.as_ref() {
-            "workspace" if v==ws && !has_workspace => has_workspace=true,
-            "task"|"task_list_space"|"task_list_rows"|"task_list_focus"|"project"|"view"|"tab"|"case"|"subtask"|"panel" => {},
-            _ => return None,
+            "workspace" if v == ws && !has_workspace => has_workspace = true,
+            "task" | "task_list_space" | "task_list_rows" | "task_list_focus" | "project"
+            | "view" | "tab" | "case" | "subtask" | "panel" => {}
+            _ => return false,
         }
     }
-    if urls.next().is_some() || u.as_str()!=raw || u.scheme()!="http" || u.host_str()!=Some("127.0.0.1")
-       || !u.username().is_empty() || u.password().is_some() || u.path()!="/workbench"
-       || !has_workspace
-       || !u.fragment().is_some_and(|f|!f.is_empty() && f.len()<=64 &&
-           f.bytes().all(|b|b.is_ascii_alphanumeric() || b"_-".contains(&b))) {return None}
-    Some(raw.to_owned())
+    has_workspace
+        && u.fragment().is_some_and(|f| {
+            !f.is_empty()
+                && f.len() <= 64
+                && f.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        })
+}
+
+// Use only the target in the frozen request, never a URL proposed by a model.
+pub(super) fn browser_target(manifest: &Value) -> Option<String> {
+    let basis = &manifest["case_basis"];
+    if !matches!(basis["version_policy"].as_str(), Some("url" | "any" | "deployed"))
+        || basis["execution_dependency"] != "observe_at_runtime"
+        || manifest["activities"][0]["id"] != "case-scope"
+        || manifest["activities"][0]["state"] != "ready"
+        || manifest["target_environment"] != "synthetic-local"
+    {
+        return None;
+    }
+    let ws = basis["workspace_id"].as_str()?;
+    let mut local_targets = extract_urls(basis["objective"].as_str()?)
+        .into_iter()
+        .filter(|raw| valid_local_workbench_url(raw, ws));
+    let target = local_targets.next()?;
+    // Reject only when multiple conflicting local workbench targets appear.
+    if local_targets.any(|other| other != target) {
+        return None;
+    }
+    Some(target.to_owned())
 }
 
 pub(super) fn dispatch_browser(tx:&rusqlite::Transaction<'_>,runner:&str,binding:&str,origin:&str,now:i64)->Result<(),Error>{
@@ -693,4 +746,43 @@ impl Store {
     tx.commit()?;
     Ok(())
  }
+}
+
+#[cfg(test)]
+mod browser_target_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extracts_local_workbench_url_with_cjk_punctuation_and_doc_url() {
+        let m = json!({
+            "target_environment": "synthetic-local",
+            "activities": [{"id": "case-scope", "state": "ready"}],
+            "case_basis": {
+                "workspace_id": "system-test-ws",
+                "version_policy": "deployed",
+                "execution_dependency": "observe_at_runtime",
+                "objective": "测试一下 specus 的持续改进 特性；https://alidocs.dingtalk.com/i/nodes/DnRL6jAJM7YnGvNZiOlX4kK9WyMoPYe1?utm_scene=person_space ；测试地址：http://127.0.0.1:8791/workbench?workspace=system-test-ws#evolution"
+            }
+        });
+        assert_eq!(
+            browser_target(&m).as_deref(),
+            Some("http://127.0.0.1:8791/workbench?workspace=system-test-ws#evolution")
+        );
+    }
+
+    #[test]
+    fn rejects_multiple_conflicting_local_workbench_urls() {
+        let m = json!({
+            "target_environment": "synthetic-local",
+            "activities": [{"id": "case-scope", "state": "ready"}],
+            "case_basis": {
+                "workspace_id": "system-test-ws",
+                "version_policy": "deployed",
+                "execution_dependency": "observe_at_runtime",
+                "objective": "测试 http://127.0.0.1:8791/workbench?workspace=system-test-ws#tasks 和 http://127.0.0.1:8791/workbench?workspace=system-test-ws#evolution"
+            }
+        });
+        assert_eq!(browser_target(&m), None);
+    }
 }
