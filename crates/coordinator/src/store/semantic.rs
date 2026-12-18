@@ -25,9 +25,19 @@ fn visible(tx:&Transaction<'_>,receipt:i64,now:i64)->Result<bool,Error>{
 fn reference(body:&str)->Option<String>{
  let raw=body.trim();
  let raw=raw.strip_prefix("/test ").unwrap_or(raw).trim();
- let token=raw.strip_prefix("受理单号").or_else(||raw.strip_prefix("受理单")).or_else(||raw.strip_prefix("受理"))
-    .or_else(||raw.strip_prefix("/material case "))?.trim_start_matches([' ','　','#','：',':']);
- Some(token.split([' ',',','，','；',';','。','　']).next()?.to_ascii_lowercase())
+ for prefix in ["受理单号","受理单","受理","单号","/material case "] {
+    if let Some(rest)=raw.strip_prefix(prefix) {
+        let token=rest.trim_start_matches([' ','　','#','：',':']);
+        if let Some(id)=token.split([' ',',','，','；',';','。','　']).next().filter(|s|!s.is_empty()) {
+            return Some(id.to_ascii_lowercase());
+        }
+    }
+ }
+ let ids=link_ids(raw);
+ if ids.len()==1 {
+    return Some(ids[0].clone());
+ }
+ None
 }
 // The choice stores a receipt only. Never copy a document into session memory.
 fn material(tx:&Transaction<'_>,o:&Origin,now:i64)->Result<Option<(i64,String)>,Error>{
@@ -81,6 +91,11 @@ pub(crate) fn context(tx:&Transaction<'_>,key:&str,now:i64)->Result<Value,Error>
  let o=Origin::load(tx,key)?;
  let channel=o.channel(key,now);
  let available=projects(tx,&o.user,&o.space)?;
+ let rules=store::intake_profiles::active(tx,now)?;
+ let mut cred_ready=serde_json::Map::new();
+ for p in &available {
+    cred_ready.insert(p.id.clone(),json!(store::intake_profiles::project_has_credentials(tx,&o.space,&p.id)?));
+ }
  let mut items=Vec::new();
  for c in cases(tx,&channel,None)? {
     let (title,original,asked):(String,i64,bool)=tx.query_row("SELECT c.title,a.receipt_id,
@@ -106,10 +121,14 @@ pub(crate) fn context(tx:&Transaction<'_>,key:&str,now:i64)->Result<Value,Error>
     }else{asked};
     let waiting=if !question_sent{"inactive"}else if selected.is_some(){"facts"}else if question_sent {"project"}else{"inactive"};
     let policy:Option<String>=tx.query_row("SELECT policy FROM master_version_intent WHERE case_id=?",[c.id],|r|r.get(0)).optional()?;
+    let mut basis=store::intake_profiles::load_basis(tx,c.id,&rules.rules_version)?;
+    if basis.project_id.is_none() {basis.project_id=selected.cloned();}
+    let vault_ready=basis.project_id.as_deref().and_then(|pid|cred_ready.get(pid).and_then(Value::as_bool)).unwrap_or(false);
+    let readiness=store::intake_profiles::evaluate_readiness(&rules,&basis,vault_ready);
     items.push(json!({"version_policy":policy,"uuid":uid,"material_count":material_count,"target":title.chars().take(180).collect::<String>(),"version":c.version,
         "waiting":waiting,"question":q.as_ref().map(|q|q.version),"project":selected,
         "build":q.as_ref().and_then(|q|q.build.as_ref()),"scope":q.as_ref().and_then(|q|q.scope.as_ref()).map(|s|s.chars().take(180).collect::<String>()),
-        "options":q.as_ref().map(|q|&q.options)}));
+        "options":q.as_ref().map(|q|&q.options),"basis":basis.to_summary_json(),"readiness":readiness}));
  }
  let pending:Option<(i64,String,String)>=tx.query_row("SELECT receipt_id,candidates,project FROM master_dialog_choices WHERE thread_key=? AND closed=0",
     [o.thread()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
@@ -155,7 +174,7 @@ pub(crate) fn context(tx:&Transaction<'_>,key:&str,now:i64)->Result<Value,Error>
  let supplement=material(tx,&o,now)?;
  let attachment=supplement.is_some();
  let source=supplement.map(|(rid,body)|json!([rid,store::digest(body.as_bytes())]));
- Ok(json!({"role_guidance":store::role_skills::guidance(tx,&o.space,"master"),"material_source":source,"attachment_candidate":attachment,"cases":items,"assigned":assigned,"coverage":{"visible":covered,"recent":recent.len(),"assigned":assigned.len()},"recent":recent,"projects":available,"pending":choice,"explicit":reference(&o.body),
+ Ok(json!({"role_guidance":store::role_skills::guidance(tx,&o.space,"master"),"intake_profiles":rules.prompt_summary(),"project_credentials_ready":cred_ready,"material_source":source,"attachment_candidate":attachment,"cases":items,"assigned":assigned,"coverage":{"visible":covered,"recent":recent.len(),"assigned":assigned.len()},"recent":recent,"projects":available,"pending":choice,"explicit":reference(&o.body),
  "command":if o.body.trim_start().starts_with("/material "){"material"}else{""}}))
 }
 fn stamp(v:&Value)->Value{json!([v["uuid"],v["version"],v["question"]])}
@@ -168,6 +187,16 @@ pub(crate) fn feedback(tx:&Transaction<'_>,key:&str,body:&str,prompt:bool)->Resu
  Ok(())
 }
 fn field<'a>(d:&'a Value,k:&str)->&'a str{d[k].as_str().unwrap_or("").trim()}
+fn delta_field<'a>(d:&'a Value,k:&str)->&'a str{
+    d.get("delta").and_then(|v|v.get(k)).and_then(Value::as_str).map(str::trim).filter(|s|!s.is_empty())
+        .or_else(||d.get(k).and_then(Value::as_str).map(str::trim).filter(|s|!s.is_empty()))
+        .unwrap_or("")
+}
+fn workspace_project_names(tx:&Transaction<'_>,space:&str)->Result<Vec<String>,Error>{
+    let mut q=tx.prepare("SELECT coalesce(display_name,id) FROM workspace_projects WHERE workspace_id=? AND status='active'")?;
+    let rows=q.query_map([space],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
 fn resolve(tx:&Transaction<'_>,o:&Origin,key:&str,now:i64,ctx:&Value,d:&Value)->Result<(Option<i64>,Outcome),Error>{
  let say=|s:&str|Ok((None,Outcome::Reply(s.to_owned())));
  let action=field(d,"action");
@@ -232,54 +261,104 @@ fn resolve(tx:&Transaction<'_>,o:&Origin,key:&str,now:i64,ctx:&Value,d:&Value)->
     return say("未采用上次候选。原办件保持不变，请直接说明要调整的内容。")
  }
  if action=="help"{return say("可直接说明需要测试的页面和目标，或回复受理单号继续补充。")}
- if ctx["explicit"].is_string() && !pending.is_null() && pending["targets"].as_array().is_some_and(|ts|ts.iter().any(|s|s[0]==ctx["explicit"])) && field(d,"project").is_empty() && field(d,"mode").is_empty(){
-    // An explicit target can resolve the previously proposed project without retyping it.
- }else if action=="clarify" || !matches!(action,"continue"|"confirm"){
-    return say(match field(d,"missing") {"version"=>"尚未确认被测版本。可以指定版本、说明不限版本或沿用当前部署版。","project"=>"项目未确认。请回复项目名称、关键词或项目 ID。","scope"=>"请说明要验证的功能或预期结果。",_=>"本次未修改办件。请说明测试目标，或引用原受理单号继续。"})
- }
  let text=&o.body;
  let available=projects(tx,&o.user,&o.space)?;
- let supplied=field(d,"project");
- if !supplied.is_empty() && !text.contains(supplied) && action!="confirm"{
-    return say("未能核实原文中的项目，请直接提供项目名称或 ID。")
- }
- let mut project=if !supplied.is_empty() && text.contains(supplied) && valid_text(supplied,128){Some(supplied.to_owned())}else{None};
+ let rules=store::intake_profiles::active(tx,now)?;
+ let all_ws_names=workspace_project_names(tx,&o.space)?;
+ let auth_name_refs:Vec<&str>=available.iter().map(|p|p.name.as_str()).collect();
+ let all_ws_refs:Vec<&str>=all_ws_names.iter().map(String::as_str).collect();
+ let supplied=delta_field(d,"project");
+ let resolved_supplied=if !supplied.is_empty() && valid_text(supplied,128){select(&available,supplied,5)}else{(None,Vec::new())};
+ let mut project=if let Some(ref p)=resolved_supplied.0 {
+    Some(p.id.clone())
+ } else if !supplied.is_empty() && text.contains(supplied) && valid_text(supplied,128) {
+    Some(supplied.to_owned())
+ } else { None };
  let mut candidates=Vec::new();
  let requested=field(d,"case");
  let explicit=ctx["explicit"].as_str();
  let choose=!pending.is_null() && (action=="confirm" || ((explicit.is_some() || !requested.is_empty()) && project.is_none() && field(d,"evidence").is_empty()));
  if choose {project=Some(field(pending,"project").to_owned());}
  if action=="confirm" && !choose && project.is_some(){project=None;}
- // An exact project-only answer carries no version or scope evidence.
- let project_only=project.as_deref().is_some_and(|p|p==text.trim() && available.iter().any(|x|x.id==p || x.name==p));
- let version=if project_only{"keep"}else{field(d,"mode")};
- if !supplied.is_empty() && project.is_none() && !choose && action!="confirm"{return say("请核对项目名称或 ID，本次未更改办件。")}
+ // Treat explicit project-only replies cleanly without discarding other context when combined.
+ let project_only=resolved_supplied.0.as_ref().is_some_and(|p|normalize(text)==normalize(&p.name) || normalize(text)==p.id)
+    && delta_field(d,"profile").is_empty()
+    && delta_field(d,"scope").is_empty()
+    && delta_field(d,"test_scope").is_empty()
+    && delta_field(d,"authoritative_basis").is_empty()
+    && delta_field(d,"investigation_clues").is_empty()
+    && matches!(delta_field(d,"mode"),""|"keep")
+    && matches!(delta_field(d,"version_policy"),""|"keep");
+ let raw_mode={
+    let vp=delta_field(d,"version_policy");
+    if !vp.is_empty(){vp}else{delta_field(d,"mode")}
+ };
+ let version=if project_only{"keep"}else{raw_mode};
+
+ let is_clarify_or_other=action=="clarify" || !matches!(action,"continue"|"confirm");
+ let pending_explicit_resolve=ctx["explicit"].is_string() && !pending.is_null()
+    && pending["targets"].as_array().is_some_and(|ts|ts.iter().any(|s|s[0]==ctx["explicit"]))
+    && supplied.is_empty() && raw_mode.is_empty();
+
  for c in ctx["cases"].as_array().unwrap(){
     let uid=field(c,"uuid");
     if let Some(token)=explicit{
         if token!=uid && !(token.parse::<i64>().is_ok_and(|n|public_id(tx,"case",n).ok().as_deref()==Some(uid))){continue}
     }else if choose {
         if !pending["targets"].as_array().unwrap().iter().any(|v|v[0]==uid){continue}
-    }else if c["waiting"]=="inactive" || (project.is_some() && c["waiting"]!="project" && !text.contains(uid) && !text.contains("改")){continue}
+    }else if c["waiting"]=="inactive" {continue}
     candidates.push(c);
  }
- if project.is_none() && explicit.is_none() && !choose && candidates.len()>1 && version!="keep" && !version.is_empty(){
-    let waiting:Vec<_>=candidates.iter().copied().filter(|c|c["waiting"]=="facts" && c["build"].is_null()).collect();
-    if !waiting.is_empty(){candidates=waiting;}
+ if explicit.is_none() && !choose && candidates.len()>1 {
+    if project.is_some() {
+        let awaiting_project:Vec<_>=candidates.iter().copied().filter(|c|c["waiting"]=="project").collect();
+        if !awaiting_project.is_empty() {candidates=awaiting_project;}
+    } else if version!="keep" && !version.is_empty() {
+        let waiting:Vec<_>=candidates.iter().copied().filter(|c|c["waiting"]=="facts" && c["build"].is_null()).collect();
+        if !waiting.is_empty(){candidates=waiting;}
+    }
  }
  if action=="confirm" && !choose && explicit.is_none(){
-    candidates.retain(|c|c["options"].as_array().is_some_and(|items|items.len()==1));
+    let narrow:Vec<_>=candidates.iter().copied().filter(|c|c["options"].as_array().is_some_and(|items|items.len()==1)).collect();
+    if !narrow.is_empty(){candidates=narrow;}
  }
- if candidates.is_empty(){return say("没有匹配的待答办件，本次未写入。请核对原单聊中的受理单号。")}
  if candidates.len()>1 {
     if choose {
-       let proposed= pending["targets"][0][0].as_str().unwrap_or("");
+       let proposed=pending["targets"][0][0].as_str().unwrap_or("");
        let chosen=if requested.is_empty() || requested==proposed {proposed}
           else if candidates.iter().any(|c|c["uuid"]==requested && (text.contains(requested) || field(c,"target").split_whitespace().any(|w|w.chars().count()>=4 && text.contains(w)))){requested}
           else{return say("尚未确认目标，请回复对应受理单号，项目已保留。")};
        candidates.retain(|c|c["uuid"]==chosen);
-    }else if !requested.is_empty() && text.contains(requested){candidates.retain(|c|c["uuid"]==requested);}
+    }else if !requested.is_empty() && candidates.iter().any(|c|c["uuid"]==requested) {
+       candidates.retain(|c|c["uuid"]==requested);
+    }
  }
+
+ if is_clarify_or_other && !pending_explicit_resolve {
+    if let [c]=candidates.as_slice() {
+        let uid=field(c,"uuid");
+        let id:i64=tx.query_row("SELECT local_id FROM master_public_ids WHERE kind='case' AND public_id=?",[uid],|r|r.get(0))?;
+        let basis=store::intake_profiles::load_basis(tx,id,&rules.rules_version)?;
+        let pname=basis.project_id.as_deref().and_then(|pid|available.iter().find(|p|p.id==pid).map(|p|p.name.as_str()));
+        let vault_ready=basis.project_id.as_deref().map(|pid|store::intake_profiles::project_has_credentials(tx,&o.space,pid)).transpose()?.unwrap_or(false);
+        let readiness=store::intake_profiles::evaluate_readiness(&rules,&basis,vault_ready);
+        if let Some(grounded)=store::intake_profiles::validate_clarify_reply(field(d,"clarify_reply"),&auth_name_refs,&all_ws_refs) {
+            return Ok((Some(id),Outcome::Reply(format!("受理单号：{uid}\n{grounded}"))));
+        }
+        return Ok((Some(id),Outcome::Reply(store::intake_profiles::format_state_projection(uid,&basis,pname,&readiness))));
+    }
+    if let Some(grounded)=store::intake_profiles::validate_clarify_reply(field(d,"clarify_reply"),&auth_name_refs,&all_ws_refs) {
+        return say(&grounded);
+    }
+    return say(match field(d,"missing") {
+        "version"=>"尚未确认被测版本。可以指定版本、说明不限版本或沿用当前部署版。",
+        "project"=>"项目未确认。请回复项目名称、关键词或项目 ID。",
+        "scope"=>"请说明要验证的功能或预期结果。",
+        _=>"请说明测试目标与测试类型（例如快速探索、专项功能验证或系统回归），或引用原受理单号继续。",
+    });
+ }
+
+ if candidates.is_empty(){return say("当前会话没有待继续办理的受理单，本次未写入。请直接发起新测试请求或核对受理单号。")}
  if candidates.len()>1 {
     if let Some(ref name)=project && let Some(p)=select(&available,name,5).0{
         let targets:Vec<_>=candidates.iter().map(|v|stamp(v)).collect();
@@ -293,39 +372,153 @@ fn resolve(tx:&Transaction<'_>,o:&Origin,key:&str,now:i64,ctx:&Value,d:&Value)->
  let Some(c)=candidates.first() else{return say("未能定位办件，请核对受理单号。")};
  let uid=field(c,"uuid");
  let id:i64=tx.query_row("SELECT local_id FROM master_public_ids WHERE kind='case' AND public_id=?",[uid],|r|r.get(0))?;
- let quote=field(d,"evidence");
- if matches!(version,"deployed"|"any"|"unknown") && quote.chars().count()<2{
-    return say("版本依据不足，本次未修改，请说明是否指定版本。")
+ let case_version=c["version"].as_i64().unwrap_or(1);
+
+ // Load and merge full structured CaseBasis (Delta-Patch semantics).
+ let mut basis=store::intake_profiles::load_basis(tx,id,&rules.rules_version)?;
+ basis.rules_version=rules.rules_version.clone();
+ let prev_project=basis.project_id.clone();
+
+ // Project update: authorized match wins; echoing existing project is a safe no-op; fuzzy miss preserves candidates.
+ let mut fuzzy_options=Vec::new();
+ if let Some(ref p_token)=project {
+    let (chosen_p,opts)=select(&available,p_token,5);
+    if let Some(p)=chosen_p {
+        basis.project_id=Some(p.id.clone());
+    } else if !opts.is_empty() {
+        fuzzy_options=opts;
+    } else if prev_project.is_none() && text.contains(p_token) {
+        return Ok((Some(id),Outcome::Reply(format!("受理单号：{uid}\n未在已授权项目中找到「{p_token}」，请确认项目名称或项目 ID。"))));
+    }
+ } else if action=="confirm" && !choose {
+    if let Some(active)=question(tx,&Case{id,version:case_version},now)? && active.options.len()==1 {
+        let only=&active.options[0];
+        if available.iter().any(|a|a.id==only.id) {
+            basis.project_id=Some(only.id.clone());
+        }
+    }
  }
- let build=if !quote.is_empty() && text.contains(quote){match version{
-    
-    "specific" if !field(d,"build").is_empty() && quote.contains(field(d,"build"))=>factual(field(d,"build"),256),_=>None
- }}else{None};
- let scope=if project_only{""}else{field(d,"scope")};
- let scope=if !scope.is_empty() && text.contains(scope){factual(scope,2048)}else{None};
- let scope=if let Some(ref extra)=scope && exploration(field(c,"target")) && !extra.contains("://"){
-    let original:String=tx.query_row("SELECT title FROM master_cases WHERE id=?",[id],|r|r.get(0))?;
-    Some(if original.contains(extra){original}else{format!("{original}；{extra}")})
- }else{scope};
- if version=="specific" && build.is_none(){
-    return say("版本依据未能核实，本次未修改。请直接说明被测版本或是否不限版本。")
+
+ // Profile update (explicit from LLM delta or inferred from current message).
+ let supplied_profile=delta_field(d,"profile");
+ if !supplied_profile.is_empty() && rules.profile(supplied_profile).is_some() {
+    basis.profile_id=Some(supplied_profile.to_owned());
+ } else if basis.profile_id.is_none() {
+    if let Some(inferred)=store::intake_profiles::infer_explicit_profile_from_text(text)
+        .filter(|pid|rules.profile(pid).is_some())
+    {
+        basis.profile_id=Some(inferred);
+    }
  }
- let intent=match version {
-    "specific"=>Some(version),
-    "any"|"unknown"|"future"|"comparison"|"fix_pending"|"deployed" if quote.chars().count()>=2 && text.contains(quote)=>Some(version),
-    "keep"|""|"url" if c["version_policy"].is_null() && c["build"].is_null() && exploration(field(c,"target")) && project.is_some()=>Some("url"),
-    "keep"|""=>None,
-    _=>return say("未能核对版本依据，请补充本次版本要求。"),
+
+ // Structured basis fields (Delta-Patch, no brittle verbatim substring rejection).
+ let build_raw=delta_field(d,"build");
+ let build=if !build_raw.is_empty() {
+    factual(build_raw,256).filter(|v|!test_kind(v) && !available.iter().any(|p|normalize(v)==normalize(&p.name)||normalize(v)==p.id))
+ } else { None };
+ let scope_raw={
+    let ts=delta_field(d,"test_scope");
+    if !ts.is_empty(){ts}else{delta_field(d,"scope")}
  };
- if let Some(policy)=intent{
+ let scope=if project_only || scope_raw.is_empty() {None} else {factual(scope_raw,2048)};
+ if let Some(s)=scope {
+    basis.test_scope=Some(s);
+ }
+ if let Some(v)=factual(delta_field(d,"target_object"),1024) { basis.target_object=Some(v); }
+ if let Some(v)=factual(delta_field(d,"test_level_type"),128) { basis.test_level_type=Some(v); }
+ else if basis.test_level_type.is_none() && let Some(pid)=basis.profile_id.as_deref() {
+    if pid=="system_regression" && (text.contains("系统测试") || text.contains("回归") || text.contains("验收")) {
+        basis.test_level_type=Some(if text.contains("系统测试"){"系统测试"}else if text.contains("验收"){"发布验收"}else{"迭代回归"}.to_owned());
+    }
+ }
+ if let Some(v)=factual(delta_field(d,"authoritative_basis"),2048) { basis.authoritative_basis=Some(v); }
+ if let Some(v)=factual(delta_field(d,"investigation_clues"),2048) { basis.investigation_clues=Some(v); }
+ if let Some(v)=factual(delta_field(d,"credentials_env"),1024) { basis.credentials_env=Some(v); }
+ if let Some(v)=factual(delta_field(d,"acceptance_criteria"),1024) { basis.acceptance_criteria=Some(v); }
+
+ // Version policy & build update.
+ let intent=match version {
+    "specific" => {
+        if let Some(ref b)=build {
+            basis.target_build=Some(b.clone());
+            basis.version_policy=Some("specific".to_owned());
+            Some("specific")
+        } else {
+            return Ok((Some(id),Outcome::Reply(format!("受理单号：{uid}\n尚未识别到具体的被测版本号，请直接说明版本号或告知是否不限版本。"))));
+        }
+    }
+    "any"|"unknown"|"future"|"comparison"|"fix_pending"|"deployed"|"url" => {
+        basis.version_policy=Some(version.to_owned());
+        if version!="specific" { basis.target_build=None; }
+        Some(version)
+    }
+    "keep"|"" => {
+        if let Some(ref b)=build {
+            basis.target_build=Some(b.clone());
+            basis.version_policy=Some("specific".to_owned());
+            Some("specific")
+        } else { None }
+    }
+    _ => None,
+ };
+ if let Some(policy)=intent {
     tx.execute("INSERT INTO master_version_intent VALUES(?,?,?,?) ON CONFLICT(case_id) DO UPDATE SET policy=excluded.policy,receipt_id=excluded.receipt_id,updated_at=excluded.updated_at",params![id,policy,o.receipt,now])?;
  }
- let act=if intent==Some("unknown"){Some("unknown")}else if action=="confirm" && !choose && c["options"].as_array().is_some_and(|a|a.len()==1){Some("confirm")}else{None};
- if project.is_none() && scope.is_none() && build.is_none() && act.is_none() && intent.is_none(){return say("未更改办件。请确认项目名称或要补充的测试内容。")}
- let input=Input{case:Some(id),version:c["version"].as_i64(),project,build,scope,action:act,..Default::default()};
- let out=apply_input(tx,o.channel(key,now),input,false,&store::agent_config::active(tx)?,available)?;
+
+ store::intake_profiles::save_basis(tx,&basis,Some(o.receipt),now)?;
+ let vault_ready=basis.project_id.as_deref().map(|pid|store::intake_profiles::project_has_credentials(tx,&o.space,pid)).transpose()?.unwrap_or(false);
+ let readiness=store::intake_profiles::evaluate_readiness(&rules,&basis,vault_ready);
  tx.execute("UPDATE master_dialog_choices SET closed=1 WHERE thread_key=?",[thread])?;
- Ok((Some(id),out))
+
+ // Hard-floor check via declarative rule engine: ready_to_submit => atomic task creation.
+ if readiness.ready_to_submit && fuzzy_options.is_empty() {
+    let chosen_pid=basis.project_id.as_deref().ok_or(Error::BadRequest("missing project"))?;
+    let eff_policy=readiness.effective_version_policy.as_deref().unwrap_or("any");
+    if basis.target_build.is_none() {
+        tx.execute("INSERT INTO master_version_intent VALUES(?,?,?,?) ON CONFLICT(case_id) DO UPDATE SET policy=excluded.policy,receipt_id=excluded.receipt_id,updated_at=excluded.updated_at",params![id,eff_policy,o.receipt,now])?;
+    }
+    let eff_build=basis.target_build.as_deref().unwrap_or("");
+    let eff_scope=readiness.effective_scope.as_deref()
+        .or(basis.target_object.as_deref())
+        .unwrap_or("按原委托目标执行");
+    let current_q=question(tx,&Case{id,version:case_version},now)?;
+    let task=master_cases::complete_channel_case(tx,channel.principal,channel.workspace,channel.origin,
+        master_cases::ChannelCaseProject{id,version:case_version,project:chosen_pid,build:eff_build,scope:eff_scope},
+        channel.operation,channel.receipt,channel.now)?;
+    if let Some(ref active)=current_q {
+        let _=tx.execute("UPDATE master_case_project_questions SET consumed_receipt_id=?3
+            WHERE case_id=?1 AND version=?2 AND consumed_receipt_id IS NULL AND case_version=?4",
+            params![id,active.version,channel.receipt,active.case_version])?;
+    }
+    record_round(tx,&channel,&Case{id,version:case_version},current_q.as_ref().map(|q|q.version),"completed",0,true)?;
+    return Ok((Some(id),Outcome::Numbered(task)));
+ }
+
+ // Not ready yet (ambiguous intent or missing hard-floor required fields): persist question snapshot and respond cleanly.
+ let seq:i64=tx.query_row("SELECT coalesce(max(version),0)+1 FROM master_case_project_questions WHERE case_id=?1",[id],|r|r.get(0))?;
+ tx.execute("INSERT INTO master_case_project_questions VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL)",
+    params![id,seq,case_version,serde_json::to_string(&fuzzy_options)?,basis.project_id.as_deref(),
+        basis.target_build.as_deref(),basis.test_scope.as_deref(),channel.receipt,0_i64])?;
+ record_round(tx,&channel,&Case{id,version:case_version},Some(seq),"asking",readiness.missing_required.len() as i64,true)?;
+
+ if let [only]=fuzzy_options.as_slice() {
+    return Ok((Some(id),Outcome::Reply(format!("受理单号：{uid}\n您是指项目「{}」（{}）吗？回复“是”确认，或直接回复正确项目名称。",only.name,only.id))));
+ }
+ if !fuzzy_options.is_empty() {
+    let list=fuzzy_options.iter().map(|p|format!("{}（{}）",p.name,p.id)).collect::<Vec<_>>().join("、");
+    return Ok((Some(id),Outcome::Reply(format!("受理单号：{uid}\n匹配到多个可能项目，请回复具体项目标识：{list}。"))));
+ }
+
+ let pname=basis.project_id.as_deref().and_then(|pid|available.iter().find(|p|p.id==pid).map(|p|p.name.as_str()));
+ if let Some(grounded)=store::intake_profiles::validate_clarify_reply(field(d,"clarify_reply"),&auth_name_refs,&all_ws_refs) {
+    let prefix=if let Some(name)=pname {
+        if !grounded.contains(name) && prev_project!=basis.project_id {
+            format!("已选项目「{name}」。")
+        } else { String::new() }
+    } else { String::new() };
+    return Ok((Some(id),Outcome::Reply(format!("受理单号：{uid}\n{prefix}{grounded}"))));
+ }
+ Ok((Some(id),Outcome::Reply(store::intake_profiles::format_state_projection(uid,&basis,pname,&readiness))))
 }
 pub(crate) fn finish(tx:&Transaction<'_>,key:&str,generation:i64,now:i64,ctx:&Value,d:&Value,skill:Option<&Value>,read:Option<&Value>)->Result<(),Error>{
  let o=Origin::load(tx,key)?;
@@ -333,12 +526,16 @@ pub(crate) fn finish(tx:&Transaction<'_>,key:&str,generation:i64,now:i64,ctx:&Va
  tx.execute_batch("SAVEPOINT semantic_apply")?;
  let mut live=context(tx,key,now)?;
  live["role_guidance"]=ctx["role_guidance"].clone();
+ live["intake_profiles"]=ctx["intake_profiles"].clone();
  let (case,outcome)=if live!=*ctx {conflict()}else{match resolve(tx,&o,key,now,ctx,d){
     Ok(v)=>v,Err(Error::Forbidden(_)|Error::Conflict(_)|Error::BadRequest(_)|Error::NotFound)=>{tx.execute_batch("ROLLBACK TO semantic_apply")?;conflict()},Err(e)=>return Err(e)
  }};
  tx.execute_batch("RELEASE semantic_apply")?;
  let action=match field(d,"action"){"progress"=>"progress","attach"=>"attach","related"=>"related","multi"=>"multi","project_operation"=>"project_operation","continue"=>"continue","confirm"=>"confirm","deny"=>"deny","help"=>"help",_=>"clarify"};
- let proposed=match field(d,"mode"){"any"=>"any","unknown"=>"unknown","deployed"=>"deployed","specific"=>"specific","future"=>"future","fix_pending"=>"fix_pending","comparison"=>"comparison",_=>"keep"};
+ let proposed=match delta_field(d,"version_policy") {
+    "" => match field(d,"mode"){"any"=>"any","unknown"=>"unknown","deployed"=>"deployed","specific"=>"specific","future"=>"future","fix_pending"=>"fix_pending","comparison"=>"comparison",_=>"keep"},
+    v => match v{"any"=>"any","unknown"=>"unknown","deployed"=>"deployed","specific"=>"specific","future"=>"future","fix_pending"=>"fix_pending","comparison"=>"comparison",_=>"keep"},
+ };
  let effective:Option<String>=tx.query_row("SELECT policy FROM master_version_intent WHERE receipt_id=?",[o.receipt],|r|r.get(0)).optional()?;
  let mode=effective.as_deref().unwrap_or(if case.is_some(){"keep"}else{proposed});
  tx.execute("INSERT INTO master_dialog_events VALUES(?,?,?,?,?,?,?)",params![o.receipt,o.thread(),case,action,mode,generation,now])?;
@@ -367,8 +564,17 @@ pub(crate) fn finish(tx:&Transaction<'_>,key:&str,generation:i64,now:i64,ctx:&Va
  if case.is_some() && changed{
     tx.execute("UPDATE conversation_messages SET business_state='accepted',task_id=?2 WHERE id IN (SELECT message_id FROM master_conversation_inbound WHERE intake_key=?1)",params![key,task])?;
  }
+ let (obs_profile,obs_rules,obs_missing,obs_soft)=if let Some(cid)=case {
+    let rules=store::intake_profiles::active(tx,now)?;
+    let b=store::intake_profiles::load_basis(tx,cid,&rules.rules_version)?;
+    let vr=b.project_id.as_deref().map(|pid|store::intake_profiles::project_has_credentials(tx,&o.space,pid)).transpose()?.unwrap_or(false);
+    let r=store::intake_profiles::evaluate_readiness(&rules,&b,vr);
+    (r.profile_id,r.rules_version,serde_json::to_string(&r.missing_required)?,serde_json::to_string(&r.soft_collect_hints)?)
+ } else {
+    (None,ctx["intake_profiles"]["rules_version"].as_str().unwrap_or("intake-profiles-v1").to_owned(),"[]".to_owned(),"[]".to_owned())
+ };
  tx.execute("INSERT INTO agent_observation_events(event_key,workspace_id,intake_key,case_id,task_id,generation,agent_id,stage,kind,event_type,input_json,output_json,context_json,reason,config_version,created_at)
- SELECT ?1,?2,?3,?4,?5,?6,'master','S1','decision','semantic_decision',json_object('receipt_id',?7,'material_receipt',?13,'schema_version',1,'operation_key',?1),json_object('action',?8,'mode',?9,'read_state',(SELECT state FROM agent_material_reads WHERE receipt_id=?13),'content_version',(SELECT version FROM agent_material_reads WHERE receipt_id=?13),'numbered',?5 IS NOT NULL AND ?8!='attach','attachment',EXISTS(SELECT 1 FROM master_link_reviews WHERE receipt_id=?13)),json_object('trace_contract','B2.v1','proposal_action',?8,'effect_case',?4 IS NOT NULL,'effect_task',?5 IS NOT NULL,'source_is_prior',?13!=?7,'question_saved',EXISTS(SELECT 1 FROM master_material_choices WHERE receipt_id=?13),'answer_consumed',EXISTS(SELECT 1 FROM master_material_choices WHERE receipt_id=?13 AND answered_by=?7 AND closed=1),'memory',json(?12),'open_count',?10,'tool_call',(SELECT json_extract(tool_receipt,'$[5]') FROM agent_material_reads WHERE receipt_id=?13),'observed_at',(SELECT observed_at FROM agent_material_reads WHERE receipt_id=?13),'model_turn', (SELECT turn_id FROM master_dialog_runs WHERE intake_key=?3 AND generation=?6)),'原会话与办件事实已复核',version,?11 FROM agent_observation_active",params![format!("semantic:{}",o.receipt),o.space,key,case,task,generation,o.receipt,action,mode,ctx["cases"].as_array().unwrap().len(),now,ctx["coverage"].to_string(),source])?;
+ SELECT ?1,?2,?3,?4,?5,?6,'master','S1','decision','semantic_decision',json_object('receipt_id',?7,'material_receipt',?13,'schema_version',1,'operation_key',?1),json_object('action',?8,'mode',?9,'profile_id',?14,'rules_version',?15,'missing_required',json(?16),'soft_collect_hints',json(?17),'read_state',(SELECT state FROM agent_material_reads WHERE receipt_id=?13),'content_version',(SELECT version FROM agent_material_reads WHERE receipt_id=?13),'numbered',?5 IS NOT NULL AND ?8!='attach','attachment',EXISTS(SELECT 1 FROM master_link_reviews WHERE receipt_id=?13)),json_object('trace_contract','B2.v1','proposal_action',?8,'effect_case',?4 IS NOT NULL,'effect_task',?5 IS NOT NULL,'source_is_prior',?13!=?7,'question_saved',EXISTS(SELECT 1 FROM master_material_choices WHERE receipt_id=?13),'answer_consumed',EXISTS(SELECT 1 FROM master_material_choices WHERE receipt_id=?13 AND answered_by=?7 AND closed=1),'memory',json(?12),'open_count',?10,'tool_call',(SELECT json_extract(tool_receipt,'$[5]') FROM agent_material_reads WHERE receipt_id=?13),'observed_at',(SELECT observed_at FROM agent_material_reads WHERE receipt_id=?13),'model_turn', (SELECT turn_id FROM master_dialog_runs WHERE intake_key=?3 AND generation=?6)),'原会话与办件事实已复核',version,?11 FROM agent_observation_active",params![format!("semantic:{}",o.receipt),o.space,key,case,task,generation,o.receipt,action,mode,ctx["cases"].as_array().unwrap().len(),now,ctx["coverage"].to_string(),source,obs_profile,obs_rules,obs_missing,obs_soft])?;
  tx.execute("UPDATE master_turns SET state='accepted',reason='semantic_decision' WHERE intake_key=? AND generation=?",params![key,generation])?;
  tx.execute("UPDATE master_intakes SET state='completed',updated_at=? WHERE intake_key=?",params![now,key])?;
  Ok(())
@@ -486,4 +692,25 @@ fn record_read(tx:&Transaction<'_>,source:i64,key:&str,id:i64,now:i64,d:&Value,s
     tx.execute("INSERT INTO agent_material_reads(receipt_id,state,version,story,tool_receipt,observed_at) VALUES(?,?,?,?,?,?)",
         params![source,state,verified.as_ref().map(|x|&x.0),verified.as_ref().map(|x|&x.1),verified.as_ref().map(|x|&x.2),now])?;
     Ok(reply)
+}
+
+#[cfg(test)]
+mod semantic_reference_tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_diverse_case_references() {
+        assert_eq!(
+            reference("单号：8aa4ab03-911a-427a-a9dc-4a14b0a5da42 ； 创建测试任务开始测试").as_deref(),
+            Some("8aa4ab03-911a-427a-a9dc-4a14b0a5da42")
+        );
+        assert_eq!(
+            reference("请继续办理 8AA4AB03-911A-427A-A9DC-4A14B0A5DA42 探索测试").as_deref(),
+            Some("8aa4ab03-911a-427a-a9dc-4a14b0a5da42")
+        );
+        assert_eq!(
+            reference("受理单号：8aa4ab03-911a-427a-a9dc-4a14b0a5da42").as_deref(),
+            Some("8aa4ab03-911a-427a-a9dc-4a14b0a5da42")
+        );
+    }
 }

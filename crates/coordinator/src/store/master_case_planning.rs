@@ -16,7 +16,9 @@ pub(crate) struct Handoff {
 
 struct Basis {
     id:i64,key:String,ordinal:i64,version:i64,material:i64,task:i64,scope:i64,
-    policy:Option<String>,workspace:String,project:String,actor:String,title:String,build:String,range:String,
+    policy:Option<String>,intake_profile:Option<String>,rules_version:Option<String>,
+    basis_detail:Option<Value>,
+    workspace:String,project:String,actor:String,title:String,build:String,range:String,
 }
 
 impl Basis {
@@ -37,7 +39,8 @@ impl Basis {
               AND u.version=(SELECT max(version) FROM master_case_material_updates WHERE case_id=c.id)",
             params![case_id,task_id],|r|Ok(Self{id:case_id,key:r.get(0)?,ordinal:r.get(1)?,version:r.get(2)?,
                 material:r.get(3)?,task:r.get(4)?,scope:0,workspace:r.get(5)?,actor:r.get(6)?,
-                policy:None,title:r.get(7)?,build:r.get(8)?,range:r.get(9)?,project:String::new()}),
+                policy:None,intake_profile:None,rules_version:None,basis_detail:None,
+                title:r.get(7)?,build:r.get(8)?,range:r.get(9)?,project:String::new()}),
         ).optional()?.ok_or(Error::NotFound)?;
         let scope=task_scope(db,task_id)?.ok_or(STALE)?;
         if scope.workspace_id!=basis.workspace {return Err(STALE);}
@@ -49,7 +52,15 @@ impl Basis {
           params![task_id,basis.workspace,project],|r|r.get(0))?;
         if !current {return Err(STALE);}
         let policy=if basis.build.is_empty(){db.query_row("SELECT policy FROM master_version_intent WHERE case_id=?",[basis.id],|r|r.get(0)).optional()?}else{None};
-        Ok(Self{policy,project,scope:scope.scope_version,..basis})
+        let persisted_basis:Option<(Option<String>,String)>=db.query_row(
+            "SELECT profile_id,rules_version FROM master_case_basis WHERE case_id=?",[basis.id],
+            |r|Ok((r.get(0)?,r.get(1)?)),
+        ).optional()?;
+        let (intake_profile,rules_version,basis_detail)=if let Some((pid,rv))=persisted_basis {
+            let full=super::intake_profiles::load_basis(db,basis.id,&rv)?;
+            (pid,Some(rv),Some(full.to_summary_json()))
+        } else {(None,None,None)};
+        Ok(Self{policy,intake_profile,rules_version,basis_detail,project,scope:scope.scope_version,..basis})
     }
 
     fn permit(&self,db:&Connection)->Result<(),Error>{
@@ -78,6 +89,15 @@ impl Basis {
             snapshot["version_policy"]=json!(policy);
             snapshot["target_build"]=Value::Null;
             snapshot["execution_dependency"]=json!(match policy.as_str(){"future"=>"build_pending","fix_pending"=>"deployment_pending",_=>"observe_at_runtime"});
+        }
+        if let Some(pid)=&self.intake_profile{
+            snapshot["intake_profile"]=json!(pid);
+        }
+        if let Some(rv)=&self.rules_version{
+            snapshot["rules_version"]=json!(rv);
+        }
+        if let Some(detail)=&self.basis_detail{
+            snapshot["basis_detail"]=detail.clone();
         }
         snapshot
     }
@@ -211,9 +231,20 @@ pub(super) fn browser_target(manifest:&Value)->Option<String>{
     let mut urls=basis["objective"].as_str()?.split_whitespace().filter(|s|s.contains("://"));
     let raw=urls.next()?;
     let u=reqwest::Url::parse(raw).ok()?;
+    let ws=basis["workspace_id"].as_str()?;
+    let mut has_workspace=false;
+    for (k,v) in u.query_pairs() {
+        let valid_val=(1..=64).contains(&v.len()) && v.bytes().all(|b|b.is_ascii_alphanumeric() || b"_-.".contains(&b));
+        if !valid_val {return None}
+        match k.as_ref() {
+            "workspace" if v==ws && !has_workspace => has_workspace=true,
+            "task"|"task_list_space"|"task_list_rows"|"task_list_focus"|"project"|"view"|"tab"|"case"|"subtask"|"panel" => {},
+            _ => return None,
+        }
+    }
     if urls.next().is_some() || u.as_str()!=raw || u.scheme()!="http" || u.host_str()!=Some("127.0.0.1")
        || !u.username().is_empty() || u.password().is_some() || u.path()!="/workbench"
-       || u.query()!=Some(&format!("workspace={}",basis["workspace_id"].as_str()?))
+       || !has_workspace
        || !u.fragment().is_some_and(|f|!f.is_empty() && f.len()<=64 &&
            f.bytes().all(|b|b.is_ascii_alphanumeric() || b"_-".contains(&b))) {return None}
     Some(raw.to_owned())

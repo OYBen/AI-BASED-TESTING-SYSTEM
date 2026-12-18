@@ -1,0 +1,87 @@
+{
+  "rules_version": "intake-profiles-v1",
+  "profiles": [
+    {
+      "id": "exploratory",
+      "display_name": "探索测试 / 快速走查",
+      "description": "面向明确页面、URL 或入口的快速探索测试与体验走查，无需指定构建号或完整 PRD。",
+      "defaults": {
+        "version_policy": "any",
+        "url_version_policy": "deployed",
+        "scope_fallback": "inherit_objective",
+        "deferrable_version_policies": ["any", "deployed", "url"]
+      },
+      "fields": {
+        "project_scope": "required",
+        "target_object": "required",
+        "test_level_type": "soft_collect",
+        "test_scope": "soft_collect",
+        "version_policy": "not_applicable",
+        "authoritative_basis": "not_applicable",
+        "investigation_clues": "not_applicable",
+        "credentials_env": "soft_collect",
+        "acceptance_criteria": "not_applicable"
+      }
+    },
+    {
+      "id": "targeted_verification",
+      "display_name": "专项功能 / 缺陷修复验证",
+      "description": "针对具体功能改动或已修复缺陷的定向验证，需明确目标、版本定位及预期/原失效条件。",
+      "defaults": {
+        "scope_fallback": "inherit_objective",
+        "deferrable_version_policies": ["fix_pending", "future", "deployed", "any"]
+      },
+      "fields": {
+        "project_scope": "required",
+        "target_object": "required",
+        "test_level_type": "soft_collect",
+        "test_scope": "soft_collect",
+        "version_policy": "required",
+        "authoritative_basis": "required",
+        "investigation_clues": "not_applicable",
+        "credentials_env": "deferrable",
+        "acceptance_criteria": "soft_collect"
+      }
+    },
+    {
+      "id": "system_regression",
+      "display_name": "迭代回归 / 系统测试 / 发布验收",
+      "description": "面向完整迭代、系统级回归或版本发布验收，建单前须明确归属、范围、版本策略及需求依据（文档链接或明确规则说明）。",
+      "defaults": {
+        "deferrable_version_policies": ["future"]
+      },
+      "fields": {
+        "project_scope": "required",
+        "target_object": "soft_collect",
+        "test_level_type": "required",
+        "test_scope": "required",
+        "version_policy": "required",
+        "authoritative_basis": "required",
+        "investigation_clues": "not_applicable",
+        "credentials_env": "deferrable",
+        "acceptance_criteria": "soft_collect"
+      }
+    },
+    {
+      "id": "incident_investigation",
+      "display_name": "生产 / 线上异常排查",
+      "description": "针对线上异常或客户报障的取证与定位，须明确异常现象目标及至少一条可核查线索（订单号、工单、时间窗等）。",
+      "defaults": {
+        "version_policy": "deployed",
+        "scope_fallback": "inherit_objective",
+        "deferrable_version_policies": ["deployed", "any"]
+      },
+      "fields": {
+        "project_scope": "required",
+        "target_object": "required",
+        "test_level_type": "soft_collect",
+        "test_scope": "soft_collect",
+        "version_policy": "not_applicable",
+        "authoritative_basis": "deferrable",
+        "investigation_clues": "required",
+        "credentials_env": "deferrable",
+        "acceptance_criteria": "not_applicable"
+      }
+    }
+  ]
+}

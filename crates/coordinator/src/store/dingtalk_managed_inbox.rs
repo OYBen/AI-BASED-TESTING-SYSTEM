@@ -861,12 +861,20 @@ pub(crate) fn case_reply(
             return Err(Error::Forbidden("original intake is no longer authorized"));
         }
         if fixture { format!("已受理 #{id}｜{title}") } else {
+            let rules=crate::store::intake_profiles::active(&tx,now)?;
+            let inferred=crate::store::intake_profiles::infer_explicit_profile_from_text(&title)
+                .and_then(|pid|rules.profile(&pid).map(|p|(pid,p.display_name.clone())));
             let known=if tx.query_row("SELECT EXISTS(SELECT 1 FROM master_turns WHERE intake_key=? AND reason='cases_accepted_skill_unavailable')",[&intake],|r|r.get::<_,bool>(0))?{
-                "文档读取技能当前不可用，尚未读取正文。配置或授权恢复后，请沿此受理单补充原链接，无需重新提测。"
-            }else if crate::store::master_case_project_questions::exploration(&title) {
-                "已记录页面地址和探索目标。"
-            }else{""};
-            format!("受理单号：{uuid}\n{title}\n{known}请回复项目名称、关键词或项目 ID。\n补充材料可发 /material 资料 材料内容。")
+                "文档读取技能当前不可用，尚未读取正文。配置或授权恢复后，请沿此受理单补充原链接，无需重新提测。\n".to_owned()
+            }else if let Some((_,ref name))=inferred {
+                format!("已识别为「{name}」。")
+            }else{String::new()};
+            let ask=if inferred.is_some() {
+                "请回复项目名称、关键词或项目 ID。"
+            } else {
+                "请回复归属项目，并说明本次测试目的（例如：快速探索走查、专项功能/缺陷验证、迭代系统回归或线上异常排查）。"
+            };
+            format!("受理单号：{uuid}\n{title}\n{known}{ask}\n补充材料可发 /material 资料 材料内容。")
         }
     } else {
         let task=task_id.ok_or(Error::NotFound)?;
@@ -878,7 +886,15 @@ pub(crate) fn case_reply(
         permit(&tx,&actor,"task.read",&workspace,Some(project),"task",&task.to_string())?;
         if tx.query_row("SELECT EXISTS(SELECT 1 FROM checklist_shared_tasks WHERE case_id=?1)",[id],|r|r.get::<_,bool>(0))? {
             format!("受理单号：{uuid}\n已关联任务 {task_uuid}，沿原派发继续。")
-        }else{format!("受理单号：{uuid}\n已生成任务 {task_uuid}。{}",crate::store::delegation::summary(&tx,task,None,now)?)}
+        }else{
+            let rules=crate::store::intake_profiles::active(&tx,now)?;
+            let basis=crate::store::intake_profiles::load_basis(&tx,id,&rules.rules_version)?;
+            let vr=crate::store::intake_profiles::project_has_credentials(&tx,&workspace,project)?;
+            let readiness=crate::store::intake_profiles::evaluate_readiness(&rules,&basis,vr);
+            let hint=crate::store::intake_profiles::non_blocking_post_submit_hint(&readiness)
+                .map(|h|format!("\n{h}")).unwrap_or_default();
+            format!("受理单号：{uuid}\n已生成任务 {task_uuid}。{}{hint}",crate::store::delegation::summary(&tx,task,None,now)?)
+        }
     };
     if input.authorize.is_some() { return Ok(json!({"state":"authorized"})); }
     tx.execute("INSERT INTO master_case_delivery_attempts VALUES(?1,'dispatching',?2,NULL)",params![key,now])?;
