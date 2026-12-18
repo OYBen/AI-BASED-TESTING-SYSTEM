@@ -939,7 +939,7 @@ impl<W: Write> Client<W> {
             }
             let message = advisory.ok_or("Codex completed without an advisory answer")?;
             if self.evidence.is_some(){return Ok(message)}
-            if let Ok(v)=serde_json::from_str::<Value>(&message) && (v["summary"]["items"].is_array() || (v["summary"]["choice"].is_string() && v["summary"]["summary"].is_string())) && v["summary"].to_string().len()<=if v["summary"]["verdicts"].is_array(){12000}else{MAX_SUMMARY_BYTES} {
+            if let Ok(v)=serde_json::from_str::<Value>(&message) && (v["summary"]["items"].is_array() || (v["summary"]["choice"].is_string() && (v["summary"]["summary"].is_string() || v["summary"]["reason"].is_string()))) && v["summary"].to_string().len()<=if v["summary"]["verdicts"].is_array(){12000}else{MAX_SUMMARY_BYTES} {
                 return Ok(v["summary"].to_string())
             }
             let parsed: Advisory = serde_json::from_str(&message)
