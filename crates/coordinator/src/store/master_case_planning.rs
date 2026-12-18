@@ -204,7 +204,7 @@ fn dispatch_existing(tx:&rusqlite::Transaction<'_>,basis:&Basis,work_id:i64,prop
 // Use only the target in the frozen request, never a URL proposed by a model.
 pub(super) fn browser_target(manifest:&Value)->Option<String>{
     let basis=&manifest["case_basis"];
-    if !matches!(basis["version_policy"].as_str(),Some("url"|"any"))
+    if !matches!(basis["version_policy"].as_str(),Some("url"|"any"|"deployed"))
         || basis["execution_dependency"]!="observe_at_runtime"
         || manifest["activities"][0]["id"]!="case-scope" || manifest["activities"][0]["state"]!="ready"
         || manifest["target_environment"]!="synthetic-local" {return None}
@@ -220,6 +220,18 @@ pub(super) fn browser_target(manifest:&Value)->Option<String>{
 }
 
 pub(super) fn dispatch_browser(tx:&rusqlite::Transaction<'_>,runner:&str,binding:&str,origin:&str,now:i64)->Result<(),Error>{
+    // Never mutate `tasks` while a publication cutover `release_gate` is draining.
+    let gate_paused: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='release_gate')
+             AND EXISTS(SELECT 1 FROM release_gate WHERE id=1 AND operation IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if gate_paused {
+        return Ok(());
+    }
     let mut stmt=tx.prepare("SELECT w.id,w.task_id,w.manifest,w.digest,r.proposal,r.proposal_digest,r.generation
         FROM team_owners o JOIN master_planning_work w ON w.task_id=o.task_id AND w.state='ready'
         JOIN master_planning_results r ON r.work_id=w.id AND r.manifest_digest=w.digest

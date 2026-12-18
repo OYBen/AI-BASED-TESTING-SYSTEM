@@ -156,13 +156,46 @@ impl Store {
               UNION ALL
               SELECT v.id,'needs_clarification','needs_clarification',v.clarification,'requester'
                 FROM visible v WHERE v.clarification IS NOT NULL AND NOT v.demand_done
+              UNION ALL
+              SELECT v.id,
+                     CASE WHEN ra.state='interrupted' THEN 'assist_interrupted'
+                          WHEN ra.kind='login' THEN 'login_required'
+                          WHEN ra.kind='material' THEN 'assist_material'
+                          ELSE 'assist_decision' END,
+                     CASE WHEN ra.state='interrupted' THEN 'assist_interrupted'
+                          WHEN ra.kind='login' THEN 'login_required'
+                          WHEN ra.kind='material' THEN 'assist_material'
+                          ELSE 'assist_decision' END,
+                     ra.updated_at,
+                     'requester'
+                FROM visible v
+                JOIN runtime_assist_requests ra ON ra.task_id=v.id
+                LEFT JOIN task_effective_projection p ON p.task_id=v.id
+               WHERE ra.state IN ('pending','in_progress','verifying','interrupted')
+                 AND COALESCE(p.effective_status, v.status) NOT IN ('completed','cancelled','closed','failed','suspended')
+              UNION ALL
+              SELECT v.id,
+                     a.rule_code,
+                     a.rule_code,
+                     a.opened_at,
+                     CASE a.rule_code
+                       WHEN 'stalled_draining_exit' THEN 'leader'
+                       WHEN 'stalled_in_progress' THEN 'leader'
+                       ELSE 'requester' END
+                FROM visible v
+                JOIN external_inspector_alerts a ON a.task_id=v.id
+               WHERE a.workspace_id=?2
+                 AND a.state='open'
+                 AND a.rule_code IN ('stalled_draining_exit','stalled_in_progress','leader_slot_starvation','repeated_no_progress')
             ), ranked AS (
               SELECT *,ROW_NUMBER() OVER(PARTITION BY id ORDER BY since DESC,state) AS priority FROM candidates
             )
-            SELECT json_object('id',v.id,'objective',v.objective,'project_name',v.project_name,
+            SELECT json_object('id',v.id,'display_code',COALESCE(ep.task_display_code,'TSK-'||v.id),
+              'objective',v.objective,'project_name',v.project_name,
               'assignee',v.assignee,'responsible',r.responsible,'state',r.state,'reason',r.reason,
               'at',CASE WHEN r.since<=?4 THEN r.since END)
               FROM ranked r JOIN visible v ON v.id=r.id
+              LEFT JOIN task_effective_projection ep ON ep.task_id=v.id
              WHERE r.priority=1 ORDER BY r.since IS NULL,r.since DESC,v.id DESC LIMIT 6"),
             params![actor,workspace,platform,now])?;
         let fixture_todos=super::runtime_fixture::todos(&db,&actor,workspace,now)?;
@@ -225,10 +258,50 @@ impl Store {
                     }));
                 }
             }
-            exceptions.sort_by_key(|record| std::cmp::Reverse(record["at"].as_i64()));
-            exceptions.truncate(6);
         }
-        Ok((exceptions,allowed))
+        // OV-01: Merge open External Inspector alerts (workspace-level or visible task-level) into overview exceptions.
+        let alert_sql = format!(
+            "SELECT json_object(
+                'source','external_inspector',
+                'surface','external_inspector',
+                'key',a.id,
+                'task_id',a.task_id,
+                'task_display_code',p.task_display_code,
+                'rule_code',a.rule_code,
+                'severity',a.severity,
+                'title',a.title,
+                'status',a.rule_code,
+                'kind',a.rule_code,
+                'recommended_action',a.recommended_action,
+                'at',a.updated_at
+             )
+             FROM external_inspector_alerts a
+             LEFT JOIN task_effective_projection p ON p.task_id=a.task_id
+             WHERE a.workspace_id=?2 AND a.state='open'
+               AND ((a.task_id IS NULL AND ?4)
+                 OR (a.task_id IS NOT NULL AND (?3 OR EXISTS(
+                     SELECT 1 FROM tasks t
+                     JOIN task_scopes s ON s.task_id=t.id
+                     JOIN workspaces w ON w.id=s.workspace_id
+                     WHERE t.id=a.task_id AND {VISIBLE_TASK}
+                 ))))
+             ORDER BY CASE a.severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, a.updated_at DESC
+             LIMIT 6"
+        );
+        if let Ok(alert_rows) = documents(&self.db, &alert_sql, params![actor, workspace, platform_superadmin, allowed]) {
+            exceptions.extend(alert_rows);
+        }
+        exceptions.sort_by_key(|record| {
+            let sev = match record["severity"].as_str() {
+                Some("critical") => 0,
+                Some("warning") => 1,
+                _ => 2,
+            };
+            (sev, std::cmp::Reverse(record["at"].as_i64()))
+        });
+        exceptions.truncate(6);
+        let can_view_records = allowed || !exceptions.is_empty();
+        Ok((exceptions, can_view_records))
     }
 
     pub(super) fn workbench_task_lifecycle(
@@ -822,5 +895,47 @@ mod project_description_projection_tests {
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0]["id"], "visible");
         assert_eq!(projects[0]["description"], "Visible description");
+    }
+
+    #[test]
+    fn workbench_summary_includes_runtime_assists_and_external_inspector_alerts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("ov01.sqlite"), tmp.path().join("evidence")).unwrap();
+        store.db.execute_batch("
+            PRAGMA foreign_keys = OFF;
+            INSERT INTO workspaces(id,organization_id) VALUES('space','org1');
+            INSERT INTO workspace_projects(workspace_id,id,display_name) VALUES('space','proj1','项目一');
+            INSERT INTO workspace_principals(id,kind) VALUES('admin1','person');
+            INSERT INTO workspace_permissions(principal_id,workspace_id,project_id,object_kind,object_id,action,granted_at)
+                VALUES('admin1','space','proj1','task','*','task.read',1),
+                      ('admin1','space',NULL,'workspace','space','operations.read',1);
+            INSERT INTO tasks(id,project_id,source,external_id,objective,status,created_at,role_id)
+                VALUES(41,'proj1','master','ext-41','待登录协助任务','received',100,'test-leader'),
+                      (42,'proj1','master','ext-42','静默停滞任务','received',100,'test-leader');
+            INSERT INTO task_scopes(task_id,workspace_id,delivery_project_id,origin_workspace_id,origin_delivery_project_id,scope_version)
+                VALUES(41,'space','proj1','space','proj1',1),(42,'space','proj1','space','proj1',1);
+            INSERT INTO runtime_assist_requests(id,workspace_id,project_id,task_id,activity_id,target_origin,target_url,kind,state,version,created_at,updated_at)
+                VALUES('ra-41','space','proj1',41,'case-scope','http://127.0.0.1:8791','http://127.0.0.1:8791/workbench','login','interrupted',1,100,120);
+            INSERT INTO external_inspector_alerts(id,workspace_id,task_id,rule_code,dedupe_key,severity,state,title,evidence_json,recommended_action,opened_at,updated_at)
+                VALUES('al-42','space',42,'stalled_in_progress','stalled_in_progress:space:42','warning','open','TSK-0042 处于进行中已超过 15 分钟无进展','{}','inspect_or_pause_task',150,900),
+                      ('al-ws','space',NULL,'no_online_runner','no_online_runner:space','critical','open','当前空间无在线执行机','{}','view_execution_nodes',150,950);
+            INSERT INTO workspace_identities(channel,issuer,tenant,subject,principal_id,active)
+                VALUES('workbench','test','t1','sub1','admin1',1);
+            PRAGMA foreign_keys = ON;
+        ").unwrap();
+        let token = "wb-test-admin1-token-0123456789abcdef";
+        let token_hash = digest(token.as_bytes());
+        store.db.execute(
+            "INSERT INTO workspace_access_tokens(token_sha256,channel,issuer,tenant,subject,audience,expires_at,active)
+             VALUES(?1,'workbench','test','t1','sub1','abts-workbench-local',9999999999,1)",
+            [token_hash],
+        ).unwrap();
+        let summary = store.workbench_summary(token, "space", None, 0, 1000).unwrap();
+        let todos = summary["todos"].as_array().unwrap();
+        assert!(todos.iter().any(|t| t["id"] == 41 && t["state"] == "assist_interrupted"));
+        assert!(todos.iter().any(|t| t["id"] == 42 && t["state"] == "stalled_in_progress"));
+        let exceptions = summary["exceptions"].as_array().unwrap();
+        assert!(exceptions.iter().any(|e| e["key"] == "al-ws" && e["source"] == "external_inspector"));
+        assert!(exceptions.iter().any(|e| e["key"] == "al-42" && e["source"] == "external_inspector"));
     }
 }

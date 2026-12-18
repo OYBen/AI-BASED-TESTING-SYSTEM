@@ -2731,9 +2731,15 @@
           const statusBadge=task.effective_status_label
             ?'<span class="badge '+(effTone[task.effective_status]||"bg-secondary-lt")+'">'+esc(task.effective_status_label)+'</span>'+(qualityBadgeMap[task.quality_verdict]||"")
             :status(taskState(task));
+          const progressAct=task.progress_activity;
+          const progressHint=(!task.action_badge?.label && progressAct && ["in_progress","pending_dispatch"].includes(task.effective_status))
+            ? (progressAct.stalled
+                ? '<div class="small text-danger mt-1" title="无活跃执行租约且长时间无新进展">疑似停滞 · 已无进展 '+esc(todoElapsed(progressAct.last_activity_at, Math.floor(Date.now()/1000)))+'（'+esc(progressAct.stage_label||"无进展")+'）</div>'
+                : '<div class="small text-secondary mt-1">'+esc(progressAct.stage_label||"推进中")+(progressAct.last_activity_at?' · 最近进展 '+esc(todoElapsed(progressAct.last_activity_at, Math.floor(Date.now()/1000)))+'前':"")+'</div>')
+            : "";
           const actionBadge=task.action_badge?.label
             ?'<div class="small text-warning mt-1">'+esc(task.action_badge.label)+'</div>'
-            :(leaderStage(task)?'<div class="small text-secondary">'+esc(leaderStage(task))+'</div>':"");
+            :(progressHint||(leaderStage(task)?'<div class="small text-secondary">'+esc(leaderStage(task))+'</div>':""));
           return [
           '<strong class="task-row-title">'+esc(displayTitle)+'</strong>'+
             (task.summary?'<div class="small text-secondary text-truncate" style="max-width:34rem">'+esc(task.summary)+'</div>':"")+
@@ -2856,13 +2862,23 @@
     const day=params.get(summaryDayParam);
     return catalogUrl("workspaces",{todo_focus:origin,...(validSummaryDay(day)?{summary_day:day}:{})});
   }
-  const todoReason = {login_required:"Worker 等待登录测试环境",
+  const todoReason = {login_required:"等待登录测试环境",assist_interrupted:"登录协助已中断，待恢复办理",
+    assist_material:"等待补充测试材料",assist_decision:"等待业务范围或策略裁决",
+    stalled_in_progress:"进行中长时间无进展，疑似停滞",stalled_draining_exit:"退出待确认卡滞，待核销离线节点",
+    leader_slot_starvation:"占槽等待协助且阻塞后续排队任务",repeated_no_progress:"连续无进展收尾，待介入裁决",
     missing_target:"等待确认测试目标或构建",missing_expectation:"等待明确预期",conflicting_basis:"测试依据存在冲突",
     policy_decision:"等待策略裁决",audit_returned:"独立审核要求返工",acceptance_returned:"验收退回，待补充材料",
     awaiting_acceptance:"审核通过，待验收",review_pending:"执行已提交，待独立审核",needs_clarification:"测试需求尚有问题待澄清",
   };
   const todoRole={leader:"测试负责人",auditor:"审核人",acceptor:"验收人",worker:"执行人",requester:"需求发起人"};
-  const todoNext={login_required:"请在执行机上 Worker 打开的独立 Chrome 窗口使用只读测试账号登录。登录后自动继续，请勿发送密码。",
+  const todoNext={login_required:"前往任务详情办理登录协助（提供账号或本机手动登录）以恢复执行",
+    assist_interrupted:"前往任务详情继续办理已中断的登录协助",
+    assist_material:"前往任务详情补充所需材料并继续",
+    assist_decision:"前往任务详情确认范围或裁决意见",
+    stalled_in_progress:"前往任务详情检查卡滞阶段、暂停释放槽位或查看告警",
+    stalled_draining_exit:"前往任务详情确认原节点已下线并核销占位",
+    leader_slot_starvation:"办理协助或暂停当前任务以释放执行机槽位",
+    repeated_no_progress:"前往任务详情办理协助或调整测试范围",
     waiting_plan_item:"核对依据并准备放行",rework_requested:"核对退回意见并补证",awaiting_acceptance:"核对报告并办理验收",
     review_pending:"核对执行证据并提交审核",needs_clarification:"查看问题并补充信息",
   };
@@ -2890,7 +2906,12 @@
     timeZone:"Asia/Shanghai",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false
   }).format(value*1000);
   const heatLevel = count => count===0?0:count<=5?1:count<=10?2:count<=15?3:4;
-  const summaryStates = {login_required:"待登录测试环境",needs_clarification:"待澄清",no_progress:"运行无进展",repeated_failure:"反复失败",stop_pending:"等待停跑回执",
+  const summaryStates = {login_required:"待登录协助",assist_interrupted:"协助中断·待恢复",
+    assist_material:"待补齐材料",assist_decision:"待业务裁决",
+    no_online_runner:"无在线执行机",leader_slot_starvation:"占槽阻塞队列",
+    repeated_no_progress:"反复无进展",stalled_draining_exit:"退出待确认卡滞",
+    stalled_in_progress:"进行中疑似停滞",
+    needs_clarification:"待澄清",no_progress:"运行无进展",repeated_failure:"反复失败",stop_pending:"等待停跑回执",
     blocked:"阻塞",stopped:"已停跑",inconclusive:"待核实",unknown:"回执待查证",expired:"执行租约已到期",open_defect:"缺陷未关闭"};
   function summaryStatus(value, name=summaryStates[value] || label(value)) {
     return '<span class="badge platform-status" data-state="'+esc(value)+'">'+esc(name)+'</span>';
@@ -2941,18 +2962,24 @@
       (scrollable?'<div class="summary-progress-body">'+content+'</div>':content)+'</section>';
   }
 
+  function summaryExceptionUrl(row) {
+    if (row.source==="external_inspector") {
+      return row.task_id ? catalogUrl("task",{task:row.task_id}) : catalogUrl("execution-nodes");
+    }
+    return catalogUrl(row.surface,{record:row.key,record_workspace:workspaceId});
+  }
   function summarySpotlight(view) {
     const todo=view.todos[0];
     const exception=view.exceptions[0];
     const taskHero='<article class="minimals-summary-hero"><h2>待处理事项</h2>'+(todo?
-      '<h3>'+esc(todo.objective)+'</h3><div class="minimals-hero-status"><span>#'+esc(todo.id)+'</span>'+
+      '<h3>'+esc(todo.objective)+'</h3><div class="minimals-hero-status"><span>'+esc(todo.display_code||("#"+todo.id))+'</span>'+
       (runtimeId(todo.runtime_authorization_request_id)?summaryStatus(todo.state,"授权例外待处理"):summaryStatus(todo.state))+'</div>'+
       (runtimeTodoAction(todo)||'<p>'+esc(todoNext[todo.state]||"查看任务")+'</p><a class="btn" href="'+esc(summaryTodoUrl(todo).href)+'">查看任务</a>'):
       '<p>当前权限范围内暂无待处理事项。</p>')+'</article>';
-    const record=exception?catalogUrl(exception.surface,{record:exception.key,record_workspace:workspaceId}):null;
+    const record=exception?summaryExceptionUrl(exception):null;
     const issue='<section class="card minimals-summary-exception"><div class="card-body"><h2 class="card-title">运行与接入异常</h2>'+
-      (exception?'<strong>'+esc(exception.kind==="observation_gap"?"观测不足":summaryStates[exception.status]||label(exception.status))+'</strong>'+
-        '<p>任务 #'+esc(exception.task_id)+' · 最近更新 '+esc(summaryTime(exception.at))+'</p>'+summaryLink(record,"查看原记录"):
+      (exception?'<strong>'+esc(exception.source==="external_inspector"?(exception.title||summaryStates[exception.status]||exception.status):(exception.kind==="observation_gap"?"观测不足":summaryStates[exception.status]||label(exception.status)))+'</strong>'+
+        '<p>'+(exception.task_id?(esc(exception.task_display_code||("任务 #"+exception.task_id))+" · "):"空间级告警 · ")+'最近更新 '+esc(summaryTime(exception.at))+'</p>'+summaryLink(record,exception.source==="external_inspector"?(exception.task_id?"查看任务":"查看执行机"):"查看原记录"):
         '<p>'+esc(view.can_view_records?"当前权限范围内暂无异常。":"当前账号无权查看运行或接入记录。")+'</p>')+'</div></section>';
     return '<div class="minimals-summary-spotlight">'+taskHero+issue+'</div>';
   }
@@ -3014,9 +3041,10 @@
         summaryStatus(row.state,row.state==="failed"?"执行未通过":undefined)]),
       "当前权限范围内暂无相关风险。",catalogUrl("tasks"),"查看任务");
     const exceptions=summarySection("运行与接入异常记录",["异常记录","关联任务","最近更新","状态"],view.exceptions.map(row=>[
-      summaryLink(catalogUrl(row.surface,{record:row.key,record_workspace:workspaceId}),
-        row.kind==="observation_gap"?"观测不足":row.surface==="operations"?"运行监督记录":"交付回执"),
-      "#"+esc(row.task_id),esc(summaryTime(row.at)),summaryStatus(row.status)
+      summaryLink(summaryExceptionUrl(row),
+        row.source==="external_inspector"?(row.title||"外部监督告警"):(row.kind==="observation_gap"?"观测不足":row.surface==="operations"?"运行监督记录":"交付回执")),
+      row.task_id?summaryLink(catalogUrl("task",{task:row.task_id}),row.task_display_code||("#"+row.task_id)):"工作空间级",
+      esc(summaryTime(row.at)),summaryStatus(row.status)
     ]),view.can_view_records?"当前权限范围内暂无异常。":"当前账号无权查看运行或接入记录。");
     return '<div class="summary-page"><div class="summary-subtitle workbench-scope-note text-secondary"><span>'+
       esc((current?.name||workspaceId)+" · 工作空间全局（按当前权限）")+'</span><span>更新于 '+esc(summaryTime(view.as_of))+
@@ -8114,7 +8142,13 @@
     const qualityLabels={passed:"通过",failed:"未通过",unverified:"待核实",not_executed:"未执行"};
     const observationLabels={login_required:"需登录（被登录页拦截）",read_only_partial:"只读部分观测",task_list_not_visible:"目标列表不可见"};
     const unifiedStatusLabel=proj.effective_status_label||(completed?"已结案":controlStatus||leaderStage(task)||phase);
-    const unifiedPending=proj.action_badge?.label||controlPending;
+    const progAct=proj.progress_activity;
+    const progSummary=progAct && ["in_progress","pending_dispatch"].includes(proj.effective_status)
+      ? (progAct.stalled
+          ? "疑似停滞 · 已无进展 "+todoElapsed(progAct.last_activity_at, Math.floor(Date.now()/1000))+"（"+(progAct.stage_label||"无进展")+"）"
+          : (progAct.stage_label||"推进中")+(progAct.last_activity_at?" · 最近进展 "+todoElapsed(progAct.last_activity_at, Math.floor(Date.now()/1000))+"前":""))
+      : "";
+    const unifiedPending=proj.action_badge?.label||progSummary||controlPending;
     const parentLinkHtml=proj.parent_task?rowLink(proj.parent_task.id,proj.parent_task.display_code+"（"+proj.parent_task.effective_status_label+"）"):"";
     const extAlerts=(directDetail.external_inspector_alerts||[]);
     const extAlertsPanel=extAlerts.length ? panel("外部监督告警（"+extAlerts.length+"）",

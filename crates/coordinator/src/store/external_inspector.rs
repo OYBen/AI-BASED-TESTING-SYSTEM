@@ -4,6 +4,7 @@
 //!   2. `leader_slot_starvation`
 //!   3. `repeated_no_progress`
 //!   4. `stalled_draining_exit` (auto-reconciles revoked/abandoned nodes; raises 1-click alert for active offline nodes)
+//!   5. `stalled_in_progress` (silent stall: task stays `in_progress` without live lease/attempt or new observation)
 //! - Controlled offline exit reconciliation (`POST /v1/workbench/workspace-tasks/{id}/reconcile-offline-exit`):
 //!   Refuses with 409 Conflict if bound node is online; records `task_lifecycle_offline_reconciliations` without forging exit receipts.
 
@@ -16,6 +17,7 @@ use super::{Error, Store, object_projection::resolve_owner_node};
 
 const NO_RUNNER_THRESHOLD_SECS: i64 = 300; // 5 min
 const STARVATION_THRESHOLD_SECS: i64 = 600; // 10 min
+const STALLED_IN_PROGRESS_SECS: i64 = 600; // 10 min
 const STALLED_DRAINING_OFFLINE_SECS: i64 = 3600; // 1 hour
 
 fn new_alert_id() -> Result<String, Error> {
@@ -326,6 +328,8 @@ impl Store {
                          JOIN task_effective_projection p ON p.task_id = r.task_id
                          WHERE r.workspace_id = ?1
                            AND r.state IN ('pending','in_progress','interrupted')
+                           AND p.effective_status NOT IN ('suspended','completed','cancelled','closed','failed')
+                           AND p.owner_runner_id IS NOT NULL
                            AND (?2 - r.updated_at) >= ?3",
                     )?;
                     stmt.query_map(params![ws, now, STARVATION_THRESHOLD_SECS], |r| {
@@ -363,7 +367,7 @@ impl Store {
                      JOIN master_case_activity_workers a ON a.work_id = w.id
                      JOIN attempts e ON e.task_id = a.task_id
                      WHERE s.workspace_id = ?1
-                       AND p.effective_status NOT IN ('completed','cancelled','closed','failed')
+                       AND p.effective_status NOT IN ('suspended','completed','cancelled','closed','failed')
                        AND e.status = 'submitted' AND e.outcome = 'inconclusive'
                        AND NOT EXISTS(
                            SELECT 1 FROM runtime_assist_requests ra
@@ -453,6 +457,110 @@ impl Store {
                 }
             }
             close_stale_alerts_not_in(&tx, ws, "stalled_draining_exit", &r4_keys, "draining_cleared", now)?;
+
+            // Rule 5: `stalled_in_progress` (TK-01)
+            // Detect `in_progress` main tasks with no active lease/running attempt and no new observation over threshold.
+            let mut r5_keys = Vec::new();
+            let in_progress_tasks: Vec<(i64, String, i64, Option<String>)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT p.task_id, COALESCE(p.task_display_code, 'TSK-' || p.task_id), t.created_at, p.owner_runner_id
+                     FROM task_effective_projection p
+                     JOIN task_scopes s ON s.task_id = p.task_id
+                     JOIN tasks t ON t.id = p.task_id
+                     WHERE s.workspace_id = ?1
+                       AND p.effective_status = 'in_progress'
+                       AND p.draining = 0
+                       AND NOT EXISTS(
+                           SELECT 1 FROM task_lifecycle_exclusive_children ec WHERE ec.child_task_id = p.task_id
+                       )",
+                )?;
+                stmt.query_map([ws], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            for (tid, code, created_at, owner_runner_id) in in_progress_tasks {
+                let has_live_attempt: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM attempts a
+                        WHERE a.status IN ('claimed','loaded','running')
+                          AND a.lease_expires_at > ?2
+                          AND (a.task_id = ?1
+                               OR a.task_id IN (SELECT child_task_id FROM task_lifecycle_exclusive_children WHERE parent_task_id = ?1))
+                    )",
+                    params![tid, now],
+                    |r| r.get(0),
+                )?;
+                let has_live_planning: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM master_planning_work w
+                        JOIN master_planning_leases l ON l.work_id = w.id
+                        WHERE w.task_id = ?1 AND w.state = 'ready'
+                          AND l.expires_at > ?2
+                          AND NOT EXISTS(SELECT 1 FROM master_planning_results r WHERE r.work_id = w.id AND r.generation = l.generation)
+                    )",
+                    params![tid, now],
+                    |r| r.get(0),
+                )?;
+                if has_live_attempt || has_live_planning {
+                    continue;
+                }
+                let last_activity: i64 = tx.query_row(
+                    "SELECT MAX(ts) FROM (
+                        SELECT ?2 AS ts
+                        UNION ALL
+                        SELECT MAX(e.at) FROM events e
+                         WHERE e.task_id = ?1
+                            OR e.task_id IN (SELECT child_task_id FROM task_lifecycle_exclusive_children WHERE parent_task_id = ?1)
+                        UNION ALL
+                        SELECT MAX(o.created_at) FROM agent_observation_events o WHERE o.task_id = ?1
+                        UNION ALL
+                        SELECT MAX(r.submitted_at) FROM master_planning_results r
+                         JOIN master_planning_work w ON w.id = r.work_id WHERE w.task_id = ?1
+                    )",
+                    params![tid, created_at],
+                    |r| r.get::<_, Option<i64>>(0),
+                )?.unwrap_or(created_at);
+                let idle_secs = now.saturating_sub(last_activity);
+                if idle_secs >= STALLED_IN_PROGRESS_SECS {
+                    let has_plan_no_child: bool = tx.query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM master_planning_work w
+                            JOIN master_planning_results r ON r.work_id = w.id AND r.manifest_digest = w.digest
+                            WHERE w.task_id = ?1 AND w.state = 'ready'
+                              AND NOT EXISTS(SELECT 1 FROM master_case_activity_workers a WHERE a.work_id = w.id)
+                        )",
+                        [tid],
+                        |r| r.get(0),
+                    )?;
+                    let idle_mins = idle_secs / 60;
+                    let stage_hint = if has_plan_no_child {
+                        "规划提案已提交但尚未生成执行子任务"
+                    } else {
+                        "当前无活跃执行租约且无新观测进展"
+                    };
+                    let key = format!("stalled_in_progress:{ws}:{tid}");
+                    upsert_open_alert(
+                        &tx,
+                        ws,
+                        Some(tid),
+                        "stalled_in_progress",
+                        &key,
+                        "warning",
+                        &format!("{code} 处于进行中已超过 {idle_mins} 分钟无进展（{stage_hint}）"),
+                        &json!({
+                            "task_id": tid,
+                            "task_code": code,
+                            "last_activity_at": last_activity,
+                            "idle_seconds": idle_secs,
+                            "plan_without_worker": has_plan_no_child,
+                            "owner_runner_id": owner_runner_id,
+                        }),
+                        "inspect_or_pause_task",
+                        now,
+                    )?;
+                    r5_keys.push(key);
+                }
+            }
+            close_stale_alerts_not_in(&tx, ws, "stalled_in_progress", &r5_keys, "progress_resumed_or_exited", now)?;
 
             // W3-R4 fallback: if a direct-spawned assist worker hit abnormal terminal state (stopped/expired/failed)
             // without verifying login, mark assist `interrupted` and wake Leader so the main task never silently hangs.
@@ -658,5 +766,59 @@ mod tests {
         store.sweep_external_inspector(1020).unwrap();
         let alerts_after = store.list_external_inspector_alerts("ws1", None).unwrap();
         assert!(!alerts_after.iter().any(|a| a["rule_code"] == "no_online_runner"));
+    }
+
+    #[test]
+    fn external_inspector_detects_stalled_in_progress_and_skips_suspended_starvation() {
+        let (_tmp, mut store) = setup_store();
+        store
+            .db
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 INSERT INTO tasks(id,project_id,source,external_id,objective,status,created_at,role_id)
+                 VALUES(21,'p1','master','ext-21','已挂起任务','received',100,'test-leader'),
+                       (31,'p1','master','ext-31','卡住进行中任务','received',100,'test-leader'),
+                       (32,'p1','master','ext-32','排队任务','received',100,'test-leader');
+                 INSERT INTO task_scopes(task_id,workspace_id,delivery_project_id,origin_workspace_id,origin_delivery_project_id,scope_version)
+                 VALUES(21,'ws1','p1','ws1','p1',1),(31,'ws1','p1','ws1','p1',1),(32,'ws1','p1','ws1','p1',1);
+                 -- Task 21 is suspended (released slot) but still has an old open assist row -> must NOT trigger leader_slot_starvation
+                 INSERT INTO task_lifecycle_requests(task_id,version,scope_version,request_key,action,previous_status,actor_id,authority,requested_at,request)
+                 VALUES(21,1,1,'rk-21','pause','received','admin','editor',150,'{}');
+                 INSERT INTO runtime_assist_requests(id,workspace_id,project_id,task_id,activity_id,target_origin,target_url,kind,state,version,created_at,updated_at)
+                 VALUES('assist-21','ws1','p1',21,'case-scope','http://127.0.0.1:8791','http://127.0.0.1:8791/workbench','login','interrupted',1,100,100);
+                 -- Task 31 is in_progress with submitted planning result and expired lease, zero worker child tasks
+                 INSERT INTO master_planning_work(id,intake_key,ordinal,attribution_version,task_id,scope_version,manifest,digest,created_by,created_at,state)
+                 VALUES(15,'ik31',1,1,31,1,'{}','d31','u1',100,'ready');
+                 INSERT INTO master_planning_leases(work_id,generation,runner_id,binding_digest,manifest_digest,acquired_at,expires_at,loaded_at,accepted_at)
+                 VALUES(15,1,'node-live','bd','d31',100,220,100,100);
+                 INSERT INTO master_planning_results(work_id,generation,manifest_digest,proposal_digest,proposal,submitted_at)
+                 VALUES(15,1,'d31','pd31','[]',120);
+                 PRAGMA foreign_keys = ON;",
+            )
+            .unwrap();
+
+        // At now = 1000 (>10 min since last activity 120):
+        // - Task 21 (suspended) must NOT trigger leader_slot_starvation
+        // - Task 31 (in_progress, silent) MUST trigger stalled_in_progress
+        store.sweep_external_inspector(1000).unwrap();
+        let alerts = store.list_external_inspector_alerts("ws1", None).unwrap();
+        assert!(!alerts.iter().any(|a| a["rule_code"] == "leader_slot_starvation" && a["task_id"] == 21));
+        let stalled = alerts
+            .iter()
+            .find(|a| a["rule_code"] == "stalled_in_progress" && a["task_id"] == 31)
+            .expect("expected stalled_in_progress alert for task 31");
+        assert_eq!(stalled["evidence"]["plan_without_worker"], true);
+
+        // Once a fresh event arrives for task 31 at t=990, next sweep at 1050 auto-closes stalled_in_progress
+        store
+            .db
+            .execute(
+                "INSERT INTO events(task_id,attempt_id,kind,at) VALUES(31,NULL,'worker_dispatched',990)",
+                [],
+            )
+            .unwrap();
+        store.sweep_external_inspector(1050).unwrap();
+        let alerts_after = store.list_external_inspector_alerts("ws1", None).unwrap();
+        assert!(!alerts_after.iter().any(|a| a["rule_code"] == "stalled_in_progress" && a["task_id"] == 31));
     }
 }

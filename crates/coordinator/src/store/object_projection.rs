@@ -476,6 +476,14 @@ pub(crate) fn project_task_summary(
     });
 
     let (title, summary) = split_title_summary(objective, origin_case_title.as_deref());
+    let progress_activity = compute_progress_activity(
+        db,
+        task_id,
+        &effective_status,
+        draining != 0,
+        action_badge.as_ref().and_then(|b| b["code"].as_str()),
+        now,
+    );
 
     Ok(json!({
         "public_id": public_id,
@@ -492,7 +500,114 @@ pub(crate) fn project_task_summary(
         "action_badge": action_badge,
         "quality_verdict": quality_verdict,
         "owner": owner,
+        "progress_activity": progress_activity,
     }))
+}
+
+/// TK-01: Compute observable live progress vs silent stall telemetry for a task.
+fn compute_progress_activity(
+    db: &Connection,
+    task_id: i64,
+    effective_status: &str,
+    draining: bool,
+    action_badge_code: Option<&str>,
+    now: i64,
+) -> Value {
+    let created_at: i64 = db
+        .query_row("SELECT created_at FROM tasks WHERE id = ?1", [task_id], |r| r.get(0))
+        .unwrap_or(now);
+    let last_activity_at: i64 = db
+        .query_row(
+            "SELECT MAX(ts) FROM (
+                SELECT ?2 AS ts
+                UNION ALL
+                SELECT MAX(e.at) FROM events e
+                 WHERE e.task_id = ?1
+                    OR e.task_id IN (SELECT child_task_id FROM task_lifecycle_exclusive_children WHERE parent_task_id = ?1)
+                UNION ALL
+                SELECT MAX(o.created_at) FROM agent_observation_events o WHERE o.task_id = ?1
+                UNION ALL
+                SELECT MAX(r.submitted_at) FROM master_planning_results r
+                 JOIN master_planning_work w ON w.id = r.work_id WHERE w.task_id = ?1
+            )",
+            params![task_id, created_at],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .ok()
+        .flatten()
+        .unwrap_or(created_at);
+    let idle_seconds = now.saturating_sub(last_activity_at);
+
+    let has_live_attempt: bool = db
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM attempts a
+                WHERE a.status IN ('claimed','loaded','running')
+                  AND a.lease_expires_at > ?2
+                  AND (a.task_id = ?1
+                       OR a.task_id IN (SELECT child_task_id FROM task_lifecycle_exclusive_children WHERE parent_task_id = ?1))
+            )",
+            params![task_id, now],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let has_live_planning: bool = db
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM master_planning_work w
+                JOIN master_planning_leases l ON l.work_id = w.id
+                WHERE w.task_id = ?1 AND w.state = 'ready'
+                  AND l.expires_at > ?2
+                  AND NOT EXISTS(SELECT 1 FROM master_planning_results r WHERE r.work_id = w.id AND r.generation = l.generation)
+            )",
+            params![task_id, now],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let has_plan_no_child: bool = db
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM master_planning_work w
+                JOIN master_planning_results r ON r.work_id = w.id AND r.manifest_digest = w.digest
+                WHERE w.task_id = ?1 AND w.state = 'ready'
+                  AND NOT EXISTS(SELECT 1 FROM master_case_activity_workers a WHERE a.work_id = w.id)
+            )",
+            [task_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+
+    let active_lease = has_live_attempt || has_live_planning;
+    let stalled = effective_status == "in_progress" && !draining && !active_lease && idle_seconds >= 600;
+    let stage_label = if draining {
+        "退出待确认"
+    } else if matches!(effective_status, "completed" | "cancelled" | "closed" | "suspended") {
+        effective_status_label(effective_status)
+    } else if action_badge_code == Some("awaiting_assist") {
+        "等待登录协助"
+    } else if matches!(action_badge_code, Some("awaiting_material" | "awaiting_clarification")) {
+        "等待补充材料或澄清"
+    } else if effective_status == "pending_dispatch" {
+        "排队等待执行机领取"
+    } else if has_live_attempt {
+        "执行子任务运行中"
+    } else if has_live_planning {
+        "测试负责人规划中"
+    } else if has_plan_no_child {
+        "规划已提交，待生成执行子任务"
+    } else if stalled {
+        "无活跃租约且无新进展"
+    } else {
+        "推进中"
+    };
+
+    json!({
+        "last_activity_at": last_activity_at,
+        "idle_seconds": idle_seconds,
+        "active_lease": active_lease,
+        "stage_label": stage_label,
+        "stalled": stalled,
+    })
 }
 
 /// Project child execution subtasks attached to a parent task (`M2` consolidation).
