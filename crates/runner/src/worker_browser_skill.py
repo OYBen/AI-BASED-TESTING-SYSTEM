@@ -4,7 +4,7 @@ from urllib.parse import urlsplit, parse_qs
 
 def tasks(page, task, checks, list_url=None):
     search = page.locator("#test-task-query")
-    row = page.locator(f'[data-action="platform_task"][data-value="{task}"]').first
+    row = page.locator(f'table [data-action="platform_task"][data-value="{task}"]').first
     events = []
     page.on("pageerror", lambda _: events.append("page_error"))
     def track(response):
@@ -29,15 +29,15 @@ def tasks(page, task, checks, list_url=None):
             route=urlsplit(page.url).fragment.split("?")[0] if urlsplit(page.url).fragment in ("tasks", "task") else "other",
             errors=list(events[-5:]),
             visible_alerts=page.locator('[role="alert"]:visible').count(),
-            task_count=page.locator('[data-action="platform_task"]:visible').count(),
+            task_count=page.locator('table [data-action="platform_task"]:visible').count(),
             parent_visible=row.is_visible(),
             filter="not_visible" if current is None else "cleared" if current == "" else "parent_id" if current == "#" + str(task) else "no_match_probe",
         )
         events.clear()
         if order.is_visible():
             result["order"] = order.locator("xpath=ancestor::th").get_attribute("aria-sort", timeout=1500)
-            rows = page.locator('[data-action="platform_task"]:visible').evaluate_all(
-                """buttons=>buttons.map(b=>[b.dataset.value,b.closest("tr").cells[4].innerText])"""
+            rows = page.locator('table [data-action="platform_task"]:visible').evaluate_all(
+                """buttons=>buttons.map(b=>{const tr=b.closest("tr");return tr&&tr.cells[4]?[b.dataset.value,tr.cells[4].innerText]:null;}).filter(Boolean)"""
             )
             if rows:
                 import re
@@ -120,6 +120,7 @@ def tasks(page, task, checks, list_url=None):
                     page.locator("#direct-header").get_by_text("任务状态", exact=True).first.wait_for()
                 elif a == "clear_filter":
                     page.locator('[data-action="platform_clear_task_search"]').first.click()
+                    page.locator('table [data-action="platform_task"]:visible').first.wait_for()
                 elif a == "back":
                     if urlsplit(page.url).fragment != "task":
                         raise ValueError()
