@@ -330,6 +330,23 @@ fn review_shared_scope(&self,work:&crate::master_planning_process::PlanningProce
     let response=self.post(&path,&payload)?;
     check_status(&response,StatusCode::OK,"scope queue")?;
     let queue:Value=read_json(response)?;
+    if queue["assist_recovery"].is_object(){
+        let item=&queue["assist_recovery"];
+        let directory=tempfile::Builder::new().prefix("specus-assist-leader-").tempdir()?;
+        let (output,receipt)=crate::codex_fixture::local_dev::decide_scope_change(item,&std::fs::canonicalize(directory.path())?,executable)?;
+        let decision:Value=serde_json::from_str(&output)?;
+        payload["assist_decision"]=json!({
+            "assist_id":item["assist_id"],
+            "assist_version":item["assist_version"],
+            "decision":decision,
+            "turn":receipt["turn_id"],
+            "thread":receipt["thread_id"],
+            "model":receipt["model_id"],
+        });
+        let response=self.post(&path,&payload)?;
+        check_status(&response,StatusCode::OK,"Leader assist recovery decision")?;
+        return Ok(())
+    }
     if queue["browser_review"].is_object(){
         let item=&queue["browser_review"];
         let directory=tempfile::Builder::new().prefix("specus-assess-").tempdir()?;

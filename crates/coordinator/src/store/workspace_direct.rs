@@ -858,6 +858,8 @@ impl Store {
         )?;
         let subtasks = super::object_projection::project_task_subtasks(&self.db, task, now)?;
         let runtime_assists = self.list_runtime_assists(Some(&scope.workspace_id), Some(task))?;
+        let task_logs = super::runtime_assist::collect_task_timeline(&self.db, &self.evidence_dir, task)
+            .unwrap_or_default();
         let external_inspector_alerts = self
             .list_external_inspector_alerts(&scope.workspace_id, Some(task))
             .unwrap_or_default();
@@ -872,7 +874,7 @@ impl Store {
         });
         Ok(
             json!({"task":view,"task_control":super::task_lifecycle::projection(&self.db,actor,task,now)?,
-            "projection":projection,"subtasks":subtasks,"runtime_assists":runtime_assists,
+            "projection":projection,"subtasks":subtasks,"runtime_assists":runtime_assists,"task_logs":task_logs,
             "external_inspector_alerts":external_inspector_alerts,"origin_intake":origin_intake,"evidence_drawer":evidence_drawer,
             "runtime_authorization_requests":runtime_requests,"progress":progress,"project_relations":project_relations,"attempts":visible_attempts,"baselines":baselines,
             "reviews":reviews,"transfer":transfer,"execution_state":control.state,

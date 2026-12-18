@@ -1150,29 +1150,29 @@ impl Store {
             input.mode.as_str()
         };
 
-        // W3-R2: Cold-recovery drift check + direct browser followup subtask spawn (no redundant Leader wakeup!)
+        // W6 Architecture Alignment: NEVER bypass Leader Agent!
+        // All runtime assist resolutions wake Leader Agent (new planning generation),
+        // so account/precondition context flows: Platform -> Runner -> Leader Agent -> Worker Agent.
         let mut wakeup_triggered = false;
         let mut resumed_work_generation: Option<i64> = None;
-        let mut spawned_child_task_id: Option<i64> = None;
+        let spawned_child_task_id: Option<i64> = None;
         let mut drifted = false;
         let target_node_idle = super::project_execution_nodes::workspace_has_idle_node(&tx, &workspace_id, now)
             .unwrap_or(false);
         if matches!(next_state, "resolved" | "in_progress" | "closed") && !task_is_paused {
-            let work_row: Option<(i64, i64, String, i64)> = tx
+            let work_row: Option<(i64, i64, i64)> = tx
                 .query_row(
                     "SELECT w.id,
                             COALESCE((SELECT MAX(generation) FROM master_planning_leases WHERE work_id = w.id), 0),
-                            w.manifest,
                             w.scope_version
                      FROM master_planning_work w
                      WHERE w.task_id = ?1 AND w.state = 'ready'
                      ORDER BY w.id DESC LIMIT 1",
                     [task_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            if let Some((work_id, latest_gen, work_manifest_raw, work_scope_ver)) = work_row {
-                // Check scope_version & project active status before direct-spawning Worker
+            if let Some((work_id, latest_gen, work_scope_ver)) = work_row {
                 let current_scope: Option<(i64, Option<String>)> = tx
                     .query_row(
                         "SELECT scope_version, delivery_project_id FROM task_scopes WHERE task_id = ?1",
@@ -1195,117 +1195,46 @@ impl Store {
                 }
                 drifted = scope_changed;
 
-                // Path B (fast-path): For login/credential recovery without drift, directly spawn Worker subtask
-                // and DO NOT simultaneously wake Leader (avoids empty 120s Leader lease contention).
-                if !drifted
-                    && matches!(
-                        effective_mode,
-                        "existing_identity" | "temporary_credential" | "manual_takeover"
-                    )
-                {
-                    let has_active_child: bool = tx
-                        .query_row(
-                            "SELECT EXISTS(
-                                SELECT 1 FROM master_case_activity_workers a
-                                JOIN tasks t ON t.id = a.task_id
-                                WHERE a.work_id = ?1 AND t.status IN ('received','ready','claimed','loaded','running')
-                             )",
-                            [work_id],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(false);
-                    if !has_active_child
-                        && let Ok(manifest_val) = serde_json::from_str::<Value>(&work_manifest_raw)
-                    {
-                        let prev_child: Option<(String, String, Option<String>)> = tx
-                            .query_row(
-                                "SELECT a.proposal_digest, t.objective, t.expectation
-                                 FROM master_case_activity_workers a
-                                 JOIN tasks t ON t.id = a.task_id
-                                 WHERE a.work_id = ?1
-                                 ORDER BY t.id DESC LIMIT 1",
-                                [work_id],
-                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                            )
-                            .optional()?;
-                        if let Some((proposal_digest, prev_objective, prev_expectation)) = prev_child {
-                            let activity_key = format!("browser-followup-assist-{}-v{}", now, cur_ver + 1);
-                            let exp_str = prev_expectation.unwrap_or_default();
-                            let _ = tx.execute_batch("SAVEPOINT ra_spawn_child");
-                            match super::master_case_planning::issue_activity_worker(
-                                &tx,
-                                work_id,
-                                &manifest_val,
-                                &activity_key,
-                                &prev_objective,
-                                &exp_str,
-                                &proposal_digest,
-                                now,
-                            ) {
-                                Ok(()) => {
-                                    let _ = tx.execute_batch("RELEASE ra_spawn_child");
-                                    spawned_child_task_id = tx
-                                        .query_row(
-                                            "SELECT task_id FROM master_case_activity_workers
-                                             WHERE work_id = ?1 AND activity_id = ?2
-                                             ORDER BY rowid DESC LIMIT 1",
-                                            params![work_id, activity_key],
-                                            |r| r.get(0),
-                                        )
-                                        .optional()?;
-                                }
-                                Err(_) => {
-                                    let _ = tx.execute_batch("ROLLBACK TO ra_spawn_child; RELEASE ra_spawn_child");
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Path A (skip / material / decision / drift / fallback when no child spawned): wake Leader!
-                if spawned_child_task_id.is_none() {
-                    let next_gen = latest_gen + 1;
-                    let updated = tx.execute(
-                        "UPDATE master_planning_dispatch
-                         SET version = version + 1, opened_at = ?1, deadline = ?2, reason = ?3
-                         WHERE work_id = ?4",
-                        params![
-                            now,
-                            now + 60,
-                            if drifted {
-                                format!("runtime_assist_drifted:{effective_mode}")
-                            } else {
-                                format!("runtime_assist:{effective_mode}")
-                            },
-                            work_id
-                        ],
-                    )?;
-                    if updated > 0 {
-                        wakeup_triggered = true;
-                        resumed_work_generation = Some(next_gen);
-                    }
-                } else {
+                let next_gen = latest_gen + 1;
+                let updated = tx.execute(
+                    "UPDATE master_planning_dispatch
+                     SET version = version + 1, opened_at = ?1, deadline = ?2, reason = ?3
+                     WHERE work_id = ?4",
+                    params![
+                        now,
+                        now + 60,
+                        if drifted {
+                            format!("runtime_assist_drifted:{effective_mode}")
+                        } else {
+                            format!("runtime_assist:{effective_mode}")
+                        },
+                        work_id
+                    ],
+                )?;
+                if updated > 0 {
                     wakeup_triggered = true;
+                    resumed_work_generation = Some(next_gen);
                 }
             }
         }
 
-        let final_verification_note = if let Some(cid) = spawned_child_task_id {
-            Some(format!(
-                "已派发续跑子任务 TSK-{cid:04}，{}{}",
-                if target_node_idle {
-                    "执行机空闲，预计数秒内开始执行"
-                } else {
-                    "当前节点正忙，已入队等待空闲后自动接续"
-                },
-                if effective_mode == "manual_takeover" {
-                    "（同机节点将弹出隔离 Chrome 登录窗口）"
-                } else {
-                    "（将自动代填账号并复核）"
+        let final_verification_note = if let Some(gen_no) = resumed_work_generation {
+            Some(if drifted {
+                format!("检测到任务范围/版本已变更，已唤醒 Leader Agent（第 {gen_no} 代）重新规划")
+            } else {
+                match effective_mode {
+                    "manual_takeover" => format!(
+                        "已切换为本机手动登录并唤醒 Leader Agent（第 {gen_no} 代），将由 Leader 下发委派给 Worker 打开隔离登录窗口"
+                    ),
+                    "existing_identity" | "temporary_credential" => format!(
+                        "已提交测试账号并唤醒 Leader Agent（第 {gen_no} 代），将由 Leader 统筹并把账号交接契约下发给 Worker 执行登录与测试"
+                    ),
+                    "skip" => format!(
+                        "已提交跳过说明并唤醒 Leader Agent（第 {gen_no} 代）基于已有证据收口"
+                    ),
+                    _ => format!("已提交协助内容并唤醒 Leader Agent（第 {gen_no} 代）继续推进"),
                 }
-            ))
-        } else if drifted {
-            Some("检测到任务范围/版本已变更，已自动唤醒 Leader 重编规划".to_owned())
+            })
         } else {
             verification_note
         };
@@ -1443,7 +1372,9 @@ impl Store {
                         return Ok(json!({
                             "mode": "password",
                             "source": "temporary_credential",
+                            "handoff_chain": "platform->runner->leader->worker",
                             "assist_id": assist_id,
+                            "root_task_id": root,
                             "username": username,
                             "password": password,
                         }));
@@ -1467,7 +1398,9 @@ impl Store {
                             return Ok(json!({
                                 "mode": "password",
                                 "source": "assist_identity",
+                                "handoff_chain": "platform->runner->leader->worker",
                                 "assist_id": assist_id,
+                                "root_task_id": root,
                                 "identity_id": iid,
                                 "alias": alias,
                                 "username": username,
@@ -1655,6 +1588,620 @@ impl Store {
             _ => Err(Error::BadRequest("unsupported runtime assist report event")),
         }
     }
+}
+
+/// Returns pending runtime-assist recovery context for Leader Agent to review and dispatch.
+pub(super) fn pending_leader_assist_recovery(
+    tx: &rusqlite::Transaction<'_>,
+    task_id: i64,
+    work_id: i64,
+) -> Result<Option<Value>, Error> {
+    let task_open: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND status = 'received')",
+            [task_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !task_open {
+        return Ok(None);
+    }
+    let has_active_child: bool = tx
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM master_case_activity_workers a
+                JOIN tasks t ON t.id = a.task_id
+                WHERE a.work_id = ?1 AND t.status IN ('received','ready','claimed','loaded','running')
+             )",
+            [work_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if has_active_child {
+        return Ok(None);
+    }
+    let row = tx
+        .query_row(
+            "SELECT r.id, r.version, r.kind, r.state, r.resolution_mode, r.target_origin, r.target_url,
+                    r.identity_id, i.alias, i.username_masked, r.affected_summary, r.verification_summary,
+                    r.closed_reason, r.resumed_work_generation
+             FROM runtime_assist_requests r
+             LEFT JOIN workspace_test_identities i ON i.id = r.identity_id
+             WHERE r.task_id = ?1
+               AND (r.state IN ('resolved', 'in_progress') OR (r.state = 'closed' AND r.resolution_mode = 'skip'))
+             ORDER BY r.updated_at DESC LIMIT 1",
+            [task_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, Option<String>>(12)?,
+                    r.get::<_, Option<i64>>(13)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        assist_id,
+        version,
+        kind,
+        state,
+        resolution_mode,
+        target_origin,
+        target_url,
+        identity_id,
+        identity_alias,
+        username_masked,
+        affected_summary,
+        verification_summary,
+        closed_reason,
+        resumed_gen,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let already_handled: bool = tx
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM runtime_assist_events
+                WHERE assist_id = ?1
+                  AND event IN ('leader_dispatched_worker', 'leader_completed_skipped', 'leader_blocked_recovery')
+                  AND json_extract(detail, '$.assist_version') = ?2
+             )",
+            params![assist_id, version],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if already_handled {
+        return Ok(None);
+    }
+    let mut evt_stmt = tx.prepare(
+        "SELECT event, actor_id, detail, created_at FROM runtime_assist_events
+         WHERE assist_id = ?1 ORDER BY id DESC LIMIT 8",
+    )?;
+    let recent_events: Vec<Value> = evt_stmt
+        .query_map([&assist_id], |r| {
+            let raw_detail: String = r.get(2)?;
+            Ok(json!({
+                "event": r.get::<_, String>(0)?,
+                "actor": r.get::<_, String>(1)?,
+                "detail": serde_json::from_str::<Value>(&raw_detail).unwrap_or(Value::String(raw_detail)),
+                "created_at": r.get::<_, i64>(3)?,
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let verify_fail_count = recent_events
+        .iter()
+        .filter(|e| e["event"] == "verify_failed")
+        .count();
+    Ok(Some(json!({
+        "planning_kind": "assist_recovery",
+        "task_id": task_id,
+        "work_id": work_id,
+        "assist_id": assist_id,
+        "assist_version": version,
+        "kind": kind,
+        "state": state,
+        "resolution_mode": resolution_mode,
+        "target_origin": target_origin,
+        "target_url": target_url,
+        "identity": {
+            "id": identity_id,
+            "alias": identity_alias,
+            "username_masked": username_masked,
+        },
+        "affected_summary": affected_summary,
+        "verification_summary": verification_summary,
+        "closed_reason": closed_reason,
+        "resumed_work_generation": resumed_gen,
+        "verify_fail_count": verify_fail_count,
+        "recent_events": recent_events,
+    })))
+}
+
+/// Applies Leader Agent's structured decision for a runtime assist recovery,
+/// issuing a Worker subtask with Leader's explicit `auth_handoff` contract.
+pub(super) fn apply_leader_assist_decision(
+    tx: &rusqlite::Transaction<'_>,
+    manifest: &Value,
+    work_id: i64,
+    task_id: i64,
+    generation: i64,
+    answer: Value,
+    now: i64,
+) -> Result<Value, Error> {
+    let Some(pending) = pending_leader_assist_recovery(tx, task_id, work_id)? else {
+        return Err(Error::Conflict("no pending assist recovery for Leader"));
+    };
+    let assist_id = pending["assist_id"]
+        .as_str()
+        .ok_or(Error::Conflict("missing assist_id"))?;
+    let assist_version = pending["assist_version"]
+        .as_i64()
+        .ok_or(Error::Conflict("missing assist_version"))?;
+    if answer["assist_id"].as_str() != Some(assist_id)
+        || answer["assist_version"].as_i64() != Some(assist_version)
+    {
+        return Err(Error::Conflict("assist recovery version changed"));
+    }
+    let decision = &answer["decision"];
+    let choice = decision["choice"]
+        .as_str()
+        .ok_or(Error::BadRequest("missing Leader assist decision choice"))?;
+    let reason = decision["reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 800)
+        .unwrap_or("Leader 已评估协助状态并作出恢复安排");
+    let objective = decision["objective"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 1024)
+        .unwrap_or("按 Leader 委派完成登录前置动作并继续执行目标页面检查");
+
+    match choice {
+        "dispatch_worker" => {
+            let mode = pending["resolution_mode"].as_str().unwrap_or("");
+            let handoff_mode = match mode {
+                "manual_takeover" => "manual_takeover",
+                "existing_identity" | "temporary_credential" => "password",
+                _ => "none",
+            };
+            let prev_child: Option<(String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT a.proposal_digest, t.objective, t.expectation
+                     FROM master_case_activity_workers a
+                     JOIN tasks t ON t.id = a.task_id
+                     WHERE a.work_id = ?1
+                     ORDER BY t.id DESC LIMIT 1",
+                    [work_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let (proposal_digest, mut contract) = if let Some((p_digest, _, prev_exp)) = prev_child {
+                let parsed = prev_exp
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .unwrap_or_else(|| json!({}));
+                (p_digest, parsed)
+            } else {
+                let p_digest: String = tx
+                    .query_row(
+                        "SELECT proposal_digest FROM master_planning_results WHERE work_id = ?1 ORDER BY generation DESC LIMIT 1",
+                        [work_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or_else(|| manifest["basis_digest"].as_str().unwrap_or("").to_owned());
+                let target_url = pending["target_url"].as_str().unwrap_or("");
+                (
+                    p_digest.clone(),
+                    json!({
+                        "kind": "workbench-explore-v1",
+                        "target": target_url,
+                        "work_id": work_id,
+                        "generation": generation,
+                        "plan_digest": p_digest,
+                        "workspace": manifest["workspace_id"],
+                    }),
+                )
+            };
+            contract["parent_task"] = json!(task_id);
+            contract["auth_handoff"] = json!({
+                "assist_id": assist_id,
+                "assist_version": assist_version,
+                "mode": handoff_mode,
+                "identity_id": pending["identity"]["id"],
+                "identity_alias": pending["identity"]["alias"],
+                "target_origin": pending["target_origin"],
+                "issued_by_role": "test-leader",
+                "leader_generation": generation,
+                "leader_instruction": objective,
+            });
+            let activity_key = format!("leader-assist-{work_id}-v{assist_version}-g{generation}");
+            super::master_case_planning::issue_activity_worker(
+                tx,
+                work_id,
+                manifest,
+                &activity_key,
+                objective,
+                &contract.to_string(),
+                &proposal_digest,
+                now,
+            )?;
+            let child_task_id: i64 = tx.query_row(
+                "SELECT task_id FROM master_case_activity_workers
+                 WHERE work_id = ?1 AND activity_id = ?2
+                 ORDER BY rowid DESC LIMIT 1",
+                params![work_id, activity_key],
+                |r| r.get(0),
+            )?;
+            let summary = format!(
+                "Leader（第 {generation} 代）已评估并派发子任务 TSK-{child_task_id:04}，由 Worker 技能承接账号交接并执行登录与业务检查"
+            );
+            tx.execute(
+                "UPDATE runtime_assist_requests SET verification_summary = ?1, updated_at = ?2 WHERE id = ?3",
+                params![summary, now, assist_id],
+            )?;
+            tx.execute(
+                "INSERT INTO runtime_assist_events(assist_id, event, actor_id, detail, created_at)
+                 VALUES(?1, 'leader_dispatched_worker', 'test-leader', ?2, ?3)",
+                params![
+                    assist_id,
+                    json!({
+                        "assist_version": assist_version,
+                        "leader_generation": generation,
+                        "child_task_id": child_task_id,
+                        "handoff_mode": handoff_mode,
+                        "reason": reason,
+                        "objective": objective,
+                    })
+                    .to_string(),
+                    now
+                ],
+            )?;
+            super::event(tx, task_id, None, "leader_assist_recovery_dispatched", now)?;
+            Ok(json!({
+                "assist_id": assist_id,
+                "choice": choice,
+                "child_task_id": child_task_id,
+                "leader_generation": generation,
+            }))
+        }
+        "complete_skipped" => {
+            tx.execute(
+                "UPDATE tasks SET status='submitted', outcome='inconclusive' WHERE id=?1 AND status='received'",
+                [task_id],
+            )?;
+            tx.execute(
+                "INSERT INTO runtime_assist_events(assist_id, event, actor_id, detail, created_at)
+                 VALUES(?1, 'leader_completed_skipped', 'test-leader', ?2, ?3)",
+                params![
+                    assist_id,
+                    json!({"assist_version": assist_version, "leader_generation": generation, "reason": reason}).to_string(),
+                    now
+                ],
+            )?;
+            super::event(tx, task_id, None, "leader_assist_skipped_completed", now)?;
+            Ok(json!({"assist_id": assist_id, "choice": choice, "outcome": "inconclusive"}))
+        }
+        "blocked" => {
+            tx.execute(
+                "UPDATE runtime_assist_requests
+                 SET state='pending', verification_summary=?1, version=version+1, updated_at=?2
+                 WHERE id=?3 AND state <> 'closed'",
+                params![reason, now, assist_id],
+            )?;
+            tx.execute(
+                "INSERT INTO runtime_assist_events(assist_id, event, actor_id, detail, created_at)
+                 VALUES(?1, 'leader_blocked_recovery', 'test-leader', ?2, ?3)",
+                params![
+                    assist_id,
+                    json!({"assist_version": assist_version, "leader_generation": generation, "reason": reason}).to_string(),
+                    now
+                ],
+            )?;
+            Ok(json!({"assist_id": assist_id, "choice": choice, "reason": reason}))
+        }
+        _ => Err(Error::BadRequest("unsupported Leader assist decision choice")),
+    }
+}
+
+/// Aggregates desensitized collaboration events, Leader reviews, and Worker execution step logs
+/// for the Task Detail `#task` timeline view. Never exposes credential secrets.
+pub(crate) fn collect_task_timeline(
+    db: &Connection,
+    evidence_dir: &std::path::Path,
+    task_id: i64,
+) -> Result<Vec<Value>, Error> {
+    let mut entries: Vec<(i64, i64, Value)> = Vec::new();
+    let mut seq = 0_i64;
+
+    // 1. Runtime assist events (collaboration timeline)
+    let mut assist_stmt = db.prepare(
+        "SELECT e.id, e.event, e.actor_id, e.detail, e.created_at, r.target_origin, i.alias
+         FROM runtime_assist_events e
+         JOIN runtime_assist_requests r ON r.id = e.assist_id
+         LEFT JOIN workspace_test_identities i ON i.id = r.identity_id
+         WHERE r.task_id = ?1
+         ORDER BY e.created_at DESC, e.id DESC
+         LIMIT 30",
+    )?;
+    for row in assist_stmt.query_map([task_id], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, Option<String>>(6)?,
+        ))
+    })? {
+        let (_eid, evt, actor, detail_raw, ts, origin, alias) = row?;
+        let d: Value = serde_json::from_str(&detail_raw).unwrap_or(Value::Null);
+        let (role, title, detail, task_code, status) = match evt.as_str() {
+            "opened" => (
+                "Worker / 平台",
+                "发起运行时登录协助",
+                format!("目标站点 {origin} 需要登录态，等待选择测试身份或接管登录"),
+                None,
+                "warning",
+            ),
+            "leader_dispatched_worker" => {
+                let cid = d["child_task_id"].as_i64();
+                let gen_no = d["leader_generation"].as_i64().unwrap_or(0);
+                let reason = d["reason"].as_str().unwrap_or("");
+                (
+                    "Leader Agent",
+                    "Leader 决策并交接账号给 Worker",
+                    format!(
+                        "第 {gen_no} 代规划完成评估并派发子任务执行登录与测试{}",
+                        if reason.is_empty() { String::new() } else { format!("：{reason}") }
+                    ),
+                    cid.map(|id| format!("TSK-{id:04}")),
+                    "info",
+                )
+            }
+            "leader_completed_skipped" => (
+                "Leader Agent",
+                "Leader 跳过受阻项并收口",
+                d["reason"].as_str().unwrap_or("已保留未覆盖说明并收口").to_owned(),
+                None,
+                "neutral",
+            ),
+            "leader_blocked_recovery" => (
+                "Leader Agent",
+                "Leader 诊断协助阻塞",
+                d["reason"].as_str().unwrap_or("当前条件无法继续自动恢复，请核对后重试").to_owned(),
+                None,
+                "danger",
+            ),
+            "verified_resumed" => (
+                "Worker Agent",
+                "登录复核通过，已恢复执行",
+                format!("目标站点 {origin} 已确认登录成功，继续执行业务检查"),
+                None,
+                "success",
+            ),
+            "verify_failed" => {
+                let att = d["attempt_id"].as_i64();
+                (
+                    "Worker Agent",
+                    "登录复核未通过",
+                    format!(
+                        "目标站点 {origin} 仍停留在登录态或复核失败{}",
+                        att.map(|a| format!("（尝试 #{a}）")).unwrap_or_default()
+                    ),
+                    None,
+                    "danger",
+                )
+            }
+            s if s.starts_with("resolved:") => {
+                let mode = s.trim_start_matches("resolved:");
+                let mode_zh = match mode {
+                    "existing_identity" => format!("选用已保存账号{}", alias.as_deref().map(|a| format!("「{a}」")).unwrap_or_default()),
+                    "temporary_credential" => "提交临时测试账号".to_owned(),
+                    "manual_takeover" => "选择本机手动登录".to_owned(),
+                    "skip" => "选择跳过此项".to_owned(),
+                    "provide_material" => "补充缺失材料".to_owned(),
+                    "provide_decision" => "提交澄清裁决".to_owned(),
+                    _ => mode.to_owned(),
+                };
+                let cid = d["spawned_child_task_id"].as_i64();
+                let gen_no = d["resumed_work_generation"].as_i64();
+                let extra = if let Some(g) = gen_no {
+                    format!("，已唤醒 Leader 第 {g} 代规划接续")
+                } else if let Some(c) = cid {
+                    format!("，已派发子任务 TSK-{c:04}")
+                } else {
+                    String::new()
+                };
+                (
+                    "用户协作",
+                    "提交协助恢复方案",
+                    format!("{mode_zh}{extra}"),
+                    cid.map(|id| format!("TSK-{id:04}")),
+                    "info",
+                )
+            }
+            "interrupted" | "backfilled_interrupted" => (
+                "平台",
+                "协作中断，等待恢复",
+                format!("执行中断或冷恢复回填（{actor}），请重新选择恢复方式"),
+                None,
+                "warning",
+            ),
+            _ => ("协作", "协助状态更新", detail_raw, None, "neutral"),
+        };
+        seq += 1;
+        entries.push((
+            ts,
+            seq,
+            json!({
+                "ts": ts,
+                "role": role,
+                "category": "assist",
+                "title": title,
+                "detail": detail,
+                "task_code": task_code,
+                "status": status,
+            }),
+        ));
+    }
+
+    // 2. Leader browser fact reviews
+    let mut rev_stmt = db.prepare(
+        "SELECT r.generation, r.attempt_id, r.decision, r.report, r.submitted_at
+         FROM browser_fact_reviews r
+         JOIN master_planning_work w ON w.id = r.work_id
+         WHERE w.task_id = ?1
+         ORDER BY r.submitted_at DESC LIMIT 15",
+    )?;
+    for row in rev_stmt.query_map([task_id], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+        ))
+    })? {
+        let (gen_no, att, action, raw_rep, ts) = row?;
+        let rep: Value = serde_json::from_str(&raw_rep).unwrap_or(Value::Null);
+        let summary = rep["decision"]["summary"]
+            .as_str()
+            .unwrap_or("Leader 已完成本轮观测证据复核");
+        let gaps = rep["decision"]["gaps"].as_str().unwrap_or("");
+        let detail = if gaps.is_empty() {
+            format!("第 {gen_no} 代复核尝试 #{att}（动作：{action}）：{summary}")
+        } else {
+            format!("第 {gen_no} 代复核尝试 #{att}（动作：{action}）：{summary}；缺口：{gaps}")
+        };
+        seq += 1;
+        entries.push((
+            ts,
+            seq,
+            json!({
+                "ts": ts,
+                "role": "Leader Agent",
+                "category": "leader_review",
+                "title": "Leader 评估 Worker 观测证据",
+                "detail": detail,
+                "task_code": format!("TSK-{task_id:04}"),
+                "status": if action == "report" { "success" } else if action == "blocked" { "warning" } else { "info" },
+            }),
+        ));
+    }
+
+    // 3. Worker attempts & structured step_logs (for root task and all exclusive child tasks)
+    let mut att_stmt = db.prepare(
+        "SELECT a.id, a.task_id, a.status, a.outcome, a.runner_id, a.checkpoint, a.evidence, t.created_at
+         FROM attempts a
+         JOIN tasks t ON t.id = a.task_id
+         WHERE a.task_id = ?1
+            OR a.task_id IN (SELECT child_task_id FROM task_lifecycle_exclusive_children WHERE parent_task_id = ?1)
+            OR a.task_id IN (
+                SELECT w.task_id FROM master_case_activity_workers w
+                JOIN master_planning_work pw ON pw.id = w.work_id
+                WHERE pw.task_id = ?1
+            )
+         ORDER BY a.id DESC LIMIT 20",
+    )?;
+    for row in att_stmt.query_map([task_id], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, i64>(7)?,
+        ))
+    })? {
+        let (att_id, tid, status, outcome, runner, ckpt_raw, ev_raw, created_at) = row?;
+        let ckpt: Value = ckpt_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(Value::Null);
+        let obs_reason = ckpt["browser_observation"]
+            .as_str()
+            .or_else(|| ckpt["phase"].as_str())
+            .unwrap_or("");
+        let mut step_summary = String::new();
+        if let Some(ev_str) = ev_raw.as_deref()
+            && let Ok(files) = serde_json::from_str::<Vec<crate::model::Evidence>>(ev_str)
+            && let Some(first) = files.first()
+        {
+            let ev_path = evidence_dir.join(att_id.to_string()).join(&first.reference);
+            if let Ok(bytes) = std::fs::read(&ev_path)
+                && let Ok(doc) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(steps) = doc["observations"]["step_logs"].as_array()
+            {
+                let lines: Vec<String> = steps
+                    .iter()
+                    .take(8)
+                    .filter_map(|s| {
+                        let d = s["detail"].as_str()?;
+                        let mark = if s["ok"].as_bool().unwrap_or(true) { "✓" } else { "✗" };
+                        Some(format!("{mark} {d}"))
+                    })
+                    .collect();
+                if !lines.is_empty() {
+                    step_summary = format!("｜步骤：{}", lines.join(" → "));
+                }
+            }
+        }
+        let reason_zh = match obs_reason {
+            "login_required" => "命中登录页（等待登录态）",
+            "read_only_partial" => "已完成只读业务观测",
+            "task_list_not_visible" => "目标列表未可见",
+            "browser_error" => "浏览器执行异常",
+            other => other,
+        };
+        let detail = format!(
+            "尝试 #{att_id}（节点 {}）：状态 {} / 结论 {}{}{}",
+            runner.chars().take(18).collect::<String>(),
+            status,
+            outcome.as_deref().unwrap_or("执行中"),
+            if reason_zh.is_empty() { String::new() } else { format!(" · {reason_zh}") },
+            step_summary
+        );
+        seq += 1;
+        entries.push((
+            created_at,
+            seq,
+            json!({
+                "ts": created_at,
+                "role": "Worker Agent",
+                "category": "worker_attempt",
+                "title": format!("子任务 TSK-{tid:04} 执行记录"),
+                "detail": detail,
+                "task_code": format!("TSK-{tid:04}"),
+                "status": match outcome.as_deref() {
+                    Some("passed") => "success",
+                    Some("failed") => "danger",
+                    Some("inconclusive") => "warning",
+                    _ => "info",
+                },
+            }),
+        ));
+    }
+
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    entries.truncate(60);
+    Ok(entries.into_iter().map(|(_, _, v)| v).collect())
 }
 
 #[cfg(test)]
@@ -2132,5 +2679,102 @@ mod tests {
             520,
         );
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn leader_mediated_assist_recovery_and_task_timeline_w6() {
+        let (_tmp, mut store) = open_store();
+        store
+            .db
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 UPDATE tasks SET status='submitted', outcome='inconclusive' WHERE id=29;
+                 INSERT INTO master_planning_work(id,intake_key,ordinal,attribution_version,task_id,scope_version,manifest,digest,created_by,created_at,state)
+                 VALUES(50,'ik-21',1,1,21,1,'{\"workspace_id\":\"ws1\",\"project_id\":\"p1\",\"task_id\":21,\"case_basis\":{\"case_id\":18,\"task_id\":21,\"workspace_id\":\"ws1\",\"project_id\":\"p1\"}}','d50','u1',100,'ready');
+                 INSERT INTO master_planning_leases(work_id,generation,runner_id,binding_digest,manifest_digest,acquired_at,expires_at,loaded_at,accepted_at)
+                 VALUES(50,1,'runner-1','b1','d50',100,160,101,105);
+                 INSERT INTO master_planning_dispatch(work_id,version,tier,priority,opened_at,deadline,skipped,reason,eligible_fingerprint)
+                 VALUES(50,1,0,0,100,160,'[]','initial','fp');
+                 PRAGMA foreign_keys = ON;",
+            )
+            .unwrap();
+        let id = store
+            .create_workspace_test_identity(
+                "ws1",
+                "admin-1",
+                CreateIdentityInput {
+                    alias: "超管".into(),
+                    target_system: "SPECUS".into(),
+                    environment: "local".into(),
+                    login_url: "http://127.0.0.1:8791/workbench".into(),
+                    allowed_origins: vec!["http://127.0.0.1:8791".into()],
+                    business_role: "admin".into(),
+                    auth_method: "password".into(),
+                    username: "superadmin".into(),
+                    password: "SecretPass123!".into(),
+                    usage_notes: "".into(),
+                },
+                110,
+            )
+            .unwrap();
+        let opened = store
+            .open_or_merge_runtime_assist(
+                "runner-1",
+                CreateAssistInput {
+                    task_id: 21,
+                    activity_id: "browser_exploration".into(),
+                    kind: "login".into(),
+                    target_url: "http://127.0.0.1:8791/workbench?workspace=ws1#tasks".into(),
+                    required_role: "".into(),
+                    affected_summary: "命中登录页".into(),
+                    source_attempt_id: Some(101),
+                    affinity_node_id: None,
+                    checkpoint_json: None,
+                },
+                120,
+            )
+            .unwrap();
+        let aid = opened["id"].as_str().unwrap().to_owned();
+
+        // Resolving assist MUST wake Leader (no direct Worker bypass)
+        let resolved = store
+            .resolve_runtime_assist(
+                &aid,
+                "admin-1",
+                ResolveAssistInput {
+                    expected_version: 1,
+                    mode: "existing_identity".into(),
+                    identity_id: Some(id["id"].as_str().unwrap().to_owned()),
+                    username: None,
+                    password: None,
+                    note: None,
+                    affinity_node_id: None,
+                    save_for_reuse: false,
+                    alias: None,
+                },
+                130,
+            )
+            .unwrap();
+        assert_eq!(resolved["wakeup_triggered"], true);
+        assert_eq!(resolved["resumed_work_generation"], 2);
+        assert!(resolved["spawned_child_task_id"].is_null());
+
+        // Leader receives pending assist recovery context (with masked username only, zero password)
+        let tx = store.db.transaction().unwrap();
+        let ctx = pending_leader_assist_recovery(&tx, 21, 50)
+            .unwrap()
+            .expect("Leader must see pending assist recovery");
+        assert_eq!(ctx["assist_id"], aid);
+        assert_eq!(ctx["identity"]["alias"], "超管");
+        assert!(!ctx.to_string().contains("SecretPass123!"));
+        tx.commit().unwrap();
+
+        // Task Detail timeline exposes desensitized collaboration events
+        let timeline = collect_task_timeline(&store.db, &store.evidence_dir, 21).unwrap();
+        assert!(timeline.len() >= 2);
+        let serialized = serde_json::to_string(&timeline).unwrap();
+        assert!(serialized.contains("提交协助恢复方案"));
+        assert!(serialized.contains("发起运行时登录协助"));
+        assert!(!serialized.contains("SecretPass123!"));
     }
 }

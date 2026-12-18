@@ -487,6 +487,8 @@ pub(crate) struct LeaderRequest {
     manifest_digest: String,
     decision: Option<ScopeDecision>,
     assessment: Option<Value>,
+    #[serde(default)]
+    assist_decision: Option<Value>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -549,6 +551,12 @@ impl Store {
                 );
             }
         }
+        if let Some(assist_answer)=req.assist_decision {
+            if req.decision.is_some() || req.assessment.is_some() {return Err(STALE)}
+            let result=super::runtime_assist::apply_leader_assist_decision(&tx,&manifest,work,task,req.generation,assist_answer,now)?;
+            tx.commit()?;
+            return Ok(result)
+        }
         let feedback=browser_feedback(&tx,&self.evidence_dir,work,runner)?;
         if let Some(answer)=req.assessment {
             if req.decision.is_some() || !pending.is_empty() || !link_queue(&tx,task,now)?.is_empty(){return Err(STALE)}
@@ -558,8 +566,11 @@ impl Store {
         }
         let Some(decision) = req.decision else {
             let materials=link_queue(&tx,task,now)?;
-            let review=if pending.is_empty() && materials.is_empty(){feedback}else{None};
-            return Ok(json!({"pending":pending,"materials":materials,"browser_review":review}));
+            let assist_recovery=if pending.is_empty() && materials.is_empty() {
+                super::runtime_assist::pending_leader_assist_recovery(&tx,task,work)?
+            } else { None };
+            let review=if pending.is_empty() && materials.is_empty() && assist_recovery.is_none(){feedback}else{None};
+            return Ok(json!({"pending":pending,"materials":materials,"assist_recovery":assist_recovery,"browser_review":review}));
         };
         let ScopeDecision {
             case_id: id,

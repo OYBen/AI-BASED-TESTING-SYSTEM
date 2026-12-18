@@ -8216,6 +8216,18 @@
         esc(timestamp(st.created_at)||"—"),
         rowLink(st.id,"查看")
       ]),"暂无挂接子任务")):"";
+    const taskLogsList=directDetail.task_logs||[];
+    const logStatusCls={success:"bg-success-lt",danger:"bg-danger-lt",warning:"bg-warning-lt",info:"bg-info-lt",neutral:"bg-secondary-lt"};
+    const taskLogsPanel=panel("任务执行与协作日志（"+taskLogsList.length+"）",
+      taskLogsList.length
+        ? listing(["时间","角色","事件","关联任务","详情说明"],taskLogsList.map(ev=>[
+            esc(timestamp(ev.ts)||"—"),
+            '<span class="badge '+(logStatusCls[ev.status]||"bg-secondary-lt")+'">'+esc(ev.role||"系统")+'</span>',
+            '<strong>'+esc(ev.title||"—")+'</strong>',
+            esc(ev.task_code||"—"),
+            esc(ev.detail||"—")
+          ]),"暂无日志记录")
+        : '<p class="text-secondary small mb-0">当前任务暂无协作或执行过程日志。</p>');
     $("#direct-header").innerHTML = workspaceTaskHeader(
       {...task,objective:(proj.title||readableGoal)+(proj.public_id?"": ""),status:controlStatus??taskState(task)},
       displayCode+" · "+unifiedStatusLabel,unifiedPending,actions+
@@ -8230,6 +8242,7 @@
       panel("任务内容与用例",terms([["任务编号",esc(displayCode)],...(parentLinkHtml?[["所属主任务",parentLinkHtml]]:[]),["任务目标",readableGoal],["负责人",esc(proj.owner?.label||"待分派")],["范围",scope]])+rawGoal+
         '<div id="task-detail-content">'+taskContentBody(task,directDetail.pageContent?.content)+'</div>')+
       subtasksPanel+
+      taskLogsPanel+
       projectTaskCollaboration(task,directDetail)+
       panel("测试结果与产物",stage+waitingMessage+auditWait+terms([["质量结论",qualityLabels[proj.quality_verdict]||tr(directDetail.progress?.quality||task.outcome)||"待判定"],
       ...(proj.observation_reason?[["观测说明",esc(observationLabels[proj.observation_reason]||proj.observation_reason)]]:[]),
@@ -10636,13 +10649,9 @@
               const childLabel=out.spawned_child_task_id?("TSK-"+String(out.spawned_child_task_id).padStart(4,"0")):"";
               const msg=out.drifted
                 ? "检测到任务范围/策略已变更，已自动唤醒 Leader 重编规划。"
-                : (childLabel
-                    ? (out.target_node_idle
-                        ? ("已派发续跑子任务 "+childLabel+"，执行机当前空闲，预计数秒内在本机弹出隔离 Chrome 窗口。")
-                        : ("已入队续跑子任务 "+childLabel+"，当前节点正忙于其他任务，空闲后将自动接续弹出登录窗口。"))
-                    : (out.wakeup_triggered
-                        ? ("已切换为本机手动登录，并已唤醒第 "+out.resumed_work_generation+" 代规划续跑。")
-                        : "已切换为本机手动登录（任务当前为暂停或无可唤醒规划，恢复任务后将自动接续）。"));
+                : (out.wakeup_triggered
+                    ? ("已切换为本机手动登录，并唤醒 Leader Agent（第 "+out.resumed_work_generation+" 代规划），将由 Leader 下发委派给 Worker 打开隔离登录窗口。")
+                    : "已切换为本机手动登录（任务当前为暂停或无可唤醒规划，恢复任务后将自动接续）。");
               window.__specusAssistFeedback=window.__specusAssistFeedback||{};
               window.__specusAssistFeedback[String(p.task_id)]=msg;
               notice(msg);
@@ -10687,13 +10696,9 @@
             const childLabel=out.spawned_child_task_id?("TSK-"+String(out.spawned_child_task_id).padStart(4,"0")):"";
             const msg=out.drifted
               ? "检测到任务范围/策略已变更，已自动唤醒 Leader 重编规划。"
-              : (childLabel
-                  ? (out.target_node_idle
-                      ? ("已提交账号并派发续跑子任务 "+childLabel+"，执行机当前空闲，预计数秒内自动登录并继续执行。")
-                      : ("已提交账号并入队续跑子任务 "+childLabel+"，当前节点正忙于其他任务，空闲后自动接续。"))
-                  : (out.wakeup_triggered
-                      ? ("已提交账号并唤醒第 "+out.resumed_work_generation+" 代规划续跑，任务已恢复执行。")
-                      : "已提交账号（任务当前为暂停或无可唤醒规划，恢复任务后将自动接续）。"));
+              : (out.wakeup_triggered
+                  ? ("已提交账号并唤醒 Leader Agent（第 "+out.resumed_work_generation+" 代规划），将由 Leader 统筹并将账号交接契约下发给 Worker 技能执行登录与测试。")
+                  : "已提交账号（任务当前为暂停或无可唤醒规划，恢复任务后将自动接续）。");
             window.__specusAssistFeedback=window.__specusAssistFeedback||{};
             window.__specusAssistFeedback[String(p.task_id)]=msg;
             notice(msg);

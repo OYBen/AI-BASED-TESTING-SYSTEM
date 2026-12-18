@@ -9,11 +9,22 @@ pub fn prepare(c:&Claim)->Result<Value>{
     let base=reqwest::Url::parse(&env::var("COORDINATOR_URL")?)?;
     let workspace=v["workspace"].as_str().ok_or("missing scope")?;
     let target=v["target"].as_str().ok_or("missing target")?;
-    let route=target.split_once('#').ok_or("missing route")?.1;
+    let parsed_target=reqwest::Url::parse(target)?;
+    let route=parsed_target.fragment().ok_or("missing route")?;
+    let mut has_ws=false;
+    for (k,val) in parsed_target.query_pairs() {
+        let ok=(1..=64).contains(&val.len()) && val.bytes().all(|b|b.is_ascii_alphanumeric()||b"_-.".contains(&b));
+        if !ok {return Err("invalid workbench exploration target".into())}
+        match k.as_ref() {
+            "workspace" if val==workspace && !has_ws => has_ws=true,
+            "task"|"task_list_space"|"task_list_rows"|"task_list_focus"|"project"|"view"|"tab"|"case"|"subtask"|"panel" => {},
+            _ => return Err("invalid workbench exploration target".into()),
+        }
+    }
     if base.host_str()!=Some("127.0.0.1") || base.scheme()!="http"
         || workspace.is_empty() || !workspace.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_.".contains(&b))
         || route.is_empty() || route.len()>64 || !route.bytes().all(|b|b.is_ascii_alphanumeric()||b"_-".contains(&b))
-        || target!=format!("{}/workbench?workspace={workspace}#{route}",base.origin().ascii_serialization())
+        || parsed_target.origin()!=base.origin() || parsed_target.path()!="/workbench" || !has_ws
         || env::var("SPECUS_ENROLLED_WORKER").as_deref()!=Ok("1")
         || !c.manifest.assets.is_empty() || c.workspace_execution.is_none()
         || c.defect_context.is_some() || c.seal_context.is_some() || c.impact_context.is_some() || c.repeat_context.is_some()
@@ -21,6 +32,9 @@ pub fn prepare(c:&Claim)->Result<Value>{
         {return Err("invalid workbench exploration target".into())}
     Ok(v)
 }
+/// Pure Runner host bridge: transports Leader's `auth_handoff` / platform credential lease into
+/// the isolated Worker Browser Skill sandbox (`worker_browser_skill.py`). Runner performs ZERO
+/// login or test execution actions itself.
 pub fn observe(
     coordinator:&Coordinator,
     claim:&Claim,
@@ -31,12 +45,23 @@ pub fn observe(
 )->Result<Value>{
     let target = spec["target"].as_str().ok_or("target")?;
     let target_origin = reqwest::Url::parse(target)?.origin().ascii_serialization();
-    let lease = coordinator
-        .lease_runtime_assist_credential(claim, &target_origin, target)
-        .unwrap_or_else(|_| json!({"mode":"none"}));
+    let leader_handoff = spec.get("auth_handoff").filter(|h| h["issued_by_role"] == "test-leader");
+    let lease = if leader_handoff.is_some() || spec.get("auth_handoff").is_none() {
+        coordinator
+            .lease_runtime_assist_credential(claim, &target_origin, target)
+            .unwrap_or_else(|_| json!({"mode":"none"}))
+    } else {
+        json!({"mode":"none"})
+    };
     let lease_mode = lease["mode"].as_str().unwrap_or("none").to_owned();
-    let assist_id = lease["assist_id"].as_str().map(str::to_owned);
-    let identity_id = lease["identity_id"].as_str().map(str::to_owned);
+    let assist_id = leader_handoff
+        .and_then(|h| h["assist_id"].as_str())
+        .or_else(|| lease["assist_id"].as_str())
+        .map(str::to_owned);
+    let identity_id = leader_handoff
+        .and_then(|h| h["identity_id"].as_str())
+        .or_else(|| lease["identity_id"].as_str())
+        .map(str::to_owned);
 
     let mut cmd=Command::new("python.exe");
     workspace.configure_process(&mut cmd);
@@ -56,7 +81,7 @@ pub fn observe(
     }
     if spec["retest_of"].as_i64().is_some_and(|id|id>0) {cmd.env("SPECUS_BROWSER_RETEST","1");}
     let needs_stdin = matches!(lease_mode.as_str(), "password" | "manual_takeover");
-    cmd.args(["-I","-X","utf8","-c",include_str!("explore.py"),target])
+    cmd.args(["-I","-X","utf8","-c",include_str!("worker_browser_skill.py"),target])
        .stdin(if needs_stdin { Stdio::piped() } else { Stdio::null() })
        .stdout(Stdio::piped()).stderr(Stdio::null());
     let failed=|reason:&str|json!({"observed":false,"reason":reason,"plan_digest":spec["plan_digest"]});
@@ -89,7 +114,7 @@ pub fn observe(
                         "login_failed" => {
                             let _ = coordinator.report_runtime_assist_outcome(
                                 claim, "login_failed", target, assist_id.as_deref(), identity_id.as_deref(),
-                                Some("自动代填未通过登录复核，请核对目标站点与权限或改选人工接管"),
+                                Some("Worker 技能登录前置复核未通过，请核对目标站点与账号权限或改选人工接管"),
                             );
                             continue;
                         }
