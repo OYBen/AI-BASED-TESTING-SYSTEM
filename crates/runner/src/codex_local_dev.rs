@@ -610,6 +610,10 @@ impl<W: Write> Client<W> {
         lease().map_err(|_| "execution lease is unavailable before the Codex turn")?;
         let shape=if data["dialog"].is_object(){
             json!({"type":"string"})
+        }else if data["planning_kind"]=="assist_recovery"{
+            json!({"type":"object","properties":{"choice":{"type":"string","enum":["dispatch_worker","complete_skipped","blocked"]},
+              "objective":{"type":"string"},"reason":{"type":"string"}},
+              "required":["choice","objective","reason"],"additionalProperties":false})
         }else if data["planning_kind"]=="browser_review"{
             json!({"type":"object","properties":{"choice":{"type":"string","enum":["report","retest","blocked"]},
               "requirements":{"type":"array","items":{"type":"object","properties":{"key":{"type":"string"},"aim":{"type":"string"},"actions":{"type":"array","items":{"type":"string","enum":["observe_list","sort_created","search_missing","search_task","clear_filter","inspect_controls","open_detail","back","refresh","observe_detail"]}}},"required":["key","aim","actions"],"additionalProperties":false}},
@@ -638,7 +642,7 @@ impl<W: Write> Client<W> {
                 "environments": [],
                     "runtimeWorkspaceRoots": [directory],
                     "sandboxPolicy": {"type": "readOnly", "networkAccess": false},
-                "outputSchema": if self.evidence.is_some(){json!({"type":"object","properties":{"summary":shape,"linked":linked_shape,"nonce":{"type":"string"}},"required":["summary","linked","nonce"],"additionalProperties":false})}else{json!({"type":"object","properties":{"summary":if matches!(data["planning_kind"].as_str(),Some("formal_project"|"browser_review")){shape}else{json!({"type":"string"})}},"required":["summary"],"additionalProperties":false})},
+                "outputSchema": if self.evidence.is_some(){json!({"type":"object","properties":{"summary":shape,"linked":linked_shape,"nonce":{"type":"string"}},"required":["summary","linked","nonce"],"additionalProperties":false})}else{json!({"type":"object","properties":{"summary":if matches!(data["planning_kind"].as_str(),Some("formal_project"|"browser_review"|"assist_recovery")){shape}else{json!({"type":"string"})}},"required":["summary"],"additionalProperties":false})},
             }),
             turn_deadline,
             lease,

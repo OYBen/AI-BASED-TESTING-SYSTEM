@@ -273,12 +273,24 @@ fn runtime_assist_wakeup_pending(tx: &rusqlite::Transaction<'_>, work_id: i64) -
             "SELECT EXISTS(
                 SELECT 1 FROM runtime_assist_requests ra
                 JOIN master_planning_work w ON w.task_id = ra.task_id
+                JOIN tasks t ON t.id = ra.task_id
                 WHERE w.id = ?1
+                  AND t.status = 'received'
                   AND ra.resumed_work_generation IS NOT NULL
-                  AND ra.state IN ('resolved', 'in_progress', 'closed')
-                  AND ra.resumed_work_generation > COALESCE(
-                      (SELECT MAX(l.generation) FROM master_planning_leases l WHERE l.work_id = w.id), 0
+                  AND (ra.state IN ('resolved', 'in_progress') OR (ra.state = 'closed' AND ra.resolution_mode = 'skip'))
+                  AND NOT EXISTS(
+                      SELECT 1 FROM runtime_assist_events e
+                      WHERE e.assist_id = ra.id
+                        AND e.event IN ('leader_dispatched_worker', 'leader_completed_skipped', 'leader_blocked_recovery')
+                        AND json_extract(e.detail, '$.assist_version') = ra.version
                   )
+                  AND NOT EXISTS(
+                      SELECT 1 FROM master_case_activity_workers aw
+                      JOIN tasks ct ON ct.id = aw.task_id
+                      WHERE aw.work_id = w.id AND ct.status IN ('received','ready','claimed','loaded','running')
+                  )
+                  AND COALESCE((SELECT MAX(l.generation) FROM master_planning_leases l WHERE l.work_id = w.id), 0)
+                      < ra.resumed_work_generation + 3
             )",
             [work_id],
             |r| r.get::<_, bool>(0),
