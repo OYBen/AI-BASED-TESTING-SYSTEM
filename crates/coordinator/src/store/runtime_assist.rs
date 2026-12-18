@@ -1828,7 +1828,7 @@ pub(super) fn apply_leader_assist_decision(
                 "leader_generation": generation,
                 "leader_instruction": objective,
             });
-            let activity_key = format!("leader-assist-{work_id}-v{assist_version}-g{generation}");
+            let activity_key = format!("browser-followup-leader-assist-{work_id}-v{assist_version}-g{generation}");
             super::master_case_planning::issue_activity_worker(
                 tx,
                 work_id,

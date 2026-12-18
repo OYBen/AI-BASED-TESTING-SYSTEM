@@ -575,14 +575,14 @@ impl Store {
                            SELECT 1 FROM master_case_activity_workers a
                            JOIN attempts e ON e.task_id = a.task_id
                            WHERE a.work_id = w.id
-                             AND a.activity_id LIKE 'browser-followup-assist-%'
+                             AND (a.activity_id LIKE 'browser-followup-assist-%' OR a.activity_id LIKE 'browser-followup-leader-assist-%')
                              AND e.status IN ('stopped', 'expired', 'failed')
                        )
                        AND NOT EXISTS(
                            SELECT 1 FROM master_case_activity_workers a
                            JOIN tasks t ON t.id = a.task_id
                            WHERE a.work_id = w.id
-                             AND a.activity_id LIKE 'browser-followup-assist-%'
+                             AND (a.activity_id LIKE 'browser-followup-assist-%' OR a.activity_id LIKE 'browser-followup-leader-assist-%')
                              AND t.status IN ('received','ready','claimed','loaded','running')
                        )",
                 )?;
