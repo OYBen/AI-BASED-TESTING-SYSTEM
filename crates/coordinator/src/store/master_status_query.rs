@@ -469,6 +469,16 @@ fn render_task_detail(
                 "结案摘要：只读探索已核对 {} 项，仅限本次只读范围。",
                 summary["verified"]
             ));
+        } else if summary["kind"] == "agent_exec_v1" {
+            let summary_text = summary["decision"]["summary"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("已完成通用智能体测试验证");
+            lines.push(format!(
+                "结案摘要：验证{verdict}（已核验 {} / {} 项）。{summary_text}",
+                summary["verified"], summary["total"]
+            ));
         } else if summary["total"].is_number() {
             lines.push(format!(
                 "结案摘要：验证{verdict}，共 {} 项，通过 {} 项。",

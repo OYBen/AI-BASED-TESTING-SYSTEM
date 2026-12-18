@@ -63,6 +63,7 @@ pub(crate) mod workspace_delegation;
 pub(crate) mod workspace_delivery;
 pub(crate) mod workspace_direct;
 pub(crate) mod workspace_scope;
+pub(crate) mod workspace_skills;
 pub(crate) mod conversation_records;
 pub(crate) mod execution_nodes;
 pub(crate) mod enrolled_inspector;
@@ -701,6 +702,10 @@ impl Store {
         if version < 127 {
             tx.execute_batch(include_str!("store/runtime_assist_dingtalk127.sql"))?;
             tx.pragma_update(None, "user_version", 127)?;
+        }
+        if version < 128 {
+            tx.execute_batch(include_str!("store/agent_exec128.sql"))?;
+            tx.pragma_update(None, "user_version", 128)?;
         }
         tx.execute_batch("INSERT INTO evolution_walk_events(walk,payload)
             SELECT id,json_object('kind','coverage','status','uncovered','title','未完成路径','text','平台重启，保留已采集的证据','at',unixepoch()) FROM evolution_walks WHERE status='running';

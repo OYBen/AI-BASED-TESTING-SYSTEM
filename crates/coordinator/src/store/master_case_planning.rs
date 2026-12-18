@@ -303,6 +303,57 @@ pub(super) fn browser_target(manifest: &Value) -> Option<String> {
     Some(target.to_owned())
 }
 
+pub(super) fn agent_exec_targets(manifest: &Value) -> Option<(String, Vec<String>, bool)> {
+    let basis = &manifest["case_basis"];
+    if !matches!(basis["version_policy"].as_str(), Some("url" | "any" | "deployed"))
+        || basis["execution_dependency"] != "observe_at_runtime"
+        || manifest["activities"][0]["id"] != "case-scope"
+        || manifest["activities"][0]["state"] != "ready"
+        || manifest["target_environment"] != "synthetic-local"
+    {
+        return None;
+    }
+    let objective = basis["objective"].as_str().unwrap_or("");
+    let scope = basis["test_scope"].as_str().unwrap_or("");
+    let mut all_urls: Vec<String> = Vec::new();
+    for raw in extract_urls(objective).into_iter().chain(extract_urls(scope)) {
+        if !all_urls.iter().any(|existing| existing == raw) {
+            all_urls.push(raw.to_owned());
+        }
+    }
+    if let Some(local_url) = browser_target(manifest) {
+        let reference_urls: Vec<String> = all_urls
+            .into_iter()
+            .filter(|u| u != &local_url)
+            .collect();
+        let is_legacy_tasks_only = reqwest::Url::parse(&local_url)
+            .ok()
+            .is_some_and(|u| u.fragment() == Some("tasks"))
+            && reference_urls.is_empty();
+        return Some((local_url, reference_urls, is_legacy_tasks_only));
+    }
+    // General non-workbench HTTP(S) targets (unseen external URLs) also route to `agent-exec-v1`.
+    let external_urls: Vec<String> = all_urls
+        .into_iter()
+        .filter(|raw| {
+            reqwest::Url::parse(raw).ok().is_some_and(|u| {
+                matches!(u.scheme(), "http" | "https")
+                    && u.host_str().is_some_and(|h| h != "127.0.0.1" && h != "localhost")
+            })
+        })
+        .collect();
+    if external_urls.is_empty() {
+        return None;
+    }
+    let primary = external_urls
+        .iter()
+        .find(|u| !u.contains("alidocs.dingtalk.com") && !u.contains("docs.dingtalk.com"))
+        .or_else(|| external_urls.last())?
+        .clone();
+    let refs: Vec<String> = external_urls.into_iter().filter(|u| u != &primary).collect();
+    Some((primary, refs, false))
+}
+
 pub(super) fn dispatch_browser(tx:&rusqlite::Transaction<'_>,runner:&str,binding:&str,origin:&str,now:i64)->Result<(),Error>{
     // Never mutate `tasks` while a publication cutover `release_gate` is draining.
     let gate_paused: bool = tx
@@ -335,16 +386,57 @@ pub(super) fn dispatch_browser(tx:&rusqlite::Transaction<'_>,runner:&str,binding
     let rows=stmt.query_map(params![runner,binding],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,i64>(6)?)))?.collect::<Result<Vec<_>,_>>()?;
     for (work,parent,raw,hash,proposal,plan,generation) in rows {
         let m:Value=serde_json::from_str(&raw)?;
-        let Some(url)=browser_target(&m) else{continue};
-        if reqwest::Url::parse(&url).ok().is_none_or(|u|u.origin().ascii_serialization()!=origin){continue}
+        let Some((url, reference_urls, use_legacy_explore)) = agent_exec_targets(&m) else { continue };
+        let parsed_url = match reqwest::Url::parse(&url) {
+            Ok(u) => u,
+            Err(_) => continue,
+        };
+        if parsed_url.host_str() == Some("127.0.0.1") && parsed_url.origin().ascii_serialization() != origin {
+            continue;
+        }
         if digest(raw.as_bytes())!=hash || verify_work(tx,work,parent,&m)?.is_none(){return Err(STALE)}
-        if super::project_execution_nodes::rank_planner(tx,m["workspace_id"].as_str().ok_or(STALE)?,
-                m["project_id"].as_str().ok_or(STALE)?,runner,true,now)?.is_none(){continue}
+        let workspace_id = m["workspace_id"].as_str().ok_or(STALE)?;
+        let project_id = m["project_id"].as_str().ok_or(STALE)?;
+        if super::project_execution_nodes::rank_planner(tx, workspace_id, project_id, runner, true, now)?.is_none(){continue}
         let items=super::master_project_planning::checked_proposal(work,generation,&hash,&proposal,&plan)?;
         let [item]=items.as_slice() else{continue};
         if item["activity_id"]!="case-scope" || item["checks"].as_array().is_some_and(|a|!a.is_empty()){continue}
-        let spec=json!({"kind":"workbench-explore-v1","target":url,"work_id":work,"generation":generation,
-            "plan_digest":plan,"expectation":item["expectation"],"workspace":m["workspace_id"]});
+        let spec = if use_legacy_explore {
+            json!({
+                "kind": "workbench-explore-v1",
+                "target": url,
+                "work_id": work,
+                "generation": generation,
+                "plan_digest": plan,
+                "expectation": item["expectation"],
+                "workspace": workspace_id,
+            })
+        } else {
+            let workspace_skill_manifest = super::workspace_skills::resolve_workspace_skills(tx, workspace_id)?;
+            json!({
+                "kind": "agent-exec-v1",
+                "schema_version": 1,
+                "target": url,
+                "target_urls": [url],
+                "reference_urls": reference_urls,
+                "objective": m["case_basis"]["objective"],
+                "test_scope": m["case_basis"]["test_scope"],
+                "plan_objective": item["objective"],
+                "expectation": item["expectation"],
+                "work_id": work,
+                "parent_task": parent,
+                "generation": generation,
+                "plan_digest": plan,
+                "workspace": workspace_id,
+                "project_id": project_id,
+                "workspace_skill_manifest": workspace_skill_manifest,
+                "requirements": [],
+                "execution_constraints": {
+                    "read_only": true,
+                    "max_duration_secs": 240,
+                }
+            })
+        };
         issue_activity_worker(tx,work,&m,"case-scope",item["objective"].as_str().ok_or(STALE)?,&spec.to_string(),&plan,now)?;
     }
     Ok(())
@@ -354,8 +446,8 @@ const STEPS:[&str;5]=["bound/all","bound/presale","bound/regular","unbound/all",
 pub(super) fn auto_dispatch(tx:&rusqlite::Transaction<'_>,work_id:i64,manifest:&Value,objective:&str,
     expectation:&str,checks:Vec<String>,proposal_digest:&str,now:i64,legacy:bool)->Result<Option<Value>,Error>{
     let c=&manifest["case_basis"];
-    // Browser work runs through the owner's capability heartbeat after Inspector reconciles exit.
-    if browser_target(manifest).is_some(){return Ok(None)}
+    // Browser / generic agent-exec work runs through the owner's capability heartbeat after Inspector reconciles exit.
+    if browser_target(manifest).is_some() || agent_exec_targets(manifest).is_some() {return Ok(None)}
     // A planning result is durable even when its executable order probe has no build yet.
     if c["target_build"].is_null() && c["execution_dependency"].is_string() {return Ok(None)}
     let scope=c["test_scope"].as_str().unwrap_or_default();
@@ -784,5 +876,54 @@ mod browser_target_tests {
             }
         });
         assert_eq!(browser_target(&m), None);
+    }
+
+    #[test]
+    fn routes_evolution_and_prd_to_agent_exec_v1_not_legacy_tasks() {
+        let m = json!({
+            "target_environment": "synthetic-local",
+            "activities": [{"id": "case-scope", "state": "ready"}],
+            "case_basis": {
+                "workspace_id": "system-test-ws",
+                "version_policy": "deployed",
+                "execution_dependency": "observe_at_runtime",
+                "objective": "测试一下 specus 的持续改进 特性；https://alidocs.dingtalk.com/i/nodes/DnRL6jAJM7YnGvNZiOlX4kK9WyMoPYe1?utm_scene=person_space ；测试地址：http://127.0.0.1:8791/workbench?workspace=system-test-ws#evolution"
+            }
+        });
+        let (target, refs, legacy) = agent_exec_targets(&m).expect("should match agent_exec_v1");
+        assert_eq!(target, "http://127.0.0.1:8791/workbench?workspace=system-test-ws#evolution");
+        assert_eq!(refs, vec!["https://alidocs.dingtalk.com/i/nodes/DnRL6jAJM7YnGvNZiOlX4kK9WyMoPYe1?utm_scene=person_space"]);
+        assert!(!legacy);
+    }
+
+    #[test]
+    fn keeps_pure_tasks_route_backward_compatible_and_routes_external_urls() {
+        let tasks_m = json!({
+            "target_environment": "synthetic-local",
+            "activities": [{"id": "case-scope", "state": "ready"}],
+            "case_basis": {
+                "workspace_id": "system-test-ws",
+                "version_policy": "url",
+                "execution_dependency": "observe_at_runtime",
+                "objective": "探索 http://127.0.0.1:8791/workbench?workspace=system-test-ws#tasks"
+            }
+        });
+        let (_, refs, legacy) = agent_exec_targets(&tasks_m).unwrap();
+        assert!(refs.is_empty());
+        assert!(legacy);
+
+        let ext_m = json!({
+            "target_environment": "synthetic-local",
+            "activities": [{"id": "case-scope", "state": "ready"}],
+            "case_basis": {
+                "workspace_id": "system-test-ws",
+                "version_policy": "url",
+                "execution_dependency": "observe_at_runtime",
+                "objective": "测试 https://example.org/dashboard 页面加载"
+            }
+        });
+        let (target, _, legacy) = agent_exec_targets(&ext_m).unwrap();
+        assert_eq!(target, "https://example.org/dashboard");
+        assert!(!legacy);
     }
 }

@@ -364,7 +364,7 @@ impl Store {
                         "SELECT json_extract(e.checkpoint,'$.browser_observation') FROM master_case_activity_workers a
                          JOIN master_planning_work w ON w.id=a.work_id JOIN attempts e ON e.task_id=a.task_id
                          WHERE w.task_id=? AND e.status='submitted' AND e.outcome='inconclusive'
-                         AND json_extract(e.checkpoint,'$.execution_kind')='browser_exploration'
+                         AND json_extract(e.checkpoint,'$.execution_kind') IN ('browser_exploration','agent_exec_v1')
                          AND w.id=(SELECT max(id) FROM master_planning_work WHERE task_id=?1 AND state='ready')
                          ORDER BY e.id DESC LIMIT 1",[id],|r|r.get(0)).optional()?.flatten();
                     if let Some(reason)=browser {

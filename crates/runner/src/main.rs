@@ -26,6 +26,8 @@ mod refund;
 mod refund_export;
 mod membership_orders;
 mod explore;
+mod workspace_skills;
+mod agent_worker;
 mod refund_latency;
 #[path = "../../refund_rule.rs"]
 mod refund_rule;
@@ -168,6 +170,7 @@ enum Prepared {
     Refund(refund::Prepared),
     Orders(membership_orders::Probe),
     Explore(serde_json::Value),
+    AgentWorker(serde_json::Value),
     Export(refund_export::Probe),
     Latency(refund_latency::Probe),
     Audit(audit::Specification),
@@ -296,6 +299,7 @@ fn run_claim(
         let operation = match mode {
             Execution::Fixture => Prepared::Fixture,
             Execution::Refund if explore::matches(&claim) => Prepared::Explore(explore::prepare(&claim)?),
+            Execution::Refund if agent_worker::matches(&claim) => Prepared::AgentWorker(agent_worker::prepare(&claim)?),
             Execution::Refund if membership_orders::matches(&claim) => Prepared::Orders(membership_orders::Probe::prepare(&claim)?),
             Execution::Refund if claim.manifest.assets.iter().any(|a|a.id=="refund-export-observer") =>
                 Prepared::Export(refund_export::Probe::prepare(&claim)?),
@@ -387,6 +391,26 @@ fn run_claim(
             // A limited observation cannot certify the full exploratory plan.
             ("browser_exploration","inconclusive",data["observed"]==true,data)
         }
+        Prepared::AgentWorker(spec) => {
+            let (outcome, data) = agent_worker::execute(
+                coordinator,
+                &claim,
+                &workspace,
+                &spec,
+                &mut keep_alive,
+                |phase| {
+                    coordinator.checkpoint(
+                        &claim,
+                        json!({
+                            "execution_kind": "agent_exec_v1",
+                            "phase": phase,
+                            "plan_digest": spec["plan_digest"]
+                        }),
+                    )
+                },
+            )?;
+            ("agent_exec_v1", outcome, data["observed"] == true, data)
+        }
         Prepared::Orders(probe) => {
             let (outcome,data)=probe.run(&mut keep_alive);
             ("synthetic_membership_orders",outcome,outcome!="inconclusive",data)
@@ -457,8 +481,8 @@ fn run_claim(
         checkpoint["manifest_envelope"] = json!(envelope);
     }
     if !knowledge.is_empty() { checkpoint["knowledge_materialized"] = json!(&materialized); }
-    if kind=="browser_exploration" {
-        checkpoint["browser_observation"]=observations["reason"].clone();
+    if matches!(kind, "browser_exploration" | "agent_exec_v1") {
+        checkpoint["browser_observation"] = observations["reason"].clone();
     }
     coordinator.checkpoint(&claim, checkpoint)?;
 

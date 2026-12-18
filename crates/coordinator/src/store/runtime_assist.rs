@@ -1269,6 +1269,69 @@ impl Store {
     }
 }
 
+/// ARCH-01: Opens (or refreshes) a `decision` runtime assist request inside an active transaction
+/// when Leader review settles a task to `blocked`, ensuring Workbench & DingTalk surface the
+/// blockage cleanly instead of falling into a silent stall black-hole.
+pub(super) fn open_or_merge_decision_assist_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    task_id: i64,
+    source_attempt_id: Option<i64>,
+    summary: &str,
+    now: i64,
+) -> Result<Option<String>, Error> {
+    let scope: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT workspace_id, delivery_project_id FROM task_scopes WHERE task_id = ?1",
+            [task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((workspace_id, project_id)) = scope else {
+        return Ok(None);
+    };
+    let existing: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT id, version FROM runtime_assist_requests
+             WHERE task_id = ?1 AND activity_id = 'leader_review_blocked'
+               AND target_origin = 'specus://leader-review'
+               AND state IN ('pending', 'in_progress', 'verifying', 'interrupted')
+             LIMIT 1",
+            [task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((aid, _ver)) = existing {
+        tx.execute(
+            "UPDATE runtime_assist_requests
+             SET affected_summary = ?1, source_attempt_id = COALESCE(?2, source_attempt_id),
+                 version = version + 1, updated_at = ?3
+             WHERE id = ?4",
+            params![summary, source_attempt_id, now, aid],
+        )?;
+        tx.execute(
+            "INSERT INTO runtime_assist_events(assist_id, event, actor_id, detail, created_at)
+             VALUES(?1, 'leader_blocked_refreshed', 'test-leader', ?2, ?3)",
+            params![aid, json!({"summary": summary, "attempt_id": source_attempt_id}).to_string(), now],
+        )?;
+        return Ok(Some(aid));
+    }
+    let id = new_uuid_v4()?;
+    tx.execute(
+        "INSERT INTO runtime_assist_requests(
+            id, workspace_id, project_id, task_id, activity_id, kind, target_origin, target_url,
+            required_role, affected_summary, state, source_attempt_id, version, created_at, updated_at
+         ) VALUES(?1,?2,?3,?4,'leader_review_blocked','decision','specus://leader-review','',
+                  '',?5,'pending',?6,1,?7,?7)",
+        params![id, workspace_id, project_id, task_id, summary, source_attempt_id, now],
+    )?;
+    tx.execute(
+        "INSERT INTO runtime_assist_events(assist_id, event, actor_id, detail, created_at)
+         VALUES(?1, 'leader_blocked_opened', 'test-leader', ?2, ?3)",
+        params![id, json!({"summary": summary, "attempt_id": source_attempt_id}).to_string(), now],
+    )?;
+    Ok(Some(id))
+}
+
 /// Shared transactional implementation for `Store::resolve_runtime_assist` (used by both
 /// Workbench HTTP API and Master v1.2 Gap D channel assist resolution).
 pub(crate) fn resolve_runtime_assist_in_tx(
@@ -1517,6 +1580,11 @@ pub(crate) fn resolve_runtime_assist_in_tx(
                 ],
             )?;
             if updated > 0 {
+                // ARCH-01: Reopen tasks previously settled as `blocked` so Leader can resume cleanly.
+                tx.execute(
+                    "UPDATE tasks SET status = 'received', blocked_reason = NULL WHERE id = ?1 AND status = 'blocked'",
+                    [task_id],
+                )?;
                 wakeup_triggered = true;
                 resumed_work_generation = Some(next_gen);
             }
@@ -1833,17 +1901,35 @@ pub(super) fn apply_leader_assist_decision(
                 )
             };
             contract["parent_task"] = json!(task_id);
-            contract["auth_handoff"] = json!({
-                "assist_id": assist_id,
-                "assist_version": assist_version,
-                "mode": handoff_mode,
-                "identity_id": pending["identity"]["id"],
-                "identity_alias": pending["identity"]["alias"],
-                "target_origin": pending["target_origin"],
-                "issued_by_role": "test-leader",
-                "leader_generation": generation,
-                "leader_instruction": objective,
-            });
+            if matches!(mode, "provide_decision" | "provide_material") {
+                contract["leader_guidance"] = json!({
+                    "assist_id": assist_id,
+                    "assist_version": assist_version,
+                    "resolution_mode": mode,
+                    "note": pending["verification_summary"],
+                    "issued_by_role": "test-leader",
+                    "leader_generation": generation,
+                    "leader_instruction": objective,
+                });
+            } else {
+                contract["auth_handoff"] = json!({
+                    "assist_id": assist_id,
+                    "assist_version": assist_version,
+                    "mode": handoff_mode,
+                    "identity_id": pending["identity"]["id"],
+                    "identity_alias": pending["identity"]["alias"],
+                    "target_origin": pending["target_origin"],
+                    "issued_by_role": "test-leader",
+                    "leader_generation": generation,
+                    "leader_instruction": objective,
+                });
+            }
+            if contract["kind"] == "agent-exec-v1"
+                && let Some(ws) = manifest["workspace_id"].as_str()
+                && let Ok(skill_manifest) = super::workspace_skills::resolve_workspace_skills(tx, ws)
+            {
+                contract["workspace_skill_manifest"] = skill_manifest;
+            }
             let activity_key = format!("browser-followup-leader-assist-{work_id}-v{assist_version}-g{generation}");
             super::master_case_planning::issue_activity_worker(
                 tx,

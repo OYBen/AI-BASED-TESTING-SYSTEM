@@ -858,18 +858,320 @@ fn browser_feedback(tx:&Transaction<'_>,root:&std::path::Path,work:i64,runner:&s
     let report:Value=serde_json::from_slice(&bytes)?;
     let obs=&report["observations"];
     let contract:Value=serde_json::from_str(&spec)?;
-    if report["execution_kind"]!="browser_exploration" || report["task_id"]!=child || report["attempt_id"]!=attempt
+    let exec_kind = report["execution_kind"].as_str().unwrap_or("");
+    let contract_kind = contract["kind"].as_str().unwrap_or("");
+    let kind_ok = match (exec_kind, contract_kind) {
+        ("browser_exploration", "workbench-explore-v1") => report["outcome"] == "inconclusive",
+        ("agent_exec_v1", "agent-exec-v1") => matches!(report["outcome"].as_str(), Some("inconclusive" | "passed" | "failed")),
+        _ => false,
+    };
+    if !kind_ok || report["task_id"]!=child || report["attempt_id"]!=attempt
         || report["runner_id"]!=runner || report["generation"]!=generation || report["role_id"]!="test-worker"
-        || report["outcome"]!="inconclusive" || obs["plan_digest"]!=plan || contract["plan_digest"]!=plan
+        || obs["plan_digest"]!=plan || contract["plan_digest"]!=plan
         || contract["work_id"]!=work || digest(&bytes)!=file.digest {return Err(STALE)}
     let prior:Option<String>=tx.query_row("SELECT json_extract(report,'$.decision') FROM browser_assessments WHERE work_id=? ORDER BY generation DESC LIMIT 1",[work],|r|r.get(0)).optional()?;
-    Ok(Some(json!({"requirements":contract["requirements"].as_array().cloned().unwrap_or_default(),
-        "prior":serde_json::from_str::<Value>(prior.as_deref().unwrap_or("null"))?,"planning_kind":"browser_review","case":case,"version":version,"task":task,
-        "work":work,"child":child,"attempt":attempt,"digest":file.digest,"plan_digest":plan,
-        "plan":serde_json::from_str::<Value>(&proposal)?,"observations":obs})))
+    let planning_kind = if exec_kind == "agent_exec_v1" { "agent_exec_review" } else { "browser_review" };
+    Ok(Some(json!({
+        "requirements": contract["requirements"].as_array().cloned().unwrap_or_default(),
+        "prior": serde_json::from_str::<Value>(prior.as_deref().unwrap_or("null"))?,
+        "planning_kind": planning_kind,
+        "execution_kind": exec_kind,
+        "contract_kind": contract_kind,
+        "objective": contract["objective"],
+        "target": contract["target"],
+        "reference_urls": contract["reference_urls"],
+        "case": case, "version": version, "task": task, "work": work,
+        "child": child, "attempt": attempt, "digest": file.digest, "plan_digest": plan,
+        "plan": serde_json::from_str::<Value>(&proposal)?,
+        "observations": obs,
+    })))
+}
+
+/// ARCH-01: Zero-black-hole settlement when Leader review lands on `blocked` with no open
+/// runtime assist and no active child worker. Transitions task to `status='blocked'`, records
+/// explicit `blocked_reason`, and opens a `decision` runtime assist so Workbench & DingTalk
+/// surface the blockage cleanly instead of falling into a false `stalled_in_progress` state.
+fn settle_leader_blocked(
+    tx: &Transaction<'_>,
+    task: i64,
+    work: i64,
+    attempt: i64,
+    decision: &Value,
+    now: i64,
+) -> Res<()> {
+    let has_open_assist: bool = tx
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM runtime_assist_requests
+                WHERE task_id = ?1 AND state IN ('pending', 'in_progress', 'verifying', 'interrupted')
+             )",
+            [task],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let has_active_child: bool = tx
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM master_case_activity_workers a
+                JOIN tasks ct ON ct.id = a.task_id
+                WHERE a.work_id = ?1 AND ct.status IN ('received', 'ready', 'claimed', 'loaded', 'running')
+             )",
+            [work],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if has_open_assist || has_active_child {
+        return Ok(());
+    }
+    let detail = decision["gaps"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| decision["summary"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("Leader 复核判定当前无法继续推进，需人工确认或调整测试条件");
+    let clipped: String = detail.chars().take(280).collect();
+    let blocked_reason = format!("Leader 复核阻塞：{clipped}");
+    tx.execute(
+        "UPDATE tasks SET status = 'blocked', blocked_reason = ?1 WHERE id = ?2 AND status = 'received'",
+        params![blocked_reason, task],
+    )?;
+    super::event(tx, task, None, "leader_result_blocked", now)?;
+    let _ = super::runtime_assist::open_or_merge_decision_assist_in_tx(
+        tx,
+        task,
+        Some(attempt),
+        &blocked_reason,
+        now,
+    )?;
+    Ok(())
+}
+
+/// ARCH-02: Generic Leader review for `agent-exec-v1` (zero hardcoded page routes or action whitelists).
+/// Validates objective host-side provenance (`observations.provenance.tool_calls`) and verifiable
+/// check evidence rather than hardcoded `#tasks` steps.
+fn review_agent_exec(
+    tx: &Transaction<'_>,
+    manifest: &Value,
+    item: Value,
+    answer: Value,
+    generation: i64,
+    now: i64,
+) -> Res<Value> {
+    let number = |k: &str| item[k].as_i64().ok_or(STALE);
+    let (task, work, attempt) = (number("task")?, number("work")?, number("attempt")?);
+    let decision = &answer["decision"];
+    let choice = decision["choice"].as_str().ok_or(BAD)?;
+    if item["attempt"] != answer["attempt"]
+        || item["digest"] != answer["digest"]
+        || answer["status"] != "completed"
+        || !["thread", "turn"].iter().all(|k| answer[*k].as_str().is_some_and(|s| valid_text(s, 160)))
+        || !matches!(choice, "report" | "blocked" | "retest")
+        || !["summary", "gaps", "next"].iter().all(|k| decision[*k].as_str().is_some_and(|s| valid_text(s, 1600)))
+        || decision.as_object().map(|m| m.len()) != Some(6)
+    {
+        return Err(BAD);
+    }
+    super::task_lifecycle::ensure_dispatch(tx, task)?;
+    super::master_case_planning::verify_work(tx, work, task, manifest)?.ok_or(STALE)?;
+
+    let obs = &item["observations"];
+    let checks = obs["checks"].as_array().cloned().unwrap_or_default();
+    let reqs = item["requirements"].as_array().cloned().unwrap_or_default();
+    let verdicts = decision["verdicts"].as_array().ok_or(BAD)?;
+    let next = decision["requirements"].as_array().ok_or(BAD)?;
+    if choice != "retest" && !next.is_empty() {
+        return Err(BAD);
+    }
+
+    // Objective host-side provenance: Worker cannot fabricate a pass without real host-observed tool calls.
+    let host_tool_calls = obs["provenance"]["tool_calls"]
+        .as_array()
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let has_host_provenance = host_tool_calls > 0;
+    let login_required = obs["login_required"] == true || obs["reason"].as_str() == Some("login_required");
+
+    let mut verified = 0usize;
+    let mut defect = false;
+    let mut any_missing = false;
+    if !reqs.is_empty() {
+        if verdicts.len() != reqs.len() {
+            return Err(BAD);
+        }
+        for req in &reqs {
+            let v = verdicts.iter().find(|v| v["key"] == req["key"]).ok_or(BAD)?;
+            if !v["evidence"].as_str().is_some_and(|s| valid_text(s, 1600)) {
+                return Err(BAD);
+            }
+            match v["status"].as_str() {
+                Some("missing") => any_missing = true,
+                Some("defect") => {
+                    defect = true;
+                    if has_host_provenance {
+                        verified += 1;
+                    }
+                }
+                Some("met") => {
+                    if has_host_provenance {
+                        verified += 1;
+                    }
+                }
+                _ => return Err(BAD),
+            }
+        }
+    } else {
+        for v in verdicts {
+            if !v["key"].as_str().is_some_and(|s| valid_text(s, 64))
+                || !v["evidence"].as_str().is_some_and(|s| valid_text(s, 1600))
+            {
+                return Err(BAD);
+            }
+            match v["status"].as_str() {
+                Some("missing") => any_missing = true,
+                Some("defect") => {
+                    defect = true;
+                    if has_host_provenance {
+                        verified += 1;
+                    }
+                }
+                Some("met") => {
+                    if has_host_provenance {
+                        verified += 1;
+                    }
+                }
+                _ => return Err(BAD),
+            }
+        }
+    }
+
+    let total_items = if !reqs.is_empty() { reqs.len() } else { verdicts.len() };
+    let ready = has_host_provenance
+        && !login_required
+        && obs["observed"] == true
+        && !checks.is_empty()
+        && total_items > 0
+        && !any_missing
+        && verified == total_items;
+
+    let mut action = if choice == "report" && !ready { "blocked" } else { choice };
+    if action == "retest" {
+        let mut keys = std::collections::HashSet::new();
+        if next.is_empty() || next.len() > 12 {
+            return Err(BAD);
+        }
+        for r in next {
+            let key = r["key"].as_str().ok_or(BAD)?;
+            if !valid_text(key, 64)
+                || !keys.insert(key)
+                || !r["aim"].as_str().is_some_and(|s| valid_text(s, 640))
+                || !r["guidance"].as_str().is_some_and(|s| valid_text(s, 1200))
+            {
+                return Err(BAD);
+            }
+        }
+        let prior_children: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM master_case_activity_workers WHERE work_id = ?1",
+                [work],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let redundant_repeat = !reqs.is_empty()
+            && reqs.len() == next.len()
+            && reqs.iter().all(|r| {
+                next.iter()
+                    .any(|n| n["key"] == r["key"] && n["aim"] == r["aim"] && n["guidance"] == r["guidance"])
+            });
+        if login_required || prior_children >= 4 || redundant_repeat {
+            action = "blocked";
+        } else {
+            let spec: String = tx.query_row(
+                "SELECT expectation FROM browser_result_pending WHERE work_id=? AND attempt_id=?",
+                params![work, attempt],
+                |r| r.get(0),
+            )?;
+            let mut contract: Value = serde_json::from_str(&spec)?;
+            contract["retest_of"] = json!(attempt);
+            contract["requirements"] = json!(next);
+            contract["parent_task"] = json!(task);
+            if let Some(ws) = manifest["workspace_id"].as_str()
+                && let Ok(skill_manifest) = super::workspace_skills::resolve_workspace_skills(tx, ws)
+            {
+                contract["workspace_skill_manifest"] = skill_manifest;
+            }
+            let plan = item["plan_digest"].as_str().ok_or(STALE)?;
+            super::master_case_planning::issue_activity_worker(
+                tx,
+                work,
+                manifest,
+                &format!("browser-followup-{attempt}"),
+                decision["next"].as_str().ok_or(BAD)?,
+                &contract.to_string(),
+                plan,
+                now,
+            )?;
+        }
+    }
+
+    let outcome = if action != "report" {
+        "inconclusive"
+    } else if defect {
+        "failed"
+    } else {
+        "passed"
+    };
+    let hash: String = tx.query_row("SELECT digest FROM master_planning_work WHERE id=?", [work], |r| r.get(0))?;
+    let mut report = json!({
+        "actor": "test-leader",
+        "kind": "agent_exec_v1",
+        "task_id": task,
+        "work_id": work,
+        "generation": generation,
+        "attempt": attempt,
+        "child": item["child"],
+        "plan_digest": item["plan_digest"],
+        "evidence_digest": item["digest"],
+        "turn": answer["turn"],
+        "thread": answer["thread"],
+        "model": answer["model"],
+        "decision": decision,
+        "action": action,
+        "outcome": outcome,
+        "requirements": reqs,
+        "verified": verified,
+        "total": total_items,
+        "checks": checks,
+        "skill_receipts": obs["skill_receipts"],
+        "provenance_tool_calls": host_tool_calls,
+        "reviewed_at": now,
+    });
+    if action == "report" {
+        report["completed_at"] = json!(now);
+    }
+    tx.execute(
+        "INSERT INTO browser_fact_reviews VALUES(?,?,?,?,?,?,?,?)",
+        params![work, generation, attempt, hash, item["digest"].as_str(), action, report.to_string(), now],
+    )?;
+    super::event(tx, task, None, "leader_browser_result_reviewed", now)?;
+    if action == "report" {
+        if tx.execute("UPDATE tasks SET status='submitted',outcome=? WHERE id=? AND status='received'", params![outcome, task])? != 1 {
+            return Err(STALE);
+        }
+        tx.execute(
+            "INSERT INTO master_case_completions VALUES(?,?,?,?,?,?,?)",
+            params![number("case")?, number("version")?, task, work, attempt, report.to_string(), now],
+        )?;
+        super::event(tx, task, None, "leader_browser_report_completed", now)?;
+    } else if action == "blocked" {
+        settle_leader_blocked(tx, task, work, attempt, decision, now)?;
+    }
+    Ok(json!({"attempt": attempt, "action": action}))
 }
 
 fn review_browser(tx:&Transaction<'_>,manifest:&Value,item:Value,answer:Value,generation:i64,now:i64)->Res<Value>{
+    if item["planning_kind"] == "agent_exec_review" {
+        return review_agent_exec(tx, manifest, item, answer, generation, now);
+    }
     let number=|k:&str|item[k].as_i64().ok_or(STALE);
     let (task,work,attempt)=(number("task")?,number("work")?,number("attempt")?);
     let decision=&answer["decision"];
@@ -950,6 +1252,8 @@ fn review_browser(tx:&Transaction<'_>,manifest:&Value,item:Value,answer:Value,ge
         tx.execute("INSERT INTO master_case_completions VALUES(?,?,?,?,?,?,?)",
             params![number("case")?,number("version")?,task,work,attempt,report.to_string(),now])?;
         super::event(tx,task,None,"leader_browser_report_completed",now)?;
+    } else if action == "blocked" {
+        settle_leader_blocked(tx, task, work, attempt, decision, now)?;
     }
     Ok(json!({"attempt":attempt,"action":action}))
 }

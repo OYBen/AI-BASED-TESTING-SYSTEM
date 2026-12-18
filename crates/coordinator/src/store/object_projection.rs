@@ -293,7 +293,7 @@ pub(crate) fn project_task_summary(
             "SELECT CASE
                 WHEN e.status = 'submitted'
                  AND e.outcome = 'inconclusive'
-                 AND json_extract(e.checkpoint, '$.execution_kind') = 'browser_exploration'
+                 AND json_extract(e.checkpoint, '$.execution_kind') IN ('browser_exploration', 'agent_exec_v1')
                  AND json_extract(e.checkpoint, '$.browser_observation') = 'login_required'
                 THEN 1 ELSE 0 END
              FROM master_case_activity_workers a
@@ -369,8 +369,19 @@ pub(crate) fn project_task_summary(
             .unwrap_or(false)
     };
 
+    let (raw_task_status, blocked_reason): (Option<String>, Option<String>) = db
+        .query_row(
+            "SELECT status, blocked_reason FROM tasks WHERE id = ?1",
+            [task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .unwrap_or(None)
+        .unwrap_or((None, None));
+    let is_task_blocked = raw_task_status.as_deref() == Some("blocked");
+
     if matches!(effective_status.as_str(), "in_progress" | "pending_dispatch")
-        && (has_browser_assist || has_open_clarification)
+        && (has_browser_assist || has_open_clarification || is_task_blocked)
     {
         effective_status = "waiting".to_owned();
     }
@@ -385,6 +396,12 @@ pub(crate) fn project_task_summary(
         }))
     } else if latest_non_login_assist_kind.as_deref() == Some("material") {
         Some(json!({"code": "awaiting_material", "label": "待补齐材料"}))
+    } else if latest_non_login_assist_kind.as_deref() == Some("decision") || is_task_blocked {
+        Some(json!({
+            "code": "blocked",
+            "label": "已阻塞（待处理）",
+            "reason": blocked_reason,
+        }))
     } else if has_open_clarification {
         Some(json!({"code": "awaiting_clarification", "label": "待补充澄清"}))
     } else {
@@ -498,6 +515,7 @@ pub(crate) fn project_task_summary(
         "draining": draining != 0,
         "offline_reconcile_available": offline_reconcile_available,
         "action_badge": action_badge,
+        "blocked_reason": blocked_reason,
         "quality_verdict": quality_verdict,
         "owner": owner,
         "progress_activity": progress_activity,
@@ -585,6 +603,8 @@ fn compute_progress_activity(
         effective_status_label(effective_status)
     } else if action_badge_code == Some("awaiting_assist") {
         "等待登录协助"
+    } else if action_badge_code == Some("blocked") {
+        "已阻塞（待处理后恢复）"
     } else if matches!(action_badge_code, Some("awaiting_material" | "awaiting_clarification")) {
         "等待补充材料或澄清"
     } else if effective_status == "pending_dispatch" {
@@ -1147,5 +1167,28 @@ mod tests {
         let done = project_task_summary(&store.db, 21, "探索工作台", None, 310).unwrap();
         assert_eq!(done["effective_status"], "completed");
         assert!(done["action_badge"].is_null());
+    }
+
+    #[test]
+    fn arch_01_blocked_task_projects_blocked_badge_and_never_stalls() {
+        let (_tmp, store) = open_store();
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO workspaces(id,organization_id) VALUES('ws1','org1');
+                 INSERT INTO workspace_projects(workspace_id,id,display_name) VALUES('ws1','p1','项目一');
+                 INSERT INTO tasks(id,project_id,source,external_id,objective,status,blocked_reason,created_at,role_id)
+                 VALUES(46,'p1','master','ext-46','测试持续改进特性','blocked','Leader 复核阻塞：需人工确认前置条件',100,'test-leader');
+                 INSERT INTO task_scopes(task_id,workspace_id,delivery_project_id,origin_workspace_id,origin_delivery_project_id,scope_version)
+                 VALUES(46,'ws1','p1','ws1','p1',1);",
+            )
+            .unwrap();
+        // Even 20 minutes (1200s) after creation with no lease, blocked task MUST NOT project as stalled!
+        let proj = project_task_summary(&store.db, 46, "测试持续改进特性", None, 1300).unwrap();
+        assert_eq!(proj["effective_status"], "waiting");
+        assert_eq!(proj["action_badge"]["code"], "blocked");
+        assert_eq!(proj["blocked_reason"], "Leader 复核阻塞：需人工确认前置条件");
+        assert_eq!(proj["progress_activity"]["stalled"], false);
+        assert_eq!(proj["progress_activity"]["stage_label"], "已阻塞（待处理后恢复）");
     }
 }
