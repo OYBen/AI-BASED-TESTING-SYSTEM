@@ -3808,7 +3808,7 @@
       options.map(t=>'<option value="'+esc(t.id)+'"'+(String(t.id)===String(task)?" selected":"")+'>'+esc("#"+t.id+" · "+(t.name||"任务"))+'</option>').join("")+
       '</select></div>'+(enabled?'<input id="av-task-filter" class="form-control" type="search" placeholder="按编号或名称查找" aria-label="查找任务">':
       '<small>'+(pending?"从 Master 选择受理号":"选择具体项目或直属任务后可筛选任务")+'</small>')+
-      (project&&!avLegacy()?'<a href="'+esc(tools.href)+'">项目协作与待办</a>':"")+'</section>';
+      (project&&!avLegacy()?'<a class="btn btn-outline-secondary btn-sm" href="'+esc(tools.href)+'">项目协作与待办</a>':"")+'</section>';
   }
   region.addEventListener("input",e=>{
     if(e.target.id!=="av-task-filter") return;
@@ -4173,7 +4173,7 @@
     return url;
   }
   function observationButton(action,label,id=""){
-    return '<button type="button" class="btn btn-outline-secondary" data-observation-action="'+action+
+    return '<button type="button" class="btn btn-outline-secondary btn-sm" data-observation-action="'+action+
       '" data-observation-id="'+esc(id)+'">'+esc(label)+'</button>';
   }
   function observationScopeText(row){
@@ -4190,26 +4190,26 @@
       const back=observationLink({focus:observationId(row.id)});
       const url=catalogUrl("task",{workspace:workspaceId,task:row.task_id,
         [workbenchReturnParam]:back.pathname+back.search+back.hash});
-      links.push('<a href="'+esc(url.href)+'">打开任务 '+esc(row.task_uuid||row.task_id)+'</a>');
+      links.push('<a class="btn btn-outline-secondary btn-sm" href="'+esc(url.href)+'">打开任务 '+esc(row.task_uuid||row.task_id)+'</a>');
     }
-    if(row.case_id) links.push('<a href="'+esc(observationLink({case_id:row.case_uuid||row.case_id,offset:null}).href)+
+    if(row.case_id) links.push('<a class="btn btn-outline-secondary btn-sm" href="'+esc(observationLink({case_id:row.case_uuid||row.case_id,offset:null}).href)+
       '">查看办件 '+esc(row.case_uuid||row.case_id)+' 的记录</a>');
     const detail=row.detail;
     const intake=detail?.intake_key||detail?.context?.intake_key;
     if(/^[a-f0-9]{64}$/.test(intake??"")&&existingId(detail?.item_ordinal)){
       const source=catalogUrl("master-attribution",{workspace:workspaceId});
       source.hash="master-attribution/"+intake+"/"+detail.item_ordinal;
-      links.push('<a href="'+esc(source.href)+'">打开原消息分项</a>');
+      links.push('<a class="btn btn-outline-secondary btn-sm" href="'+esc(source.href)+'">打开原消息分项</a>');
     }
-    return links.length?'<div class="cluster">'+links.join("")+'</div>':"";
+    return links.length?'<div class="cluster av-detail-actions">'+links.join("")+'</div>':"";
   }
   function observationResults(){
     const view=observations,context=observationContext();
     if(!context||!view||!observationCurrent(view)||view.loading) return '<p role="status">正在读取当前范围的记录…</p>';
     if(view.error) return '<p role="alert">'+esc(view.error)+'</p>'+observationButton("retry","重试");
-    const rows=view.rows.map(row=>[esc(row.title||"未命名记录")+(row.case_uuid?'<small class="d-block text-break">受理 '+esc(row.case_uuid)+"</small>":"")+(row.kind==="config"?'<small class="d-block">'+esc(row.config_version)+"</small>":""),esc(observationDate(row.at)),
-      esc(avRole(row)||"未确认"),esc(row.stage||"未确认"),esc(observationScopeText(row)),
-      observationButton("open","查看",observationId(row.id))]);
+    const rows=view.rows.map(row=>[esc(row.title||"未命名记录")+(row.case_uuid?'<small class="d-block text-break text-secondary">受理 '+esc(row.case_uuid)+"</small>":"")+(row.kind==="config"?'<small class="d-block text-secondary">版本 '+esc(row.config_version)+"</small>":""),'<span class="col-time">'+esc(observationDate(row.at))+'</span>',
+      '<span class="col-nowrap">'+esc(avRole(row)||"未确认")+'</span>','<span class="col-nowrap">'+esc(row.stage||"未确认")+'</span>',esc(observationScopeText(row)),
+      '<span class="col-nowrap">'+observationButton("open","查看",observationId(row.id))+'</span>']);
     const previous=Math.max(0,context.offset-50);
     const noData=Object.values(context.filters).some(Boolean)?"没有匹配当前筛选条件的记录。":{
       log:"当前范围暂无可查看的工作记录。",
@@ -4238,7 +4238,7 @@
       field("agent","智能体")+field("stage","阶段")+field("case_id","办件编号")+
       '<details class="observation-dates"'+(filters.from||filters.to?' open':'')+'><summary>时间范围</summary><div>'+
       field("from","开始时间","datetime-local")+field("to","结束时间","datetime-local")+'</div></details>'+
-      '<div class="cluster"><button class="btn btn-primary" type="submit">筛选</button><a href="'+esc(observationLink(
+      '<div class="cluster"><button class="btn btn-primary btn-sm" type="submit">筛选</button><a class="btn btn-outline-secondary btn-sm" href="'+esc(observationLink(
         Object.fromEntries([...observationFilters,"offset"].map(key=>[key,null]))).href)+'">清除筛选</a></div></form>'+
       '<div id="agent-observation-results">'+observationResults()+'</div></div></section><section id="cl-panel" class="card workbench-directory"></section>';
   }
@@ -4314,7 +4314,7 @@
     if(!row) return empty("选择工作后可查看详情。")+(v.context.scope.project==="__unassigned__"?'<a href="'+esc(catalogUrl("project-workbench",{observe_kind:"log"}).href)+'">已归属的办件请在工作空间全部按受理号查询</a>':"");
     const header='<small class="text-break">'+esc(avLabel(row))+(row.session_id?' · 会话 '+esc(row.session_id):' · 未关联会话')+'</small>'+
       '<h3>'+esc(selected?row.title:row.work_name||avLabel(row))+'</h3>';
-    const locate=row.project_id&&!v.context.scope.project&&agentProjects().some(p=>p.id===row.project_id)?'<a href="'+esc(catalogUrl("project-workbench",{project:row.project_id,observe_event:row.id}).href)+'">进入所属项目</a>':"";
+    const locate=row.project_id&&!v.context.scope.project&&agentProjects().some(p=>p.id===row.project_id)?'<a class="btn btn-outline-secondary btn-sm" href="'+esc(catalogUrl("project-workbench",{project:row.project_id,observe_event:row.id}).href)+'">进入所属项目</a>':"";
     if(row.kind==="config") return avButton("back","","返回工作详情")+header+
       terms([["角色",avRole(row)],["关联事件时间",observationDate(row.at)],["配置版本",row.config_version],["摘要",row.config_digest]])+
       '<h3>当次配置</h3>'+(detail.manifest?.type==="execution_policy"?
@@ -4329,16 +4329,16 @@
     ]):memory?.recent!=null?terms([["本轮记忆","最近 "+memory.recent+" 条 / 可见 "+memory.visible+" 条"],["关联任务",String(memory.assigned)] ]):"";
     if(!selected) return header+resumeInfo+terms([["经办",avRole(row)],["状态",avState(row)],["阶段",row.stage],
       ["最近事件",row.title],["待办",detail.context?.pending||(row.work_status==="waiting_project"?"项目归属":"未确认")],["下一步",detail.context?.next_step||(row.work_status==="waiting_project"?"等待原会话答复":"未确认")]])+
-      avBasis(row,false)+observationLinks(row)+locate;
+      avBasis(row,false)+observationLinks(row)+(locate?'<div class="cluster av-detail-actions">'+locate+'</div>':"");
     const related=observationRelated(row).map(([title,id])=>observationButton("open",title+" · "+id,id)).join("");
     return avButton("back","","返回工作详情")+header+resumeInfo+
-      '<p>'+esc("事件 #"+row.id+" · "+observationDate(row.at)+" · "+avRole(row))+'</p>'+
+      '<p class="text-secondary small">'+esc("事件 #"+row.id+" · "+observationDate(row.at)+" · "+avRole(row))+'</p>'+
       terms([["阶段",row.stage],["决定或结果",clText(detail.output)],["说明",detail.reason||"未确认"]])+avBasis(row,true)+
       '<details><summary>知识、记忆、技能和配置</summary>'+observationFacts(row)+
       terms([["配置版本",row.config_version||"当时未留存"],["配置摘要",row.config_digest]])+
       (row.config_version?observationButton("compare","选择历史配置进行比较"):"")+'</details>'+
       '<details><summary>原始输入与上下文</summary><pre>'+esc(JSON.stringify({input:detail.input,context:detail.context},null,2))+'</pre></details>'+
-      observationLinks(row)+locate+'<div class="cluster"><a href="'+esc(observationLink({event:row.id}).href)+'">事件链接</a>'+related+'</div>';
+      observationLinks(row)+'<div class="cluster av-detail-actions">'+locate+'<a class="btn btn-outline-secondary btn-sm" href="'+esc(observationLink({event:row.id}).href)+'">事件链接</a>'+related+'</div>';
   }
   function avColumns(v){
     const rows=v?.all||[],agents=avGroup(rows.filter(r=>r.work_key),avKey);
@@ -4379,9 +4379,9 @@
     const previous=region.querySelector("#av-records");
     const expanded=previous?.dataset.viewKey===ctx.key ? previous.open :
       search.has("observe_kind")||search.has("observe_focus")||search.has("observe_offset")||observationFilters.some(k=>search.has("observe_"+k));
-    return '<form id="av-case-find" class="d-flex gap-2 align-items-center my-2"><label for="av-number">受理号</label>'+
+    return '<form id="av-case-find" class="d-flex gap-2 align-items-center my-2"><label class="form-label mb-0 col-nowrap" for="av-number">受理号</label>'+
       '<input id="av-number" class="form-control" style="max-width:26rem;min-width:0;flex:1" placeholder="输入受理 UUID 或旧编号" maxlength="40" value="'+esc(caseDraft?.key===location.href?caseDraft.value:ctx.filters.case_id)+'">'+
-      '<button type="submit" class="btn btn-primary">定位办件</button><button class="btn" type="reset">清除</button></form>'+
+      '<button type="submit" class="btn btn-primary btn-sm">定位办件</button><button class="btn btn-outline-secondary btn-sm" type="reset">清除</button></form>'+
       '<div class="projects-agent-layout agent-view-grid" id="av-grid">'+
       '<section class="projects-agent-rail"><header class="projects-agent-heading"><h2>智能体</h2></header><div class="agent-view-scroll" tabindex="0"></div></section>'+
       '<section class="projects-agent-session"><header class="projects-agent-heading">'+avButton("current","","当前工作",true)+avButton("history","","历史会话")+
@@ -5220,7 +5220,7 @@
         '<div class="agent-view-scroll" tabindex="0" aria-label="工作详情内容">'+detailBody+materials+
         runtimeSourceLinks(data.runtime_authorization_requests)+
         '<div id="agent-observation-context">'+observationContextBody()+'</div></div></section>'+
-        '</div>'+renderObservationRecords()+
+        '</div><details id="av-records" class="mt-3"'+(new URLSearchParams(location.search).has("observe_kind")?' open':'')+'><summary>工作日志与记录</summary>'+renderObservationRecords()+'</details>'+
         (new URLSearchParams(location.search).has("log_open")?renderAgentWorkLog(project):"")+'</div>';
     },false,target);
   }
