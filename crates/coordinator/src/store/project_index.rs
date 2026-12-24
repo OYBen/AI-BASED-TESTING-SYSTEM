@@ -10,7 +10,16 @@ use std::{
 };
 type Docs = BTreeMap<String, String>;
 type Scope = (String, String, String);
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    Native,
+    Shadow,
+    #[default]
+    Rank,
+    Withdraw,
+}
+#[derive(Clone, PartialEq, Deserialize)]
 struct Config {
     endpoint: String,
     private_http_origin: Option<String>,
@@ -19,6 +28,10 @@ struct Config {
     subject: String,
     prefix: String,
     sources: Vec<i64>,
+    #[serde(default)]
+    knowledge_mode: Mode,
+    #[serde(default)]
+    memory_mode: Mode,
 }
 #[derive(Default, Serialize, Deserialize)]
 struct State {
@@ -26,6 +39,10 @@ struct State {
     pending: BTreeSet<String>,
     known: BTreeSet<String>,
     ready: BTreeSet<String>,
+    #[serde(default)]
+    hashes: Docs,
+    #[serde(default)]
+    blocked: BTreeSet<String>,
     counts: Value,
 }
 struct Service {
@@ -163,6 +180,13 @@ impl Store {
     }
 }
 impl Service {
+    fn mode(&self, mem: bool) -> Mode {
+        if mem {
+            self.cfg.memory_mode
+        } else {
+            self.cfg.knowledge_mode
+        }
+    }
     fn open() -> Option<Self> {
         let dir = home()?;
         let cfg = cfg()?;
@@ -286,89 +310,175 @@ impl Service {
     async fn sync(&self, store: SharedStore) -> Option<()> {
         let mut s = self.state()?;
         for mem in [false, true] {
+            let mode = self.mode(mem);
+            let field = if mem { "memory" } else { "knowledge" };
+            if mode == Mode::Native || mode == Mode::Withdraw && !s.owned.contains(&self.path(mem))
+            {
+                s.counts[field] = json!({"mode":"native","present":null});
+                self.save(&s)?;
+                continue;
+            }
+            s.blocked.insert(field.into());
+            self.save(&s)?;
             self.ensure(&mut s, mem).await?;
             let c = self.cfg.clone();
             let (k, m) = stored_read(store.clone(), move |db, now| db.sources(&c, now))
                 .await
                 .ok()?;
-            let docs = if mem { m } else { k };
-            let path = self.path(mem);
-            let mut seen = BTreeSet::new();
-            for page in 0..100 {
-                let v = self
-                    .get(&format!("{path}/documents?limit=100&offset={}", 100 * page))
-                    .await?;
-                let rows = v["documents"]
-                    .as_array()
-                    .or_else(|| v["items"].as_array())?;
-                let prior = seen.len();
-                for r in rows {
-                    seen.insert(
-                        r["document_id"]
-                            .as_str()
-                            .or_else(|| r["id"].as_str())?
-                            .to_string(),
-                    );
-                }
-                if rows.len() < 100 {
-                    break;
-                }
-                if seen.len() == prior {
-                    return None;
-                }
+            let docs = if mode == Mode::Withdraw {
+                Docs::new()
+            } else if mem {
+                m
+            } else {
+                k
+            };
+            if cfg().as_ref() != Some(&self.cfg) {
+                return None;
             }
-            let field = if mem { "memory" } else { "knowledge" };
-            let prefix = format!("{field}:");
-            for id in &seen {
-                let key = format!("{prefix}{id}");
-                if !s.known.contains(&key) {
+            self.reconcile(&mut s, mem, &docs, Some(store.clone()))
+                .await?;
+        }
+        Some(())
+    }
+    async fn reconcile(
+        &self,
+        s: &mut State,
+        mem: bool,
+        docs: &Docs,
+        store: Option<SharedStore>,
+    ) -> Option<()> {
+        let mut remote = Docs::new();
+        let path = self.path(mem);
+        let mut seen = BTreeSet::new();
+        for page in 0..100 {
+            let v = self
+                .get(&format!("{path}/documents?limit=100&offset={}", 100 * page))
+                .await?;
+            let rows = v["documents"]
+                .as_array()
+                .or_else(|| v["items"].as_array())?;
+            let prior = seen.len();
+            for r in rows {
+                if mem {
+                    remote.insert(r["id"].as_str()?.into(), r["content_hash"].as_str()?.into());
+                }
+                seen.insert(
+                    r["document_id"]
+                        .as_str()
+                        .or_else(|| r["id"].as_str())?
+                        .to_string(),
+                );
+            }
+            if rows.len() < 100 {
+                break;
+            }
+            if seen.len() == prior || page == 99 {
+                return None;
+            }
+        }
+        let field = if mem { "memory" } else { "knowledge" };
+        let prefix = format!("{field}:");
+        for id in &seen {
+            let key = format!("{prefix}{id}");
+            if !s.known.contains(&key) {
+                return None;
+            }
+            if store.is_some() && cfg().as_ref() != Some(&self.cfg) {
+                return None;
+            }
+            if !docs.contains_key(id) {
+                self.call(
+                    Method::DELETE,
+                    &format!("{path}/documents/{id}"),
+                    Value::Null,
+                )
+                .await?;
+                if !self.get(&format!("{path}/documents/{id}")).await?.is_null() {
                     return None;
                 }
-                if !docs.contains_key(id) {
-                    self.call(
-                        Method::DELETE,
-                        &format!("{path}/documents/{id}"),
-                        Value::Null,
-                    )
-                    .await?;
-                    s.known.remove(&key);
-                    s.ready.remove(&key);
-                    s.pending.remove(&key);
+                s.hashes.remove(&key);
+                s.known.remove(&key);
+                s.ready.remove(&key);
+                s.pending.remove(&key);
+            } else {
+                let hash = digest(docs.get(id)?.as_bytes());
+                if mem {
+                    if remote.get(id) != Some(&hash) {
+                        return None;
+                    }
                 } else {
-                    s.ready.insert(key.clone());
-                    s.pending.remove(&key);
+                    let res = self
+                        .http
+                        .get(format!(
+                            "{}/v1/default/{path}/documents/{id}/file",
+                            self.cfg.endpoint
+                        ))
+                        .bearer_auth(self.token.trim())
+                        .send()
+                        .await
+                        .ok()?
+                        .error_for_status()
+                        .ok()?;
+                    if res.content_length().is_some_and(|n| n > 65536)
+                        || digest(&res.bytes().await.ok()?) != hash
+                    {
+                        return None;
+                    }
                 }
+                s.hashes.insert(key.clone(), hash);
+                s.ready.insert(key.clone());
+                s.pending.remove(&key);
             }
-            let mut items = vec![];
-            for (id, text) in &docs {
-                let key = format!("{prefix}{id}");
-                if !seen.contains(id) {
-                    s.ready.remove(&key);
-                }
-                if !s.known.contains(&key) && items.len() < 32 {
-                    s.known.insert(key.clone());
-                    s.pending.insert(key);
-                    items.push(if mem {
-                        json!({"document_id":id,"content":text})
-                    } else {
-                        json!({"document_id":id,"text":text})
-                    });
-                }
+        }
+        let mut items = vec![];
+        if let Some(store) = store {
+            let c = self.cfg.clone();
+            let (k, m) = stored_read(store, move |db, now| db.sources(&c, now))
+                .await
+                .ok()?;
+            if cfg().as_ref() != Some(&self.cfg)
+                || self.mode(mem) != Mode::Withdraw && (if mem { &m } else { &k }) != docs
+            {
+                return None;
             }
-            s.counts[field] = json!({"eligible":docs.len(),"present":docs.keys().filter(|id|seen.contains(*id)).count(),"pending":s.pending.iter().filter(|x|x.starts_with(&prefix)).count()});
-            self.save(&s)?;
-            if !items.is_empty() {
-                let (op, body) = if mem {
-                    ("memories", json!({"async":true,"items":items}))
+        }
+        s.ready
+            .retain(|k| !k.starts_with(&prefix) || seen.contains(&k[prefix.len()..]));
+        for (id, text) in docs {
+            let key = format!("{prefix}{id}");
+            if !seen.contains(id) {
+                s.ready.remove(&key);
+            }
+            if !s.known.contains(&key) && items.len() < 32 {
+                s.known.insert(key.clone());
+                s.pending.insert(key);
+                items.push(if mem {
+                    json!({"document_id":id,"content":text})
                 } else {
-                    ("ingest", json!({"items":items}))
-                };
-                let reply = self
-                    .call(Method::POST, &format!("{path}/{op}"), body)
-                    .await?;
-                if reply.is_null() {
-                    return None;
-                }
+                    json!({"document_id":id,"text":text})
+                });
+            }
+        }
+        if s.known
+            .iter()
+            .filter(|k| k.starts_with(&prefix))
+            .all(|k| s.ready.contains(k) && !s.pending.contains(k))
+        {
+            s.blocked.remove(field);
+        }
+        s.counts[field] = json!({"verified":!s.blocked.contains(field),"eligible":docs.len(),"present":docs.keys().filter(|id|seen.contains(*id)).count(),"pending":s.pending.iter().filter(|x|x.starts_with(&prefix)).count()});
+        self.save(s)?;
+        if !items.is_empty() {
+            let (op, body) = if mem {
+                ("memories", json!({"async":true,"items":items}))
+            } else {
+                ("ingest", json!({"items":items}))
+            };
+            let reply = self
+                .call(Method::POST, &format!("{path}/{op}"), body)
+                .await?;
+            if reply.is_null() {
+                return None;
             }
         }
         Some(())
@@ -388,7 +498,7 @@ pub(crate) async fn watch(store: SharedStore) {
 }
 pub(crate) struct Hits {
     identity: Scope,
-    pub memory: Vec<String>,
+    pub groups: Vec<Vec<String>>,
     pub knowledge: Vec<String>,
     pub status: String,
 }
@@ -397,10 +507,35 @@ impl Hits {
         self.identity.0 == w && self.identity.1 == p && self.identity.2 == a
     }
 }
-async fn search(r: &Service, mem: bool, q: &str) -> Option<Vec<String>> {
+fn permitted(state: &State, mem: bool, allowed: &BTreeSet<String>) -> bool {
+    let field = if mem { "memory" } else { "knowledge" };
+    let prefix = format!("{field}:");
+    !state.blocked.contains(field)
+        && state.known.iter().any(|x| x.starts_with(&prefix))
+        && state
+            .known
+            .iter()
+            .chain(&state.ready)
+            .chain(&state.pending)
+            .filter(|x| x.starts_with(&prefix))
+            .all(|x| {
+                allowed.contains(x)
+                    && state.known.contains(x)
+                    && state.ready.contains(x)
+                    && state.hashes.contains_key(x)
+                    && !state.pending.contains(x)
+            })
+}
+async fn search(
+    r: &Service,
+    mem: bool,
+    q: &str,
+    allowed: &BTreeSet<String>,
+) -> Option<Vec<Vec<String>>> {
     let path = r.path(mem);
     let state = r.state()?;
-    if !state.owned.contains(&path) {
+    if r.mode(mem) != Mode::Rank || !state.owned.contains(&path) || !permitted(&state, mem, allowed)
+    {
         return None;
     }
     let op = if mem { "memories/recall" } else { "search" };
@@ -447,48 +582,82 @@ async fn search(r: &Service, mem: bool, q: &str) -> Option<Vec<String>> {
         } else {
             vec![a["document_id"].as_str()?]
         };
-        for id in ids {
-            if state.ready.contains(&format!(
-                "{}:{id}",
-                if mem { "memory" } else { "knowledge" }
-            )) && !hits.iter().any(|x| x == id)
-            {
-                hits.push(id.to_owned());
-            }
+        if !ids.is_empty()
+            && ids.iter().all(|id| {
+                state.ready.contains(&format!(
+                    "{}:{id}",
+                    if mem { "memory" } else { "knowledge" }
+                ))
+            })
+        {
+            hits.push(ids.into_iter().map(str::to_owned).collect());
         }
         if hits.len() >= 6 {
             break;
         }
     }
-    Some(hits)
+    let after = r.state()?;
+    (after.hashes == state.hashes && permitted(&after, mem, allowed)).then_some(hits)
 }
-pub(crate) async fn lookup(identity: Scope, q: &str) -> Option<Hits> {
+pub(crate) async fn lookup(identity: Scope, q: &str, allowed: &BTreeSet<String>) -> Option<Hits> {
     let r = Service::open()?;
     if identity != scope(&r.cfg) || !safe(q) {
         return None;
     }
     let (m, k) = tokio::join!(
-        tokio::time::timeout(Duration::from_secs(8), search(&r, true, q)),
-        tokio::time::timeout(Duration::from_secs(8), search(&r, false, q))
+        tokio::time::timeout(Duration::from_secs(8), search(&r, true, q, allowed)),
+        tokio::time::timeout(Duration::from_secs(8), search(&r, false, q, allowed))
     );
     let (m, k) = (m.ok().flatten(), k.ok().flatten());
     let status = format!("memory={} knowledge={}", m.is_some(), k.is_some());
+    if cfg()? != r.cfg {
+        return None;
+    }
     Some(Hits {
         identity,
-        memory: m.unwrap_or_default(),
-        knowledge: k.unwrap_or_default(),
+        groups: m.unwrap_or_default(),
+        knowledge: k.unwrap_or_default().into_iter().flatten().collect(),
         status,
     })
 }
-pub(super) fn overview(ws:&str,project:Option<&str>,manager:bool)->Option<Value>{
- let c=cfg()?;
- if !manager||c.workspace!=ws||project.is_some_and(|p|p!=c.project){return None}
- let status=std::fs::read(home()?.join("health.json")).ok().and_then(|b|serde_json::from_slice::<Value>(&b).ok());
- Some(json!({"project":c.project,"prefix":c.prefix,"status":status}))
+pub(super) fn overview(ws: &str, project: Option<&str>, manager: bool) -> Option<Value> {
+    let c = cfg()?;
+    if !manager || c.workspace != ws || project.is_some_and(|p| p != c.project) {
+        return None;
+    }
+    let status = std::fs::read(home()?.join("health.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    Some(json!({"project":c.project,"prefix":c.prefix,"status":status}))
 }
 #[cfg(test)]
 mod tests {
- use super::*;
- #[test]fn no_secrets_in_index(){for t in ["token=xx","密码 abc","https://internal","bearer abc","a@x","sk-secret","12345678901"]{assert!(!safe(t))}assert!(safe("库存核对已验证"));}
- #[test]fn scoped(){let h=Hits{identity:("w".into(),"p".into(),"a".into()),memory:vec![],knowledge:vec![],status:String::new()};assert!(h.scope("w","p","a"));assert!(!h.scope("w","x","a"));assert!(!h.scope("w","p","b"));}
+    use super::*;
+    #[test]
+    fn no_secrets_in_index() {
+        for t in [
+            "token=xx",
+            "密码 abc",
+            "https://internal",
+            "bearer abc",
+            "a@x",
+            "sk-secret",
+            "12345678901",
+        ] {
+            assert!(!safe(t))
+        }
+        assert!(safe("库存核对已验证"));
+    }
+    #[test]
+    fn scoped() {
+        let h = Hits {
+            identity: ("w".into(), "p".into(), "a".into()),
+            groups: vec![],
+            knowledge: vec![],
+            status: String::new(),
+        };
+        assert!(h.scope("w", "p", "a"));
+        assert!(!h.scope("w", "x", "a"));
+        assert!(!h.scope("w", "p", "b"));
+    }
 }
