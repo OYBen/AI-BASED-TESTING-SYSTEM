@@ -889,13 +889,20 @@ mod tests {
             .db
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 126);
+        // Store::open applies all migrations, including project memory after the v126 profiles.
+        assert_eq!(ver, 132);
         let rules = active(&store.db, 1_700_000_000).unwrap();
         assert_eq!(rules.rules_version, "intake-profiles-v1");
         assert!(rules.profile("exploratory").is_some());
         assert!(rules.profile("targeted_verification").is_some());
         assert!(rules.profile("system_regression").is_some());
         assert!(rules.profile("incident_investigation").is_some());
+        drop(store);
+        let reopened = crate::store::Store::open(&dir.join("test.sqlite"), dir.join("ev")).unwrap();
+        let persisted = active(&reopened.db, 1_700_000_000).unwrap();
+        assert_eq!(persisted.rules_version, rules.rules_version);
+        reopened.db.prepare("SELECT work, revision, withdrawn FROM memory_versions").unwrap();
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
