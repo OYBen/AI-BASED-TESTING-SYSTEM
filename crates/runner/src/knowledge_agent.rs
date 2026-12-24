@@ -193,7 +193,7 @@ impl Session {
 }
 
 // Search is discovery only. Never emit document excerpts or adoption receipts here.
-fn search_entries(state:&Session,workspace:&Path,manifest:&Value,query:&str)->Option<Value>{
+fn search_entries(state:&Session,workspace:&Path,manifest:&Value,query:&str,ranking:&Value)->Option<Value>{
     let query=query.trim().to_lowercase();
     if query.is_empty() || query.chars().count()>160 {return None}
     let mut matches=Vec::new();
@@ -208,8 +208,11 @@ fn search_entries(state:&Session,workspace:&Path,manifest:&Value,query:&str)->Op
         let Ok(text)=String::from_utf8(bytes) else{continue};
         let name=entry["relative_path"].as_str()?.to_lowercase();
         let line=text.lines().position(|x|x.to_lowercase().contains(&query)).map(|x|x+1);
-        if line.is_none() && !name.contains(&query) && id!=&query {continue}
-        matches.push((!name.contains(&query),id,json!({"entry_id":id,"source_id":entry["source_id"],"path":entry["relative_path"],"first_matching_line":line,"commit":entry["commit"],"digest":entry["digest"]})));
+        let rank=ranking["references"].as_array().and_then(|rows|rows.iter().position(|r|
+            r["source_id"].as_str().and_then(|s|s.parse::<i64>().ok())==entry["source_id"].as_i64() &&
+            r["commit"]==entry["commit"] && r["relative_path"]==entry["relative_path"] && r["digest"]==entry["digest"]));
+        if line.is_none() && !name.contains(&query) && id!=&query && rank.is_none(){continue}
+        matches.push(((!name.contains(&query),rank.unwrap_or(usize::MAX)),id,json!({"entry_id":id,"source_id":entry["source_id"],"path":entry["relative_path"],"first_matching_line":line,"commit":entry["commit"],"digest":entry["digest"]})));
     }
     matches.sort_by_key(|v|(v.0,v.1));
     Some(json!({"matches":matches.into_iter().map(|v|v.2).collect::<Vec<_>>() }))
@@ -266,7 +269,11 @@ impl HostedKnowledge {
             let value=(||{
                 if call.is_empty() || self.searches.contains_key(call) || self.searches.len()>=MAX_CALLS{return None}
                 let before=self.coordinator.knowledge_for_attempt_id(self.attempt).ok()?;
-                let hits=search_entries(&self.state,&self.workspace,&before,args["entry_id"].as_str()?)?;
+                let query=args["entry_id"].as_str()?;
+                let ranking=if before["managed_search"]==true{
+                    self.coordinator.ranked_knowledge(self.attempt,query).unwrap_or_default()
+                }else{Value::Null};
+                let hits=search_entries(&self.state,&self.workspace,&before,query,&ranking)?;
                 let after=self.coordinator.knowledge_for_attempt_id(self.attempt).ok()?;
                 (before["generation"].is_string() && before["generation"]==after["generation"] && before["repositories"]==after["repositories"]).then_some(hits)
             })();
@@ -366,11 +373,18 @@ mod tests {
             {"relative_path":"knowledge/note.txt","path":"knowledge/note.txt","digest":digest,"kind":"knowledge"}
         ]}]);
         let mut session = Session::from_entries(mounted.as_array().unwrap());
-        let hits=search_entries(&session,root,&current,"knowledge").unwrap();
+        let mut ranking=json!({"references":[{"source_id":"2","commit":version,"relative_path":"knowledge/note.txt","digest":digest}]});
+        let semantic=search_entries(&session,root,&current,"new synonym",&ranking).unwrap();
+        assert_eq!(semantic["matches"][0]["digest"],digest);
+        assert!(semantic["matches"][0]["first_matching_line"].is_null());
+        assert!(search_entries(&session,root,&no_access,"new synonym",&ranking).unwrap()["matches"].as_array().unwrap().is_empty());
+        ranking["references"][0]["commit"]=json!("stale");
+        assert!(search_entries(&session,root,&current,"new synonym",&ranking).unwrap()["matches"].as_array().unwrap().is_empty());
+        let hits=search_entries(&session,root,&current,"knowledge",&Value::Null).unwrap();
         assert_eq!(hits["matches"][0]["first_matching_line"],1);
         assert_eq!(hits["matches"][0]["commit"],version);
-        assert!(search_entries(&session,root,&no_access,"knowledge").unwrap()["matches"].as_array().unwrap().is_empty());
-        assert!(search_entries(&session,root,&current,"absent").unwrap()["matches"].as_array().unwrap().is_empty());
+        assert!(search_entries(&session,root,&no_access,"knowledge",&Value::Null).unwrap()["matches"].as_array().unwrap().is_empty());
+        assert!(search_entries(&session,root,&current,"absent",&Value::Null).unwrap()["matches"].as_array().unwrap().is_empty());
         assert!(session.events.is_empty());
         let id = session.entries.keys().next().unwrap().clone();
         let select = |action| Selection {

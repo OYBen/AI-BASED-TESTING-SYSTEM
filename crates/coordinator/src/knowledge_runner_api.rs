@@ -14,9 +14,10 @@ use serde_json::Value;
 
 pub(crate) fn routes() -> Router<SharedStore> {
     Router::new()
-        .route("/v1/runner-knowledge/memory",post(memory))
+        .route("/v1/runner-knowledge/memory", post(memory))
         .route("/v1/runner-knowledge/manifest", get(manifest))
         .route("/v1/attempts/{id}/knowledge", get(attempt_manifest))
+        .route("/v1/attempts/{id}/knowledge/search", post(search))
         .route("/v1/runner-knowledge/sync", post(sync))
         .route("/v1/runner-knowledge/receipts", post(receipt))
 }
@@ -26,7 +27,15 @@ async fn attempt_manifest(
     Path(attempt): Path<i64>,
 ) -> Result<Json<Value>, Error> {
     stored(store, move |db, now| {
-        db.knowledge_attempt_manifest(runner.binding().ok_or(Error::Unauthorized)?, attempt, now)
+        let mut manifest = db.knowledge_attempt_manifest(
+            runner.binding().ok_or(Error::Unauthorized)?,
+            attempt,
+            now,
+        )?;
+        if crate::hindsight::configured() {
+            manifest["managed_search"] = Value::Bool(true)
+        }
+        Ok(manifest)
     })
     .await
     .map(Json)
@@ -65,13 +74,59 @@ async fn receipt(
     .map(Json)
 }
 
+async fn search(
+    State(store): State<SharedStore>,
+    Extension(runner): Extension<RunnerPrincipal>,
+    Path(attempt): Path<i64>,
+    Json(input): Json<Value>,
+) -> Result<Json<Value>, Error> {
+    let query = input["query"]
+        .as_str()
+        .filter(|q| !q.trim().is_empty() && q.chars().count() <= 160)
+        .ok_or(Error::BadRequest("invalid knowledge query"))?
+        .to_owned();
+    let access = crate::hindsight::Access::Active {
+        store,
+        runner,
+        attempt: Some(attempt),
+        input: serde_json::json!({"query":query}),
+    };
+    let Some(plan) = access.plan().await? else {
+        return Ok(Json(serde_json::json!({"references":[]})));
+    };
+    let rank = plan.search(&access).await;
+    if !access.plan().await?.is_some_and(|p| p.matches(&plan)) {
+        return Err(Error::Forbidden("knowledge scope changed"));
+    }
+    Ok(Json(serde_json::json!({"references":rank.hits})))
+}
+
 async fn memory(
     State(store): State<SharedStore>,
     Extension(runner): Extension<RunnerPrincipal>,
     Json(input): Json<Value>,
 ) -> Result<Json<Value>, Error> {
+    let mut ranked = None;
+    if input["action"] == "query" && crate::hindsight::configured() {
+        let access = crate::hindsight::Access::Active {
+            store: store.clone(),
+            runner: runner.clone(),
+            attempt: None,
+            input: input.clone(),
+        };
+        if let Some(plan) = access.plan().await? {
+            let ranking = plan.search(&access).await;
+            ranked = Some((plan, ranking));
+        }
+    }
     stored(store, move |db, now| {
-        db.project_memory(runner.binding().ok_or(Error::Unauthorized)?, input, now)
+        db.project_memory(
+            runner.binding().ok_or(Error::Unauthorized)?,
+            input,
+            now,
+            None,
+            ranked,
+        )
     })
     .await
     .map(Json)

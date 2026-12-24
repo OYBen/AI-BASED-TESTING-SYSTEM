@@ -2,5 +2,6 @@
 /artifacts/
 /.runner/
 /coordinator.sqlite*
+**/specus-hindsight/
 **/node_modules/
 .env

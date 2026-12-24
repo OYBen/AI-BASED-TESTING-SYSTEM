@@ -746,6 +746,12 @@ fn accept_master_stages(&self, endpoint: &str, id: i64, generation: i64, digest:
         read_json(response)
     }
 
+    pub(crate) fn ranked_knowledge(&self,attempt:i64,query:&str)->Result<Value>{
+        let res=self.post(&["v1","attempts",&attempt.to_string(),"knowledge","search"],&json!({"query":query}))?;
+        check_status(&res,StatusCode::OK,"knowledge ranking")?;
+        read_json(res)
+    }
+
     pub(crate) fn knowledge_manifest(&self)->Result<Value> {
         let mut url=self.base_url.clone();
         url.path_segments_mut().map_err(|_|"coordinator URL cannot contain path segments")?

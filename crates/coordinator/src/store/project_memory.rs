@@ -2,8 +2,9 @@ use super::{Store,master_project_planning::{accepted_manifest,PlanningLane},work
 use crate::{evidence::digest,model::Error,runner_auth::RunnerBinding};
 use rusqlite::{params,OptionalExtension};
 use serde_json::{Value,json};
+use crate::hindsight::{Plan,Ranking};
 impl Store {
- pub(crate) fn project_memory(&mut self,b:&RunnerBinding,v:Value,now:i64)->Result<Value,Error>{
+ pub(crate) fn project_memory(&mut self,b:&RunnerBinding,v:Value,now:i64,prepare:Option<&mut Option<Plan>>,ranked:Option<(Plan,Ranking)>)->Result<Value,Error>{
     self.require_runner_valid(b,now)?;
     let deny=||Error::Forbidden("memory scope unavailable");
     let w=v["work"].as_i64().ok_or_else(deny)?;
@@ -96,6 +97,14 @@ impl Store {
             let mut record=json!({"thread":short("thread")?,"turn":short("turn")?,"call":short("call")?});
             if action=="query" {
                 let query=short("query")?;
+                let plan=if prepare.is_some() || ranked.is_some(){
+                    Plan::memory(&ws,&p,&actor,&snapshot,query,&entries)
+                }else{None};
+                if let Some(out)=prepare{
+                    *out=plan;
+                    db.commit()?;
+                    return Ok(Value::Null)
+                }
                 let index=rusqlite::Connection::open_in_memory()?;
                 index.execute_batch("CREATE VIRTUAL TABLE docs USING fts5(body)")?;
                 // Titles contribute search terms only, never returned or copied to the durable index.
@@ -111,6 +120,22 @@ impl Store {
                 for i in stmt.query_map([expr],|row|row.get::<_,usize>(0))?{
                     let (meta,c)=&entries[i?-1];
                     hits.push(json!({"reference":meta,"subject":c["key"]}));
+                }
+                if let Some((before,ranking))=ranked && plan.is_some_and(|p|p.matches(&before)){
+                    record["provider"]=ranking.audit;
+                    // Only original locally authorized references are eligible. Preserve
+                    // the native best match and make room for counter-evidence below.
+                    let mut pos=hits.len().min(1);
+                    for id in ranking.hits.iter().take(5){
+                        if let Some(i)=hits.iter().position(|h| h["reference"]["id"]==*id){
+                            if i<pos{continue}
+                            hits.remove(i);
+                        }
+                        if let Some((meta,c))=entries.iter().find(|(meta,_)|meta["id"]==*id){
+                            hits.insert(pos,json!({"reference":meta,"subject":c["key"]}));
+                            pos+=1;
+                        }
+                    }
                 }
                 // Reserve one slot for a relevant contested source, without
                 // excluding the top ranked match or disclosing other scopes.

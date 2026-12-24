@@ -149,6 +149,23 @@ fn relative_path(value: &str) -> bool {
 }
 
 impl Store {
+    pub(crate) fn knowledge_search_plan(
+        &self, binding: &RunnerBinding, attempt: i64, query: &str, now:i64,
+    ) -> Result<Option<crate::hindsight::Plan>,Error> {
+        let manifest=self.knowledge_attempt_manifest(binding,attempt,now)?;
+        let actor:Option<(String,String,String,i64)>=self.db.query_row(
+            "SELECT s.actor,s.ws,s.project,s.task FROM attempts a
+             JOIN master_case_activity_workers x ON x.task_id=a.task_id
+             JOIN memory_scope s ON s.work=x.work_id
+             WHERE a.id=? AND a.status='running' AND a.lease_expires_at>?",
+            params![attempt,now],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        let Some((actor,ws,p,task))=actor else{return Ok(None)};
+        if require_workspace_permission(&self.db,&actor,"task.read",&ws,Some(&p),"task",&task.to_string()).is_err(){
+            return Ok(None);
+        }
+        Ok(crate::hindsight::Plan::knowledge(&manifest,&ws,&p,&actor,query))
+    }
+
     pub(crate) fn knowledge_attempt_manifest(
         &self,
         binding: &RunnerBinding,

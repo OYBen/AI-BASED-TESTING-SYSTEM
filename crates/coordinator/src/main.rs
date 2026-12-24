@@ -30,6 +30,7 @@ mod role_assets;
 mod rule_change_api;
 mod runner_auth;
 mod knowledge_runner_api;
+mod hindsight;
 mod runner_revocation_api;
 mod seal_api;
 mod store;
@@ -113,6 +114,11 @@ impl IntoResponse for Error {
 async fn main() -> Result<(), Box<dyn StdError>> {
     if let [_,mode,kind]=env::args().collect::<Vec<_>>().as_slice() && matches!(mode.as_str(),"--shadow-propose"|"--shadow-score"){
         println!("{}",store::evolution::isolated(mode,kind));return Ok(())
+    }
+    if env::args_os().skip(1).eq([std::ffi::OsString::from("--hindsight-withdraw")]) {
+        hindsight::withdraw_retired().await.ok_or("Hindsight withdrawal pending or unconfigured")?;
+        println!("Hindsight withdrawal verified for configured documents");
+        return Ok(())
     }
     let mut arguments = env::args_os().skip(1);
     if arguments.next().as_deref() == Some(std::ffi::OsStr::new("--verify-pilot-refund-fixture"))
