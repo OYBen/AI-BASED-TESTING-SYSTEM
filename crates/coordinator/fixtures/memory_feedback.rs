@@ -47,3 +47,15 @@ fn correction_requires_exact_attempt_and_call_and_is_deduplicated() {
     assert_eq!(v["adopt_intent"], 0);
     assert_eq!(v["reject_intent"], 1);
 }
+#[test]
+fn same_work_and_reference_with_both_intents_counts_once_as_mixed() {
+    let mut c = Counts::default();
+    let visible = BTreeMap::from([("r".to_owned(), 42)]);
+    for op in ["read","adopt","reject","adopt"] {
+        c.add(12,op,&json!({"id":"r"}),&visible,&BTreeSet::new(),3);
+    }
+    let v = c.summary();
+    assert_eq!(v["mixed_intent"],1);
+    assert_eq!(v["adopt_intent"],0);
+    assert_eq!(v["reject_intent"],0);
+}

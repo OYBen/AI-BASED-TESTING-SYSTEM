@@ -4939,7 +4939,7 @@
       const mf=data.memory_feedback;
       const memorySummary=active===0&&mf?'<details class="card card-body mt-3"><summary>项目记忆 · 已同步 '+esc(String(mf.acknowledged_work))+' 笔委派，有查询回执 '+esc(String(mf.queried_work))+' 笔</summary>'+
         '<p class="mt-2">同一委派内按可见来源去重。采纳和拒用仅代表智能体当时的决定，效果需核对实际执行。</p>'+
-        table(["已读","声明采纳","声明拒用","提出纠正","关联复核观察"],[[mf.read,mf.adopt_intent,mf.reject_intent,mf.proposed_corrections,mf.linked_observations].map(x=>esc(String(x)))])+'</details>':"";
+        table(["已读","仅声明采纳","仅声明拒用","两种声明均有","提出纠正","关联复核观察"],[[mf.read,mf.adopt_intent,mf.reject_intent,mf.mixed_intent,mf.proposed_corrections,mf.linked_observations].map(x=>esc(String(x)))])+'</details>':"";
       const walks='<section class="evolution-walks">正在读取走查…</section>'+memorySummary;
       box.innerHTML='<nav class="nav nav-tabs ev-tabs">'+tabs()+'</nav>'+summary+
         '<section class="ev-shadow">'+(remaining===null?"影子评测数据读取失败，请刷新重试。":active>1?content:"")+'</section>'+walks+'<p role="status"></p>';

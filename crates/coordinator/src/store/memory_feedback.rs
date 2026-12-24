@@ -69,7 +69,10 @@ impl Counts {
     }
     fn summary(self) -> Value {
         json!({"acknowledged_work":self.synced.len(),"queried_work":self.queried.len(),
-            "read":self.read.len(),"adopt_intent":self.adopted.len(),"reject_intent":self.rejected.len(),
+            "read":self.read.len(),
+            "adopt_intent":self.adopted.difference(&self.rejected).count(),
+            "reject_intent":self.rejected.difference(&self.adopted).count(),
+            "mixed_intent":self.adopted.intersection(&self.rejected).count(),
             "proposed_corrections":self.corrections.len(),"linked_observations":self.reviewed.len()})
     }
 }
