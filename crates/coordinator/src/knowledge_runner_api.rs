@@ -106,18 +106,45 @@ async fn memory(
     Extension(runner): Extension<RunnerPrincipal>,
     Json(input): Json<Value>,
 ) -> Result<Json<Value>, Error> {
-    let mut external=None;
-    if input["action"]=="query" && crate::store::project_index::enabled(){
-        let (r,i)=(runner.clone(),input.clone());
-        let s=stored(store.clone(),move|db,now|{
-            let mut plan=None;
-            db.project_memory(r.binding().ok_or(Error::Unauthorized)?,i.clone(),now,Some(&mut plan),None,None)?;
-            db.index_scope(i["work"].as_i64().unwrap_or_default())
-        }).await?;
-        if let Some(scope)=s {external=crate::store::project_index::lookup(scope,input["query"].as_str().unwrap_or_default()).await;}
+    let mut external = None;
+    // When an explicit manifest is configured it is authoritative even on a miss.
+    // A disabled or unmatched manifest cannot fall through to a broader index.
+    let explicit = crate::hindsight::configured();
+    if input["action"] == "query" && !explicit && crate::store::project_index::enabled() {
+        let (r, i) = (runner.clone(), input.clone());
+        let prepared = stored(store.clone(), move |db, now| {
+            let work = i["work"].as_i64().unwrap_or_default();
+            let preflight = db.project_memory(
+                r.binding().ok_or(Error::Unauthorized)?,
+                i,
+                now,
+                Some(&mut None),
+                None,
+                None,
+            )?;
+            let Some(snapshot) = preflight["index_snapshot"].as_str() else {
+                return Ok(None);
+            };
+            let allowed = serde_json::from_value::<std::collections::BTreeSet<String>>(
+                preflight["permitted"].clone(),
+            )?;
+            if allowed.is_empty() {
+                return Ok(None);
+            }
+            Ok(db
+                .index_scope(work)?
+                .map(|scope| (scope, snapshot.to_owned(), allowed)))
+        })
+        .await?;
+        if let Some((scope, snapshot, allowed)) = prepared {
+            let query = input["query"].as_str().unwrap_or_default();
+            external = crate::store::project_index::lookup(scope, query, &allowed)
+                .await
+                .map(|hits| (snapshot, hits));
+        }
     }
     let mut ranked = None;
-    if input["action"] == "query" && crate::hindsight::configured() {
+    if input["action"] == "query" && explicit {
         let access = crate::hindsight::Access::Active {
             store: store.clone(),
             runner: runner.clone(),
@@ -135,7 +162,8 @@ async fn memory(
             input,
             now,
             None,
-            ranked,external,
+            ranked,
+            external,
         )
     })
     .await

@@ -4,7 +4,7 @@ use rusqlite::{params,OptionalExtension};
 use serde_json::{Value,json};
 use crate::hindsight::{Plan,Ranking};
 impl Store {
- pub(crate) fn project_memory(&mut self,b:&RunnerBinding,v:Value,now:i64,prepare:Option<&mut Option<Plan>>,ranked:Option<(Plan,Ranking)>,external:Option<super::project_index::Hits>)->Result<Value,Error>{
+ pub(crate) fn project_memory(&mut self,b:&RunnerBinding,v:Value,now:i64,prepare:Option<&mut Option<Plan>>,ranked:Option<(Plan,Ranking)>,external:Option<(String,super::project_index::Hits)>)->Result<Value,Error>{
     self.require_runner_valid(b,now)?;
     let deny=||Error::Forbidden("memory scope unavailable");
     let w=v["work"].as_i64().ok_or_else(deny)?;
@@ -82,8 +82,14 @@ impl Store {
                 }else{None};
                 if let Some(out)=prepare{
                     *out=plan;
+                    // Private preparation result only. No caller-supplied field can enable it.
+                    let prepared=if live_index_allowed(&policy,query){
+                        let docs=super::project_index::catalog(&db,&ws,&p,&actor).unwrap_or_default();
+                        let (stamp,allowed)=index_permits(&snapshot,&entries,&docs);
+                        json!({"index_snapshot":stamp,"permitted":allowed})
+                    }else{Value::Null};
                     db.commit()?;
-                    return Ok(Value::Null)
+                    return Ok(prepared)
                 }
                 let index=rusqlite::Connection::open_in_memory()?;
                 index.execute_batch("CREATE VIRTUAL TABLE docs USING fts5(body)")?;
@@ -117,9 +123,14 @@ impl Store {
                         }
                     }
                 }
-                if let Some(ext)=external.filter(|e|e.scope(&ws,&p,&actor)){
+                if let Some((stamp,ext))=external.filter(|(_,e)|e.scope(&ws,&p,&actor))
+                    && live_index_allowed(&policy,query)
+                    && let Ok(docs)=super::project_index::catalog(&db,&ws,&p,&actor)
+                    && let (current,allowed)=index_permits(&snapshot,&entries,&docs)
+                    && stamp==current {
+                    let ids=authorized_groups(&ext.groups,&allowed);
                     let mut pos=hits.len().min(1);
-                    for id in &ext.memory{
+                    for id in &ids{
                         if let Some((meta,c))=entries.iter().find(|(m,_)|m["id"]==*id){
                             if let Some(i)=hits.iter().position(|h|h["reference"]["id"]==*id){
                                 if i<pos{continue} hits.remove(i);
@@ -127,10 +138,9 @@ impl Store {
                             hits.insert(pos,json!({"reference":meta,"subject":c["key"],"via":"hindsight"}));pos+=1;
                         }
                     }
-                    let docs=super::project_index::catalog(&db,&ws,&p,&actor).unwrap_or_default();
-                    let found=ext.knowledge.iter().filter_map(|id|docs.get(id)).collect::<Vec<_>>();
-                    result["project_knowledge"]=json!(found);
-                    record["external"]=json!({"memory":ext.memory,"knowledge":ext.knowledge,"status":ext.status});
+                    let knowledge=ext.knowledge.iter().filter(|id|docs.contains_key(*id)).take(6).collect::<Vec<_>>();
+                    result["project_knowledge"]=json!(knowledge.iter().map(|id|&docs[*id]).collect::<Vec<_>>());
+                    record["external"]=json!({"memory":ids,"knowledge":knowledge,"status":ext.status});
                 }
                 // Reserve one slot for a relevant contested source, without
                 // excluding the top ranked match or disclosing other scopes.
@@ -185,6 +195,36 @@ impl Store {
  }
 }
 
+use std::collections::{BTreeSet,BTreeMap};
+fn live_index_allowed(policy:&Value,query:&str)->bool{
+    current_query(policy,query) && !crate::hindsight::configured() && super::project_index::enabled()
+}
+fn current_query(policy:&Value,query:&str)->bool{
+    policy["enabled"]==true && policy["as_of"].is_null() && !terms(query).is_empty()
+}
+fn index_permits(snapshot:&str,entries:&[(Value,Value)],docs:&BTreeMap<String,String>)->(String,BTreeSet<String>){
+    let allowed=entries.iter().filter_map(|(meta,_)|meta["id"].as_str().map(|id|format!("memory:{id}")))
+        .chain(docs.keys().map(|id|format!("knowledge:{id}"))).collect::<BTreeSet<_>>();
+    let stamp=digest(json!([snapshot,allowed]).to_string().as_bytes());
+    (stamp,allowed)
+}
+// Do not salvage a fragment of an observation derived from a hidden or withdrawn source.
+fn authorized_groups(groups:&[Vec<String>],allowed:&BTreeSet<String>)->Vec<String>{
+    let mut visible=Vec::new();
+    for group in groups{
+        if group.is_empty()||!group.iter().all(|id|allowed.contains(&format!("memory:{id}"))){continue}
+        for id in group{
+            if !visible.contains(id){visible.push(id.clone());}
+            if visible.len()==6{return visible}
+        }
+    }
+    visible
+}
+
+#[cfg(test)]
+#[path="../../fixtures/project_memory_visibility.rs"]
+mod visibility;
+
 fn terms(s:&str)->Vec<String>{
     let mut out=Vec::new();
     for word in s.split(|c:char|!c.is_alphanumeric()).filter(|x|!x.is_empty()){
@@ -213,7 +253,7 @@ pub(super) fn history(db:&rusqlite::Connection,ws:&str,p:&str,actor:&str,task:i6
                 let meta=json!({"status":c["status"],"id":id,"task":source,"attempt":row.get::<_,i64>(3)?,"time":row.get::<_,i64>(4)?,"revision":row.get::<_,String>(5)?,"call":c["call"]});
                 entries.push((meta,c.clone()));
             }
-            
+
         }
     }
     Ok(entries)
