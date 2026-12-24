@@ -384,6 +384,7 @@ async fn main() -> Result<(), Box<dyn StdError>> {
     let started_at = std::time::Instant::now();
     let listener = TcpListener::bind(address).await?;
     println!("coordinator listening on {}", listener.local_addr()?);
+    tokio::spawn(store::project_index::watch(store.clone()));
     let lease_sweep = tokio::spawn(sweep_leases(Arc::clone(&store)));
     #[cfg(windows)]
     let managed_dingtalk = tokio::spawn(dingtalk_host::supervise(

@@ -465,7 +465,7 @@ impl Store {
                         SELECT 1 FROM knowledge_exclusions e WHERE e.workspace_id=?1 AND e.project_id=?3 AND e.source_id=s.id)))))
             ORDER BY name_key,id",params![space,can_manage_categories,project,inherited])?;
         Ok(
-            json!({"categories":categories,"can_manage_categories":can_manage_categories,"workspace_id":space,"project_id":project,"items":items,"total":total,"next_after":next,
+            json!({"external_index":super::project_index::overview(space,project,can_manage_categories),"categories":categories,"can_manage_categories":can_manage_categories,"workspace_id":space,"project_id":project,"items":items,"total":total,"next_after":next,
           "inheritance":policy.map(|(enabled,rev)|json!({"enabled":enabled,"index_revision":rev})),
           "can_manage":permit(&db,actor,space,project,true).is_ok()}),
         )

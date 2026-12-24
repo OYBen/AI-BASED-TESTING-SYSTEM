@@ -106,6 +106,16 @@ async fn memory(
     Extension(runner): Extension<RunnerPrincipal>,
     Json(input): Json<Value>,
 ) -> Result<Json<Value>, Error> {
+    let mut external=None;
+    if input["action"]=="query" && crate::store::project_index::enabled(){
+        let (r,i)=(runner.clone(),input.clone());
+        let s=stored(store.clone(),move|db,now|{
+            let mut plan=None;
+            db.project_memory(r.binding().ok_or(Error::Unauthorized)?,i.clone(),now,Some(&mut plan),None,None)?;
+            db.index_scope(i["work"].as_i64().unwrap_or_default())
+        }).await?;
+        if let Some(scope)=s {external=crate::store::project_index::lookup(scope,input["query"].as_str().unwrap_or_default()).await;}
+    }
     let mut ranked = None;
     if input["action"] == "query" && crate::hindsight::configured() {
         let access = crate::hindsight::Access::Active {
@@ -125,7 +135,7 @@ async fn memory(
             input,
             now,
             None,
-            ranked,
+            ranked,external,
         )
     })
     .await

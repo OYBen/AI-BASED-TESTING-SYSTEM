@@ -4,7 +4,7 @@ use rusqlite::{params,OptionalExtension};
 use serde_json::{Value,json};
 use crate::hindsight::{Plan,Ranking};
 impl Store {
- pub(crate) fn project_memory(&mut self,b:&RunnerBinding,v:Value,now:i64,prepare:Option<&mut Option<Plan>>,ranked:Option<(Plan,Ranking)>)->Result<Value,Error>{
+ pub(crate) fn project_memory(&mut self,b:&RunnerBinding,v:Value,now:i64,prepare:Option<&mut Option<Plan>>,ranked:Option<(Plan,Ranking)>,external:Option<super::project_index::Hits>)->Result<Value,Error>{
     self.require_runner_valid(b,now)?;
     let deny=||Error::Forbidden("memory scope unavailable");
     let w=v["work"].as_i64().ok_or_else(deny)?;
@@ -37,27 +37,7 @@ impl Store {
         return Ok(json!({"disabled":true,"references":[]}))
     }
     let horizon=policy["as_of"].as_i64().unwrap_or(now).min(now);
-    let mut entries=Vec::new();
-    {
-        let mut q=db.prepare("SELECT s.task,m.work,m.gen,m.attempt,m.created,m.revision,r.report FROM (SELECT * FROM memory_versions UNION ALL
-          SELECT h.work_id,h.generation,h.attempt_id,h.evidence_digest,h.submitted_at,NULL FROM agent_reviews h
-          WHERE NOT EXISTS(SELECT 1 FROM memory_versions x WHERE x.work=h.work_id AND x.gen=h.generation AND x.attempt=h.attempt_id)
-          AND NOT EXISTS(SELECT 1 FROM memory_versions x WHERE x.work=h.work_id AND x.withdrawn IS NOT NULL)
-          AND h.submitted_at<(SELECT min(created) FROM memory_versions)) m JOIN memory_scope s ON s.work=m.work JOIN agent_reviews r ON r.work_id=m.work AND r.generation=m.gen AND r.attempt_id=m.attempt AND r.evidence_digest=m.revision WHERE s.ws=?1 AND s.project=?2 AND s.actor=?3 AND s.task<>?4 AND m.withdrawn IS NULL AND m.created<=?5 ORDER BY m.created DESC,m.attempt DESC")?;
-        let mut rows=q.query(params![ws,p,actor,task,horizon])?;
-        while let Some(row)=rows.next()?{
-            let source:i64=row.get(0)?;
-            if can(source).is_err(){continue}
-            let report:Value=serde_json::from_str(&row.get::<_,String>(6)?).unwrap_or_default();
-            for (i,c) in report["checks"].as_array().into_iter().flatten().enumerate(){
-                if !c["source_attempt"].is_null() || !c["call"].is_number() || !c["fact"].is_string(){continue}
-                let id=digest(format!("{}:{}:{}:{}:{}",row.get::<_,i64>(1)?,row.get::<_,i64>(2)?,row.get::<_,i64>(3)?,i,c).as_bytes());
-                let meta=json!({"status":c["status"],"id":id,"task":source,"attempt":row.get::<_,i64>(3)?,"time":row.get::<_,i64>(4)?,"revision":row.get::<_,String>(5)?,"call":c["call"]});
-                entries.push((meta,c.clone()));
-            }
-            
-        }
-    }
+    let mut entries=history(&db,&ws,&p,&actor,task,horizon)?;
     // A proposed revision can be surfaced only through an exact, visible,
     // reviewed call. Keep the link separate from the old statement.
     let mut links=std::collections::HashMap::<String,Vec<Value>>::new();
@@ -137,6 +117,21 @@ impl Store {
                         }
                     }
                 }
+                if let Some(ext)=external.filter(|e|e.scope(&ws,&p,&actor)){
+                    let mut pos=hits.len().min(1);
+                    for id in &ext.memory{
+                        if let Some((meta,c))=entries.iter().find(|(m,_)|m["id"]==*id){
+                            if let Some(i)=hits.iter().position(|h|h["reference"]["id"]==*id){
+                                if i<pos{continue} hits.remove(i);
+                            }
+                            hits.insert(pos,json!({"reference":meta,"subject":c["key"],"via":"hindsight"}));pos+=1;
+                        }
+                    }
+                    let docs=super::project_index::catalog(&db,&ws,&p,&actor).unwrap_or_default();
+                    let found=ext.knowledge.iter().filter_map(|id|docs.get(id)).collect::<Vec<_>>();
+                    result["project_knowledge"]=json!(found);
+                    record["external"]=json!({"memory":ext.memory,"knowledge":ext.knowledge,"status":ext.status});
+                }
                 // Reserve one slot for a relevant contested source, without
                 // excluding the top ranked match or disclosing other scopes.
                 if let Some(pos)=hits.iter().position(|h|h["reference"]["later_observations"].is_array()) && pos>=6 {hits.swap(5,pos)}
@@ -197,4 +192,29 @@ fn terms(s:&str)->Vec<String>{
         else{for part in word.chars().collect::<Vec<_>>().windows(2){out.push(part.iter().collect())}}
     }
     out
+}
+
+pub(super) fn history(db:&rusqlite::Connection,ws:&str,p:&str,actor:&str,task:i64,horizon:i64)->Result<Vec<(Value,Value)>,Error>{
+    let mut entries=Vec::new();
+    {
+        let mut q=db.prepare("SELECT s.task,m.work,m.gen,m.attempt,m.created,m.revision,r.report FROM (SELECT * FROM memory_versions UNION ALL
+          SELECT h.work_id,h.generation,h.attempt_id,h.evidence_digest,h.submitted_at,NULL FROM agent_reviews h
+          WHERE NOT EXISTS(SELECT 1 FROM memory_versions x WHERE x.work=h.work_id AND x.gen=h.generation AND x.attempt=h.attempt_id)
+          AND NOT EXISTS(SELECT 1 FROM memory_versions x WHERE x.work=h.work_id AND x.withdrawn IS NOT NULL)
+          AND h.submitted_at<(SELECT min(created) FROM memory_versions)) m JOIN memory_scope s ON s.work=m.work JOIN agent_reviews r ON r.work_id=m.work AND r.generation=m.gen AND r.attempt_id=m.attempt AND r.evidence_digest=m.revision WHERE s.ws=?1 AND s.project=?2 AND s.actor=?3 AND s.task<>?4 AND m.withdrawn IS NULL AND m.created<=?5 ORDER BY m.created DESC,m.attempt DESC")?;
+        let mut rows=q.query(params![ws,p,actor,task,horizon])?;
+        while let Some(row)=rows.next()?{
+            let source:i64=row.get(0)?;
+            if require_workspace_permission(db,actor,"task.read",ws,Some(p),"task",&source.to_string()).is_err(){continue}
+            let report:Value=serde_json::from_str(&row.get::<_,String>(6)?).unwrap_or_default();
+            for (i,c) in report["checks"].as_array().into_iter().flatten().enumerate(){
+                if !c["source_attempt"].is_null() || !c["call"].is_number() || !c["fact"].is_string(){continue}
+                let id=digest(format!("{}:{}:{}:{}:{}",row.get::<_,i64>(1)?,row.get::<_,i64>(2)?,row.get::<_,i64>(3)?,i,c).as_bytes());
+                let meta=json!({"status":c["status"],"id":id,"task":source,"attempt":row.get::<_,i64>(3)?,"time":row.get::<_,i64>(4)?,"revision":row.get::<_,String>(5)?,"call":c["call"]});
+                entries.push((meta,c.clone()));
+            }
+            
+        }
+    }
+    Ok(entries)
 }

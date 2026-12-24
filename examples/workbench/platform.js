@@ -6320,7 +6320,12 @@
         (state.next_after?knowledgeAction("more","加载更多"):""):'<p role="status">正在读取知识源…</p>';
     const configuration=project&&view?.inheritance?knowledgeInheritancePanel(view.inheritance):
       view?.inheritanceProblem?knowledgePanel("继承设置",'<p role="status">'+esc(view.inheritanceProblem)+'</p>'):"";
-    return '<section id="cl-panel" class="card workbench-directory"></section><div id="cl-catalog" class="stack knowledge-view">'+knowledgePanel(project?"项目知识索引":"知识资产",
+    const index=state?.external_index, sync=index?.status;
+    const status=index?knowledgePanel("Hindsight · "+esc(index.project),
+      '<p role="status">'+(sync?.ok?(sync?.counts?.memory?.pending||sync?.counts?.knowledge?.pending?'等待索引回读':'最近同步成功'):sync?'同步异常，保留本地检索':'等待首次同步')+
+      (sync?.at?' · '+esc(new Date(sync.at*1000).toLocaleString()):'')+'</p>'+
+      ['knowledge','memory'].map(k=>'<p>'+(k==='memory'?'记忆库':'知识库')+' <code>'+esc(index.prefix+'-'+k)+'</code> · 已回读文档 '+esc(sync?.counts?.[k]?.present??'—')+' / '+esc(sync?.counts?.[k]?.eligible??'—')+'</p>').join('')):'';
+    return '<section id="cl-panel" class="card workbench-directory"></section><div id="cl-catalog" class="stack knowledge-view">'+status+knowledgePanel(project?"项目知识索引":"知识资产",
       '<div class="knowledge-toolbar"><strong>'+esc(scopeName)+'</strong><div class="cluster">'+onScope+
       (state?.can_manage?knowledgeAction("create",project?"登记项目来源":"登记知识源"):"")+'</div></div>'+toolbar+output)+
       (!project&&state?.can_manage_categories===true?knowledgeCategoryPanel(view,categories):"")+configuration+'</div>';

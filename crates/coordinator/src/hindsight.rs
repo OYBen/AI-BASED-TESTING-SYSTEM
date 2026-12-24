@@ -438,7 +438,7 @@ impl Access {
                         );
                     }
                     let mut plan = None;
-                    db.project_memory(b, input, now, Some(&mut plan), None)?;
+                    db.project_memory(b, input, now, Some(&mut plan), None,None)?;
                     Ok(plan)
                 })
                 .await
