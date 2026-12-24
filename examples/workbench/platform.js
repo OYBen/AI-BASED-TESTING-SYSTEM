@@ -4936,7 +4936,11 @@
         table(["样本","预期","实际（三次）","耗时（微秒）"],candidate.cases.map(c=>[esc(c.sample),esc(c.expected),esc(c.runs.map(r=>r.actual).join(" / ")),c.runs.map(r=>r.us).join(" / ")]));
       if(active===5)content=!report?empty:runs+'<p>父规则复跑通过 '+report.restored+' / '+candidate.cases.length+' 例。仅在隔离进程重新加载父规则，未变更正式配置。无生产恢复记录。</p>';
       if(active===6)content='<p>仅管理当前空间的影子评测次数。次数为 0 时仍能发起主动走查，历史记录可查。</p><div class="cluster"><label>可用次数 <input type="number" id="shadow-budget" min="1" max="20" value="4"></label>'+btn("open","设置次数")+btn("close","关闭影子评测")+'</div>';
-      const walks='<section class="evolution-walks">正在读取走查…</section>';
+      const mf=data.memory_feedback;
+      const memorySummary=active===0&&mf?'<details class="card card-body mt-3"><summary>项目记忆 · 已同步 '+esc(String(mf.acknowledged_work))+' 笔委派，有查询回执 '+esc(String(mf.queried_work))+' 笔</summary>'+
+        '<p class="mt-2">同一委派内按可见来源去重。采纳和拒用仅代表智能体当时的决定，效果需核对实际执行。</p>'+
+        table(["已读","声明采纳","声明拒用","提出纠正","关联复核观察"],[[mf.read,mf.adopt_intent,mf.reject_intent,mf.proposed_corrections,mf.linked_observations].map(x=>esc(String(x)))])+'</details>':"";
+      const walks='<section class="evolution-walks">正在读取走查…</section>'+memorySummary;
       box.innerHTML='<nav class="nav nav-tabs ev-tabs">'+tabs()+'</nav>'+summary+
         '<section class="ev-shadow">'+(remaining===null?"影子评测数据读取失败，请刷新重试。":active>1?content:"")+'</section>'+walks+'<p role="status"></p>';
       mountWalks(box.querySelector(".evolution-walks"),url+"/walks",active,content,table);

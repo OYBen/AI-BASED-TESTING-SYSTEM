@@ -134,6 +134,7 @@ impl Store{
             if event==0||signals.iter().any(|v|v["id"]==event){list.push(serde_json::from_str::<V>(&s)?);}
             if list.len()==50{break}
         }
-        Ok(json!({"signals":signals,"reports":list,"revision":revision,"remaining":remaining}))
+        let memory=self.memory_feedback(space,now).ok().flatten();
+        Ok(json!({"signals":signals,"reports":list,"revision":revision,"remaining":remaining,"memory_feedback":memory}))
     }
 }

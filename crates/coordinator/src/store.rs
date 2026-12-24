@@ -42,6 +42,7 @@ pub(crate) mod trusted_channel_identities;
 mod managed_credentials;
 pub(crate) mod runtime_fixture;
 mod project_memory;
+mod memory_feedback;
 pub(crate) mod project_index;
 pub(crate) mod knowledge_runner;
 pub(crate) mod project_agent_log;
