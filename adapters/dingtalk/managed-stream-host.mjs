@@ -127,10 +127,12 @@ try {
     try {
       const request = { cursor:config.cursor, receipt_id, destination_digest };
       const deadline = message.sessionWebhookExpiredTime;
+      const delivered = new Set();
       while (ready && !shouldStop && Date.now()<deadline) {
         let grant;
         try { grant=await send("case-reply",request); } catch { return; }
         if (grant?.key && grant?.body) {
+          if (delivered.has(grant.key)) return;
           let result="failed";
           try {
             const knownFixture = typeof client.fixtureCaseReceipt === "function";
@@ -150,8 +152,14 @@ try {
             }
             result="channel_accepted";
           } catch {}
-          try { await send("case-reply",{...request,result:[grant.key,result]}); } catch {}
-          return;
+          try {
+            const saved=await send("case-reply",{...request,result:[grant.key,result]});
+            if (result!=="channel_accepted" || saved?.state!==result) return;
+            delivered.add(grant.key);
+            // One intake can atomically create both the case and its task.
+            // Fetch a distinct intent and reauthorize it using the original destination.
+            continue;
+          } catch { return; }
         }
         if (grant?.state==="feedback") {
           await botReply(message,receipt_id,destination_digest,()=>{});

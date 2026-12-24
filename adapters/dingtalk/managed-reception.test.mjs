@@ -61,10 +61,11 @@ test("managed ACK survives 175 s but is refused on provider expiry or revocation
         if(url.pathname.endsWith("/connection"))return Response.json({});
         if(url.pathname.endsWith("/messages"))return Response.json({status:"captured",case_reply_receipt_id:1});
         if(!url.pathname.endsWith("/case-reply")) throw Error("unrecognized transport");
-        if(body.result){emit(body.result[1]);return Response.json({});}
+        if(body.result){emit(body.result[1]);return Response.json({state:body.result[1]});}
         if(body.authorize){emit("checked");return Response.json({state:process.env.SCENARIO==="revoked"?"denied":"authorized"});}
         if(!polls++){now+=180000;return Response.json({state:"idle"});}
-        return Response.json({key:"ack",body:"ok"});
+        if(polls>3)return Response.json({state:"settled"});
+        return Response.json({key:polls===2?"ack":"numbered",body:"ok"});
       };
       export class DWClient {
         registerCallbackListener(_,fn){this.fn=fn}
@@ -86,12 +87,12 @@ test("managed ACK survives 175 s but is refused on provider expiry or revocation
       let log="";
       child.stdout.on("data",buf=>{
         log+=buf;
-        if(/channel_accepted|failed/.test(log))child.stdin.end();
+        if((log.match(/channel_accepted/g)||[]).length===2 || /failed/.test(log))child.stdin.end();
       });
       child.stdin.write(JSON.stringify({origin:"http://127.0.0.1:12345",sdk,token:"fixture",
         workspaceManaged:true,cursor:{robot:1,generation:1,epoch:1}})+"\n");
       assert.equal((await exited)[0],0,mode+log);
-      assert.deepEqual(log.trim().split("\n"),mode==="valid"?["ack","checked","sent","channel_accepted"]:["ack","checked","failed"]);
+      assert.deepEqual(log.trim().split("\n"),mode==="valid"?["ack","checked","sent","channel_accepted","checked","sent","channel_accepted"]:["ack","checked","failed"]);
     }
   } finally { await rm(sdk,{force:true}); await rm(dir,{recursive:true,force:true}); }
 });

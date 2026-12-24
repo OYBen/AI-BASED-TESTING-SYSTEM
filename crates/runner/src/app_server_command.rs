@@ -4,8 +4,25 @@ pub(crate) fn app_server_command(executable: &std::ffi::OsStr) -> Command {
     configured_server(executable, false)
 }
 
+// Platform-local intake retains its normal private Codex process even on a Runner machine.
+fn desktop_scope(command:Option<&str>)->bool { command!=Some("master-codex-turn") }
+#[test]
+fn session_name_host_scope(){
+    assert!(!desktop_scope(Some("master-codex-turn")));
+    assert!(desktop_scope(Some("dispatch-watch")));
+    assert!(desktop_scope(Some("master-planning-watch")));
+}
+
 pub(crate) fn configured_server(executable: &std::ffi::OsStr, isolated: bool) -> Command {
-    let mut command = Command::new(executable);
+    // Bind only real local Codex runs. Fixtures and other executables retain their own transport.
+    let state=std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
+        .map(|p|p.join("SPECUS").join("SessionHost"));
+    let cli=std::path::Path::new(executable).file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    let mut command=if let Some(dir)=state.filter(|p|desktop_scope(std::env::args_os().nth(1).as_deref().and_then(std::ffi::OsStr::to_str)) && p.join("link.bin").is_file() && matches!(cli.as_str(),"codex"|"codex.exe"|"codex.cmd")){
+        let mut client=Command::new("python.exe");
+        client.args(["-I","-B","-u","-c",include_str!("session_client.py")]).arg(dir).arg(executable);
+        client
+    }else{Command::new(executable)};
     command
         .env_clear()
         .envs(

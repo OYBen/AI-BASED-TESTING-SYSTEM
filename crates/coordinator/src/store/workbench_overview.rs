@@ -490,7 +490,7 @@ impl Store {
         if workspace_enabled {
             match self.authenticate_workspace(token) {
                 Ok(actor) => {
-                    return self.workspace_overview(
+                    let mut overview = self.workspace_overview(
                         &actor,
                         after,
                         now,
@@ -501,7 +501,22 @@ impl Store {
                         search,
                         created_order,
                         limit,
-                    );
+                    )?;
+                    if let Some(secret) = token.strip_prefix(super::workbench_accounts::INTERNAL_SESSION_PREFIX)
+                        && let Ok(account) = super::workbench_accounts::identify_session(&self.db, secret, now)
+                        && account.principal_id == actor && !account.password_change_required
+                        && let Some(projects) = overview["projects"].as_array_mut()
+                    {
+                        for project in projects {
+                            let allowed = match (project["workspace_id"].as_str(), project["id"].as_str()) {
+                                (Some(space), Some(id)) => super::workbench_scopes::can_manage_project_scope(
+                                    &self.db, &account, space, Some(id)),
+                                _ => false,
+                            };
+                            project["can_edit_profile"] = json!(allowed);
+                        }
+                    }
+                    return Ok(overview);
                 }
                 Err(Error::Unauthorized) => (),
                 Err(error) => return Err(error),

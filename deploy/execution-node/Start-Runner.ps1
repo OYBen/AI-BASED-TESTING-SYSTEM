@@ -13,6 +13,19 @@ $release=Join-Path $homeDir "releases/$($cfg.version)"
 if((Get-FileHash -LiteralPath "$release/release.json").Hash -ne $cfg.sha){throw '安装清单不匹配。'}
 $m=Get-Content -LiteralPath "$release/release.json" -Raw|ConvertFrom-Json
 foreach($entry in $m.files){if((Get-FileHash -LiteralPath "$release/$($entry.name)").Hash -ne $entry.sha256){throw '执行机文件校验未通过。'}}
+# The desktop host is independent of all task jobs. Never close another user window.
+$desktop=Join-Path $env:LOCALAPPDATA 'SPECUS/SessionHost'
+if(Test-Path -LiteralPath "$desktop/host.json"){
+    try {
+        $active=$false
+        if(Test-Path -LiteralPath "$desktop/owner.lock"){
+            try{$probe=[IO.File]::Open("$desktop/owner.lock",'Open','ReadWrite','None');$probe.Close()}catch{$active=$true}
+        }
+        if(!$active){
+            Start-Process -WindowStyle Hidden -FilePath "$release/runner.exe" -ArgumentList 'session-host' -WorkingDirectory $desktop -ErrorAction Stop
+        }
+    }catch{Write-Warning "独立桌面未接通，继续后台执行。"}
+}else{Write-Host "尚未配置独立桌面，沿用原宿主。"}
 $lock=[Threading.Mutex]::new($false,"Local\SPECUS-$($cfg.node)-$component")
 try{$acquired=$lock.WaitOne(0)}catch [Threading.AbandonedMutexException]{$acquired=$true}
 if(!$acquired){$lock.Dispose();Write-Host "$component 已在运行，请在执行机详情刷新状态。";return}

@@ -333,7 +333,7 @@ pub(crate) struct RunnerRequestGate {
 }
 
 fn knowledge_route(path:&str)->bool {
-    matches!(path,"/v1/runner-knowledge/manifest"|"/v1/runner-knowledge/sync"|"/v1/runner-knowledge/receipts")
+    matches!(path,"/v1/runner-knowledge/manifest"|"/v1/runner-knowledge/sync"|"/v1/runner-knowledge/receipts"|"/v1/runner-knowledge/memory")
 }
 
 fn enrolled_planning_route(path:&str)->bool {

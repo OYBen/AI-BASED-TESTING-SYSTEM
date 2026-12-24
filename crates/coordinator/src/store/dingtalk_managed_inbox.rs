@@ -869,7 +869,11 @@ pub(crate) fn case_reply(
           -- Never send a new receipt through the old request's callback.
           AND NOT EXISTS(SELECT 1 FROM shared_history_followups h WHERE h.case_id=d.case_id)
           AND ((?2 IS NULL AND a.delivery_key IS NULL) OR (d.delivery_key=?2 AND a.state='dispatching'))
-         ORDER BY c.id LIMIT 1",
+          AND NOT EXISTS(SELECT 1 FROM master_case_delivery_intents prev
+            LEFT JOIN master_case_delivery_attempts ack ON ack.delivery_key=prev.delivery_key
+            WHERE prev.origin_receipt_id=d.origin_receipt_id AND prev.case_id=d.case_id
+              AND prev.event='accepted' AND d.event='task_numbered' AND coalesce(ack.state,'')!='channel_accepted')
+         ORDER BY c.id,CASE d.event WHEN 'accepted' THEN 0 ELSE 1 END LIMIT 1",
         params![input.receipt_id,input.authorize],
         |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
     ).optional()?;
@@ -919,7 +923,11 @@ pub(crate) fn case_reply(
             }else if let Some((_,ref name))=inferred {
                 format!("已识别为「{name}」。")
             }else{String::new()};
-            let ask=if inferred.is_some() {
+            let ask=if task_id.is_some() {
+                "已按本次指定项目建单。"
+            } else if tx.query_row("SELECT EXISTS(SELECT 1 FROM master_case_project_questions WHERE case_id=? AND created_receipt_id=? AND selected_project IS NOT NULL)",params![id,input.receipt_id],|r|r.get::<_,bool>(0))? {
+                "已记录指定项目，请补充测试目的和范围。"
+            } else if inferred.is_some() {
                 "请回复项目名称、关键词或项目 ID。"
             } else {
                 "请回复归属项目，并说明本次测试目的（例如：快速探索走查、专项功能/缺陷验证、迭代系统回归或线上异常排查）。"
@@ -1181,7 +1189,7 @@ pub(super) fn completion(db:&mut Connection,fence:Option<&crate::store::conversa
         id
     };
     let report:Value=serde_json::from_str(&raw)?;
-    let body=format!("受理单号：{}\n任务 {} 已结案。\n任务页只读探索已核对 {} 项，{}。未执行写操作或跨角色验证。详细报告见工作台任务详情。",crate::store::public_id(&tx,"case",case)?,crate::store::public_id(&tx,"task",task)?,report["verified"],match report["outcome"].as_str(){Some("passed")=>"本次范围通过",Some("failed")=>"发现缺陷",_=>"结论不确定"});
+    let body=format!("受理单号：{}\n任务 {} 已结案。\n只读探索已核对 {} 项，{}。未执行写操作或跨角色验证。详细报告见工作台任务详情。",crate::store::public_id(&tx,"case",case)?,crate::store::public_id(&tx,"task",task)?,report["verified"],match report["outcome"].as_str(){Some("passed")=>"本次范围通过",Some("failed")=>"发现缺陷",_=>"结论不确定"});
     tx.execute("INSERT INTO conversation_messages(segment_id,logical_key,direction,sender_name,recipient_name,
          recorded_at,business_state,task_id,content_state,transmission,attempt_generation,sender_name_source)
          VALUES(?1,?2,'outbound',?3,?4,?5,'reply',?6,'available','dispatching',1,'registered_robot')",
@@ -1293,7 +1301,16 @@ pub(super) fn assist_notify(
              WHERE o.robot_id = ?1 AND o.generation = ?2 AND o.epoch = ?3
                AND ?4 < m.recorded_at + s.retention_seconds
                AND ra.workspace_id = i.workspace_id
-               AND ra.state IN ('pending', 'interrupted')
+               AND (ra.state IN ('pending', 'interrupted') OR (ra.state='closed' AND ra.activity_id='worker_load_diagnostic'
+                    AND ra.target_origin='specus://worker-load' AND EXISTS(
+                      SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id
+                      JOIN master_case_activity_workers x ON x.task_id=t.id JOIN master_planning_work w ON w.id=x.work_id
+                      WHERE a.id=ra.source_attempt_id AND a.load_failure IS NOT NULL AND a.status='blocked'
+                      AND t.status='blocked' AND w.task_id=ra.task_id
+                      AND NOT EXISTS(SELECT 1 FROM master_case_activity_workers y JOIN tasks newer ON newer.id=y.task_id
+                        WHERE y.work_id=x.work_id AND y.task_id>t.id AND CASE WHEN json_valid(newer.expectation) AND json_valid(t.expectation)
+                        THEN json_extract(newer.expectation,'$.shared_context.scope')=json_extract(t.expectation,'$.shared_context.scope')
+                        ELSE 0 END))))
                AND (?5 IS NULL OR (ra.id = ?5 AND ra.version = ?6))
                AND NOT EXISTS(
                    SELECT 1 FROM runtime_assist_dingtalk_deliveries del

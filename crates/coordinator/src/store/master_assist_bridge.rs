@@ -418,7 +418,13 @@ fn kind_label(kind: &str) -> &'static str {
 
 /// Formats an actionable, zero-secret DingTalk message for proactive notification or `/assist` detail.
 pub(crate) fn format_assist_notification_body(item: &ActiveAssistItem) -> String {
+    if item.state=="closed" && item.target_origin=="specus://worker-load" {
+        return format!("【测试进度】任务 {}\n{}",item.task_display_code,item.affected_summary)
+    }
     let mut lines = Vec::new();
+    if item.kind=="material" && item.target_origin=="specus://leader-review" {
+        return format!("【测试进度 · 证据待核实】任务 {}\n{}\n已保留现有结果，无需裁决。可追问详情，或回复「协助 {} 补充材料：…」补充依据。",item.task_display_code,item.affected_summary,item.task_display_code);
+    }
     let headline = if item.state == "interrupted" {
         format!("【协作中断待恢复 · {}】", kind_label(&item.kind))
     } else if item.version > 1 && item.verification_summary.is_some() {
@@ -490,7 +496,7 @@ pub(crate) fn format_assist_notification_body(item: &ActiveAssistItem) -> String
         }
         _ => {
             lines.push(format!(
-                "可直接在本会话回复：\n• 「协助 {} 裁决：<明确结论>」\n• 或「协助 {} 跳过」跳过此项",
+                "可继续追问或补证，均不提交决定。\n• 「协助 {} 裁决：<明确结论及限定条件>」\n• 或「协助 {} 跳过」跳过此项",
                 item.task_display_code, item.task_display_code
             ));
         }
@@ -655,6 +661,11 @@ pub(crate) fn parse_fast_assist_command(raw_body: &str, arg_only: &str) -> Assis
 
 /// Unified channel assist resolver shared by `/assist`, `协助 ...`, and semantic `assist_resolve`.
 /// Always enforces plaintext-credential refusal, permission checks, disambiguation, and W6 Leader wakeup.
+pub(super) fn is_discussion(note:&str)->bool {
+    let n=note.trim();
+    n.ends_with(['?','？']) || ["请问","为什么","为何","哪些","哪一","什么","是否","能否","怎么","如何","请说明","请解释","请提供","请列出","先别","稍后","暂缓","等一下"].iter().any(|k|n.contains(k))
+}
+
 pub(crate) fn resolve_from_channel(
     tx: &Transaction<'_>,
     workspace: &str,
@@ -795,6 +806,21 @@ pub(crate) fn resolve_from_channel(
     }
 
     let assist = matched[0];
+    let text=req.note.as_deref().unwrap_or(&req.raw_text).trim();
+    if (assist.kind=="decision" || assist.target_origin=="specus://leader-review") && (is_discussion(text) || (assist.kind=="decision" && req.mode.as_deref()==Some("provide_material"))) {
+        let kind=if is_discussion(text){"discussion"}else{"evidence"};
+        if text.len()>4096 || text.is_empty(){return Err(Error::BadRequest("invalid discussion"))}
+        tx.execute("INSERT OR IGNORE INTO assist_dialog VALUES(?,?,?,?,?,?)",params![assist.assist_id,assist.version,actor,kind,text,now])?;
+        let facts=tx.query_row("SELECT json_extract(r.report,'$.checks') FROM runtime_assist_requests a JOIN agent_reviews r ON r.attempt_id=a.source_attempt_id WHERE a.id=?",[&assist.assist_id],|r|r.get::<_,Option<String>>(0)).optional()?.flatten();
+        let mut lines=vec![format!("{} · 已记录，未提交决定。{}",assist.task_display_code,assist.affected_summary)];
+        if let Some(v)=facts.and_then(|s|serde_json::from_str::<Value>(&s).ok()){
+            for x in v.as_array().into_iter().flatten().take(6){
+                lines.push(format!("观察 {} · {}",x["call"],x["fact"].as_str().unwrap_or("缺证").chars().take(160).collect::<String>()));
+            }
+        }
+        lines.push("可继续追问或补证。明确决定时请说明适用条件。".into());
+        return Ok(AssistReplyResult{reply:lines.join("\n"),task_id:Some(assist.task_id),resolved:false})
+    }
     let Some(mode_raw) = req.mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         // Specific task referenced without action mode -> show actionable card for that assist
         return Ok(AssistReplyResult {
@@ -1342,6 +1368,14 @@ mod tests {
             .unwrap();
         assert_eq!(disp_reason, "runtime_assist:existing_identity");
 
+        for (mode,note) in [("provide_decision","请解释证据？"),("provide_decision","请解释证据？"),("provide_material","补充材料甲"),("provide_decision","是否已核实？")] {
+            let tx=store.db.transaction().unwrap();
+            let req=AssistResolveRequest{assist_id:Some(aid2.clone()),mode:Some(mode.into()),note:Some(note.into()),raw_text:note.into(),..Default::default()};
+            let res=resolve_from_channel(&tx,"ws1","user1",&req,144).unwrap();
+            assert!(!res.resolved && res.reply.contains("未提交决定"));
+            tx.commit().unwrap();
+        }
+        assert_eq!(store.db.query_row("SELECT COUNT(*) FROM assist_dialog WHERE assist_id=?",[&aid2],|r|r.get::<_,i64>(0)).unwrap(),3);
         // S14a: Resolve decision assist on TSK-0039
         {
             let tx = store.db.transaction().unwrap();
@@ -1365,6 +1399,10 @@ mod tests {
             .unwrap();
         assert_eq!(st2, "resolved");
         assert_eq!(mode2, "provide_decision");
+        let tx=store.db.transaction().unwrap();
+        let ctx=super::runtime_assist::pending_leader_assist_recovery(&tx,39,302).unwrap().unwrap();
+        assert_eq!(ctx["dialogue"][3]["original"],"按向上取整到分验收");
+        tx.commit().unwrap();
 
         // S14b: Skip assist on TSK-0040
         let a3 = store
@@ -1404,6 +1442,8 @@ mod tests {
         assert_eq!(st3, "closed");
         assert_eq!(mode3, "skip");
     }
+
+    include!("../../fixtures/shared_context.rs");
 
     #[test]
     fn proactive_assist_notify_peek_take_outcome_dedup_and_version_bump() {

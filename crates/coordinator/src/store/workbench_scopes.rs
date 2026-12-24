@@ -36,6 +36,14 @@ pub(crate) enum ScopeChange {
         active: bool,
         create: bool,
     },
+    ProjectProfile {
+        workspace_id: String,
+        id: String,
+        expected_name: String,
+        expected_description: String,
+        name: String,
+        description: String,
+    },
     Grant {
         workspace_id: Option<String>,
         project_id: Option<String>,
@@ -96,8 +104,17 @@ fn verify_label(id: &str, name: &str) -> Result<(), Error> {
     Ok(())
 }
 
+fn verify_project_label(id: &str, name: &str) -> Result<(), Error> {
+    if !valid_workspace_id(id) || name.trim().is_empty() || name.chars().count() > 128
+        || name.chars().any(char::is_control)
+    {
+        return Err(Error::BadRequest("invalid scope ID or name"));
+    }
+    Ok(())
+}
+
 fn verify_project_details(id: &str, name: &str, kind: &str) -> Result<(), Error> {
-    verify_label(id, name)?;
+    verify_project_label(id, name)?;
     if !matches!(kind, "iteration" | "maintenance" | "release" | "other") {
         return Err(Error::BadRequest("invalid project type"));
     }
@@ -380,6 +397,33 @@ impl Store {
                     Some(workspace_id),
                     Some(id),
                 )
+            }
+            ScopeChange::ProjectProfile {
+                workspace_id, id, expected_name, expected_description, name, description,
+            } => {
+                require_project_management(&tx, actor, &workspace_id, Some(&id), None)?;
+                let name = name.trim();
+                verify_project_label(&id, name)?;
+                let description = normalize_project_description(&description)?;
+                let current: (String, Option<String>) = tx.query_row(
+                    "SELECT COALESCE(display_name,id),description FROM workspace_projects
+                     WHERE workspace_id=?1 AND id=?2",
+                    params![workspace_id, id], |row| Ok((row.get(0)?, row.get(1)?)),
+                ).optional()?.ok_or(Error::Conflict("project unavailable"))?;
+                // The immediate transaction serializes comparison and update. A lost
+                // response can be retried without creating a duplicate audit entry.
+                if current.0 == name && current.1 == description {
+                    return Ok(());
+                }
+                if current.0 != expected_name || current.1.as_deref().unwrap_or("") != expected_description {
+                    return Err(Error::Conflict("project profile changed"));
+                }
+                tx.execute(
+                    "UPDATE workspace_projects SET display_name=?3,description=?4
+                     WHERE workspace_id=?1 AND id=?2",
+                    params![workspace_id, id, name, description],
+                )?;
+                ("project.update", Some(workspace_id), Some(id))
             }
             ScopeChange::Grant {
                 workspace_id,
@@ -712,5 +756,22 @@ mod project_description_tests {
             [], |r|r.get::<_,i64>(0)).unwrap(), 7);
         assert_eq!(store.db.query_row("SELECT count(*) FROM workbench_scope_changes", [],
             |r|r.get::<_,i64>(0)).unwrap(), 6);
+        let edit = |name: &str| ScopeChange::ProjectProfile {
+            workspace_id: "space".into(), id: "existing".into(),
+            expected_name: "Fixture project".into(), expected_description: String::new(),
+            name: name.into(), description: "  新描述  ".into(),
+        };
+        assert!(verify_project_details("existing", &"测".repeat(128), "other").is_ok());
+        assert!(verify_project_details("existing", &"测".repeat(129), "other").is_err());
+        assert!(store.change_scope_admin(&reader, edit("禁止"), 11).is_err());
+        store.change_scope_admin(&manager, edit("新名称"), 12).unwrap();
+        store.change_scope_admin(&manager, edit("新名称"), 13).unwrap();
+        assert!(matches!(store.change_scope_admin(&manager, edit("旧稿"), 14), Err(Error::Conflict(_))));
+        assert_eq!(get(&store, "existing"), "新描述");
+        assert_eq!(store.db.query_row("SELECT display_name,policy_version FROM workspace_projects
+            WHERE workspace_id='space' AND id='existing'", [], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))
+            .unwrap(), ("新名称".to_owned(), 7));
+        assert_eq!(store.db.query_row("SELECT count(*) FROM workbench_scope_changes", [],
+            |r|r.get::<_,i64>(0)).unwrap(), 7);
     }
 }

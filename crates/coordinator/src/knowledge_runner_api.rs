@@ -14,6 +14,7 @@ use serde_json::Value;
 
 pub(crate) fn routes() -> Router<SharedStore> {
     Router::new()
+        .route("/v1/runner-knowledge/memory",post(memory))
         .route("/v1/runner-knowledge/manifest", get(manifest))
         .route("/v1/attempts/{id}/knowledge", get(attempt_manifest))
         .route("/v1/runner-knowledge/sync", post(sync))
@@ -59,6 +60,18 @@ async fn receipt(
 ) -> Result<Json<Value>, Error> {
     stored(store, move |db, now| {
         db.knowledge_receipt(runner.binding().ok_or(Error::Unauthorized)?, input, now)
+    })
+    .await
+    .map(Json)
+}
+
+async fn memory(
+    State(store): State<SharedStore>,
+    Extension(runner): Extension<RunnerPrincipal>,
+    Json(input): Json<Value>,
+) -> Result<Json<Value>, Error> {
+    stored(store, move |db, now| {
+        db.project_memory(runner.binding().ok_or(Error::Unauthorized)?, input, now)
     })
     .await
     .map(Json)

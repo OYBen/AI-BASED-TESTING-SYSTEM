@@ -176,7 +176,7 @@ impl Coordinator {
 
     fn master_heartbeat(&self)->Result<()> {
         let heartbeat=self.post(&["v1","master-planning","heartbeat"], &json!({
-            "environment":"synthetic-local","free_slots":1,"busy":false,"workbench_origin":self.base_url.origin().ascii_serialization()
+            "environment":"synthetic-local","free_slots":1,"busy":false,"shared_context":true,"model_recovery":true,"live_routing":true,"scoped_citations":true,"corrected_context":true,"settled_actions":true,"priority_followup":true,"context_observer":true,"evidence_focus":true,"evidence_finalize":true,"workbench_origin":self.base_url.origin().ascii_serialization()
         }))?;
         check_status(&heartbeat,StatusCode::NO_CONTENT,"planning node heartbeat")
     }
@@ -284,6 +284,7 @@ pub fn accept_managed_master_work(&self) -> Result<()> {
     }
     let endpoint = if work.direct { "master-direct-planning" } else { "master-planning" };
     self.accept_master_stages(endpoint, work.work_id, work.generation, &work.manifest_digest)?;
+    if !work.direct {self.sync_memory(json!({"work":work.work_id,"generation":work.generation,"digest":work.manifest_digest}));}
     if let Some(executable) = env::var_os("RUNNER_MASTER_LEADER_CODEX_BIN") {
         let manifest: Value = serde_json::from_str(&input.manifest_json)?;
         let formal=manifest["case_basis"].is_object();
@@ -323,19 +324,36 @@ pub fn accept_managed_master_work(&self) -> Result<()> {
 }
 
 #[cfg(windows)]
+fn review_receipt(&self,record:&Value)->Result<()>{
+    use std::io::Write;
+    let Some(root)=self.reports() else{return Err("review journal directory unavailable".into())};
+    let dir=root.join("assessments");
+    fs::create_dir_all(&dir)?;
+    let mut file=fs::OpenOptions::new().create(true).append(true)
+        .open(dir.join(format!("{}-{}.jsonl",record["work"],record["generation"])))?;
+    let mut line=serde_json::to_vec(record)?;
+    line.push(b'\n');
+    file.write_all(&line)?;
+    file.sync_data()?;
+    Ok(())
+}
 fn review_shared_scope(&self,work:&crate::master_planning_process::PlanningProcess,manifest:&Value,executable:&std::ffi::OsStr)->Result<()> {
     let id=work.work_id.to_string();
     let path=["v1","master-planning",id.as_str(),"scope-changes"];
+    let binding=json!({"digest":work.manifest_digest,"space":manifest["workspace_id"],"project":manifest["project_id"],"parent":manifest["task_id"],"instance":"leader","node":work.runner_id,"scope":manifest["scope_version"],"assets":crate::coordinator::sha256(manifest["assets"].to_string().as_bytes()),"task":manifest["task_id"],"work":work.work_id,"generation":work.generation,"role":"test-leader"});
     let mut payload=json!({"generation":work.generation,"manifest_digest":work.manifest_digest});
     let response=self.post(&path,&payload)?;
     check_status(&response,StatusCode::OK,"scope queue")?;
     let queue:Value=read_json(response)?;
     if queue["assist_recovery"].is_object(){
-        let item=&queue["assist_recovery"];
+        let mut recovery=queue["assist_recovery"].clone();
+        recovery["objective"]=manifest["case_basis"]["objective"].clone();
+        let document_read=read_project_document(&mut recovery,manifest);
+        recovery["_session"]=binding.clone();let item=&recovery;
         let directory=tempfile::Builder::new().prefix("specus-assist-leader-").tempdir()?;
         let (output,receipt)=crate::codex_fixture::local_dev::decide_scope_change(item,&std::fs::canonicalize(directory.path())?,executable)?;
         let decision:Value=serde_json::from_str(&output)?;
-        payload["assist_decision"]=json!({
+        payload["assist_decision"]=json!({"document_read":document_read,
             "assist_id":item["assist_id"],
             "assist_version":item["assist_version"],
             "decision":decision,
@@ -348,13 +366,48 @@ fn review_shared_scope(&self,work:&crate::master_planning_process::PlanningProce
         return Ok(())
     }
     if queue["browser_review"].is_object(){
-        let item=&queue["browser_review"];
+        let mut enriched=queue["browser_review"].clone();enriched["_session"]=binding.clone();
+        enriched["review_generation"]=json!(work.generation);
+        enriched["work_id"]=enriched["work"].clone();
+        enriched["parent_task"]=enriched["task"].clone();
+        enriched["reference"]=crate::agent_worker::reference(&enriched);
+        let item=&enriched;
         let directory=tempfile::Builder::new().prefix("specus-assess-").tempdir()?;
-        let (output,receipt)=crate::codex_fixture::local_dev::decide_scope_change(item,&std::fs::canonicalize(directory.path())?,executable)?;
-        let assessment:Value=serde_json::from_str(&output)?;
-        payload["assessment"]=json!({"attempt":item["attempt"],"digest":item["digest"],"decision":assessment,
+        let log=|phase:&str,status:Option<u16>,detail:&str,hash:&str| self.review_receipt(&json!({
+            "work":work.work_id,"generation":work.generation,"attempt":item["attempt"],
+            "evidence_digest":item["digest"],"phase":phase,"status":status,"detail":detail,"digest":hash,
+            "at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis()}));
+        log("review_started",None,"","")?;
+        let (output,receipt)=match crate::codex_fixture::local_dev::decide_scope_change(item,&std::fs::canonicalize(directory.path())?,executable){
+            Ok(v)=>v,Err(e)=>{log("model_error",None,"no_assessment",&sha256(e.to_string().as_bytes()))?;return Err(e)}
+        };
+        let assessment:Value=match serde_json::from_str(&output){
+            Ok(v)=>v,Err(e)=>{log("parse_error",None,&format!("invalid_json {}:{}",e.line(),e.column()),&sha256(output.as_bytes()))?;return Err(e.into())}
+        };
+        payload["assessment"]=json!({"attempt":item["attempt"],"digest":item["digest"],"decision":assessment,"reference_digest":item["reference"]["sha256"],
             "turn":receipt["turn_id"],"thread":receipt["thread_id"],"model":receipt["model_id"],"status":receipt["turn_status"]});
-        let response=self.post(&path,&payload)?;
+        let hash=sha256(&serde_json::to_vec(&payload)?);
+        log("submitting",None,"",&hash)?;
+        let response=match self.post(&path,&payload){
+            Ok(r)=>r,Err(e)=>{
+                let kind=match e.downcast_ref::<reqwest::Error>(){
+                    Some(err) if err.is_timeout()=>"timeout",
+                    Some(err) if err.is_connect()=>"connect",
+                    _=>"transport"};
+                log("outcome_unknown",None,kind,&hash)?;
+                return Err(e)
+            }
+        };
+        let status=response.status();
+        let (phase,reason)=match status.as_u16(){
+            200=>("accepted","committed"),
+            400|422=>("rejected","validation"),
+            401|403=>("rejected","authority"),
+            409=>("rejected","state_conflict"),
+            404=>("rejected","missing"),
+            _=>("outcome_unknown","unexpected_http")
+        };
+        log(phase,Some(status.as_u16()),reason,&hash)?;
         check_status(&response,StatusCode::OK,"worker evidence review")?;
         return Ok(())
     }
@@ -371,7 +424,7 @@ fn review_shared_scope(&self,work:&crate::master_planning_process::PlanningProce
         check_status(&response,StatusCode::OK,"material review")?;
     }
     for request in queue["pending"].as_array().ok_or("missing scope change queue")?.iter().take(5){
-        let input=json!({"planning_kind":"shared_scope","target_build":manifest["case_basis"]["target_build"],
+        let input=json!({"_session":binding.clone(),"planning_kind":"shared_scope","target_build":manifest["case_basis"]["target_build"],
             "original_scope":manifest["case_basis"]["test_scope"],"requested_scope":request["requested_scope"]});
         let directory=tempfile::Builder::new().prefix("specus-scope-change-").tempdir()?;
         let (output,_)=crate::codex_fixture::local_dev::decide_scope_change(&input,&std::fs::canonicalize(directory.path())?,executable)?;
@@ -593,7 +646,7 @@ fn accept_master_stages(&self, endpoint: &str, id: i64, generation: i64, digest:
         identity_id: Option<&str>,
         summary: Option<&str>,
     ) -> Result<()> {
-        let _ = self.post(
+        let response = self.post(
             &[
                 "v1",
                 "attempts",
@@ -610,7 +663,8 @@ fn accept_master_stages(&self, endpoint: &str, id: i64, generation: i64, digest:
                 "identity_id": identity_id,
                 "summary": summary,
             }),
-        );
+        )?;
+        response.error_for_status()?;
         Ok(())
     }
 
@@ -726,6 +780,21 @@ fn accept_master_stages(&self, endpoint: &str, id: i64, generation: i64, digest:
         read_json(response)
     }
 
+    pub(crate) fn project_memory(&self,body:&Value)->Result<Value>{
+        let r=self.post(&["v1","runner-knowledge","memory"],body)?;
+        check_status(&r,StatusCode::OK,"project memory")?;
+        Ok(r.json()?)
+    }
+    pub(crate) fn sync_memory(&self,mut body:Value){
+        if let Err(e)=(||->Result<()>{
+            body["action"]=json!("sync");
+            let resp=self.project_memory(&body)?;
+            body["action"]=json!("ack");
+            body["snapshot"]=resp["snapshot"].clone();
+            self.project_memory(&body)?;
+            Ok(())
+        })(){eprintln!("project memory unavailable; continuing without history: {e}")}
+    }
     fn post(&self, path: &[&str], body: &Value) -> Result<Response> {
         let mut url = self.base_url.clone();
         url.path_segments_mut()
@@ -832,4 +901,28 @@ fn check_status(response: &Response, expected: StatusCode, operation: &str) -> R
         return Err(format!("{operation} returned HTTP {status}").into());
     }
     Ok(())
+}
+
+// A user grant permits one exact object in one scope. Never use an inbound URL as a command.
+fn read_project_document(data:&mut Value,m:&Value)->Option<Value>{
+    let src=data["document_source"].clone();
+    let node=src["node"].as_str()?;
+    if node.is_empty() || node.len()>128 || !node.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_'||c==b'-') ||
+        src["space"]!=m["workspace_id"] || src["task"]!=m["task_id"] {return None}
+    let file=std::path::PathBuf::from(env::var_os("RUNNER_DATA_DIR")?).join("document-access.json");
+    let bytes=fs::read(&file).ok()?;
+    let policy:Value=serde_json::from_slice(&bytes).ok()?;
+    let grant=policy.as_array()?.iter().find(|p|p["enabled"]==true && p["source"]==src && p["project"]==m["project_id"])?;
+    let cli=std::path::PathBuf::from(env::var_os("USERPROFILE")?).join(".local/bin/dws.exe");
+    if format!("{:x}",Sha256::digest(fs::read(&cli).ok()?))!=grant["cli_sha256"].as_str()? {return None}
+    let output=std::process::Command::new(cli).args(["doc","read","--node",node,"--format","json"])
+        .stdin(std::process::Stdio::null()).output().ok()?;
+    if !output.status.success() || output.stdout.len()>524288 || fs::read(&file).ok()?!=bytes{return None}
+    let doc:Value=serde_json::from_slice(&output.stdout).ok()?;
+    let text=doc["markdown"].as_str()?;
+    if doc["success"]!=true || doc["nodeId"]!=node || text.trim().is_empty() || text.len()>70000 {return None}
+    let hash=format!("{:x}",Sha256::digest(text.as_bytes()));
+    if grant["content_sha256"]!=hash{return None}
+    data["document"]=json!({"untrusted_markdown":text,"version":hash});
+    Some(json!({"source":src,"version":hash}))
 }

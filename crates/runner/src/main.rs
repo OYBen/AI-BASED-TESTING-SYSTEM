@@ -22,12 +22,20 @@ mod coordinator;
 mod inspector_protocol;
 mod leader;
 mod manifest_envelope;
+#[cfg(test)]
+#[path = "../fixtures/refund.rs"]
 mod refund;
+#[cfg(test)]
+#[path = "../fixtures/refund_export.rs"]
 mod refund_export;
+#[cfg(test)]
+#[path = "../fixtures/membership_orders.rs"]
 mod membership_orders;
-mod explore;
+
 mod workspace_skills;
 mod agent_worker;
+#[cfg(test)]
+#[path = "../fixtures/refund_latency.rs"]
 mod refund_latency;
 #[path = "../../refund_rule.rs"]
 mod refund_rule;
@@ -72,6 +80,12 @@ fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         #[cfg(windows)]
+        Some("session-host") if args.len()==1=>{
+            let status=std::process::Command::new("python.exe").args(["-I","-B","-c",include_str!("../../../deploy/execution-node/SessionHost.py")]).status()?;
+            if !status.success(){return Err("desktop connection unavailable".into())}
+            Ok(())
+        },
+        #[cfg(windows)]
         Some("enrollment-validate-once") if args.len()==1=>execution_node_runner::validate_once(),
         #[cfg(windows)]
         Some("enrollment-validation-child") if args.len()==1=>execution_node_runner::probe_child(),
@@ -82,10 +96,11 @@ fn run() -> Result<()> {
             let c=Coordinator::from_env()?;
             if let Some(claim)=c.claim(audit::ROLE,false)?{
                 run_claim(&c,claim,Execution::Audit,codex_fixture::Mode::Disabled)
-            }else{run_once(Execution::Refund)}
+            }else{run_once(Execution::Worker)}
         }
-        Some("worker-once") if args.len()==1 => run_once(Execution::Refund),
-        Some("refund-once") if args.len() == 1 => run_once(Execution::Refund),
+        Some("worker-once") if args.len()==1 => run_once(Execution::Worker),
+        #[cfg(test)]
+        Some("refund-once") if args.len() == 1 => run_once(Execution::Worker),
         Some("audit-once") if args.len() == 1 => run_once(Execution::Audit),
         Some("leader-once") if args.len() == 1 => run_once(Execution::Leader),
         Some("master-project-plan-once") if args.len() == 5 => Coordinator::from_env()?
@@ -138,7 +153,7 @@ fn run() -> Result<()> {
         #[cfg(windows)]
         Some("job-probe-leaf") if args.len() == 1 => supervisor::job_probe_leaf(),
         _ => Err(
-            "usage: runner knowledge-sync-once | enrollment-validate-once | dispatch-once | dispatch-watch | once | refund-once | audit-once | leader-once | master-project-plan-once WORKSPACE PROJECT WORK_ID MANIFEST_DIGEST | master-direct-plan-once WORKSPACE WORK_ID MANIFEST_DIGEST | asset-once | repeat-once | codex-probe | role-probe | job-probe (Windows)"
+            "usage: runner knowledge-sync-once | enrollment-validate-once | dispatch-once | dispatch-watch | once | worker-once | audit-once | leader-once | master-project-plan-once WORKSPACE PROJECT WORK_ID MANIFEST_DIGEST | master-direct-plan-once WORKSPACE WORK_ID MANIFEST_DIGEST | asset-once | repeat-once | codex-probe | role-probe | job-probe (Windows)"
                 .into(),
         ),
     }
@@ -146,7 +161,7 @@ fn run() -> Result<()> {
 
 enum Execution {
     Fixture,
-    Refund,
+    Worker,
     Audit,
     Leader,
     Asset,
@@ -160,18 +175,22 @@ impl Execution {
             Self::Leader => leader::ROLE,
             Self::Asset => asset_role::ROLE,
             Self::Repeat => coordinator::REPEAT_ROLE,
-            Self::Refund | Self::Fixture => coordinator::WORKER_ROLE,
+            Self::Worker | Self::Fixture => coordinator::WORKER_ROLE,
         }
     }
 }
 
 enum Prepared {
     Fixture,
+    #[cfg(test)]
     Refund(refund::Prepared),
+    #[cfg(test)]
     Orders(membership_orders::Probe),
-    Explore(serde_json::Value),
+
     AgentWorker(serde_json::Value),
+    #[cfg(test)]
     Export(refund_export::Probe),
+    #[cfg(test)]
     Latency(refund_latency::Probe),
     Audit(audit::Specification),
     Leader(leader::Work),
@@ -255,7 +274,7 @@ fn dispatch_once(log_idle: bool) -> Result<()> {
     };
     let mode = match claim.role_id.as_str() {
         leader::ROLE => Execution::Leader,
-        coordinator::WORKER_ROLE => Execution::Refund,
+        coordinator::WORKER_ROLE => Execution::Worker,
         audit::ROLE => Execution::Audit,
         asset_role::ROLE => Execution::Asset,
         coordinator::REPEAT_ROLE => Execution::Repeat,
@@ -265,13 +284,13 @@ fn dispatch_once(log_idle: bool) -> Result<()> {
 }
 
 fn run_once(mode: Execution) -> Result<()> {
-    let codex_mode = if matches!(mode, Execution::Refund | Execution::Repeat) {
+    let codex_mode = if matches!(mode, Execution::Worker | Execution::Repeat) {
         codex_fixture::Mode::from_env()?
     } else {
         codex_fixture::Mode::Disabled
     };
     let coordinator = Coordinator::from_env()?;
-    let Some(claim) = coordinator.claim(mode.role(), matches!(mode, Execution::Refund))? else {
+    let Some(claim) = coordinator.claim(mode.role(), matches!(mode, Execution::Worker))? else {
         println!("no released task");
         return Ok(());
     };
@@ -292,20 +311,24 @@ fn run_claim(
         if (claim.defect_context.is_some()
             || claim.seal_context.is_some()
             || claim.impact_context.is_some())
-            && !matches!(mode, Execution::Refund)
+            && !matches!(mode, Execution::Worker)
         {
-            return Err("exact-build execution requires the controlled refund mode".into());
+            return Err("exact-build execution requires the authorized worker mode".into());
         }
         let operation = match mode {
             Execution::Fixture => Prepared::Fixture,
-            Execution::Refund if explore::matches(&claim) => Prepared::Explore(explore::prepare(&claim)?),
-            Execution::Refund if agent_worker::matches(&claim) => Prepared::AgentWorker(agent_worker::prepare(&claim)?),
-            Execution::Refund if membership_orders::matches(&claim) => Prepared::Orders(membership_orders::Probe::prepare(&claim)?),
-            Execution::Refund if claim.manifest.assets.iter().any(|a|a.id=="refund-export-observer") =>
+            Execution::Worker if agent_worker::matches(&claim) => Prepared::AgentWorker(agent_worker::prepare(&claim)?),
+            #[cfg(test)]
+            Execution::Worker if membership_orders::matches(&claim) => Prepared::Orders(membership_orders::Probe::prepare(&claim)?),
+            #[cfg(test)]
+            Execution::Worker if claim.manifest.assets.iter().any(|a|a.id=="refund-export-observer") =>
                 Prepared::Export(refund_export::Probe::prepare(&claim)?),
-            Execution::Refund if claim.manifest.assets.iter().any(|a|a.id=="refund-latency-observer") =>
+            #[cfg(test)]
+            Execution::Worker if claim.manifest.assets.iter().any(|a|a.id=="refund-latency-observer") =>
                 Prepared::Latency(refund_latency::Probe::prepare(&claim)?),
-            Execution::Refund => Prepared::Refund(refund::Prepared::new(&claim)?),
+            #[cfg(test)]
+            Execution::Worker => Prepared::Refund(refund::Prepared::new(&claim)?),
+            #[cfg(test)]
             Execution::Repeat => {
                 let context = claim
                     .repeat_context
@@ -321,6 +344,8 @@ fn run_claim(
                 }
                 Prepared::Refund(refund::Prepared::new(&claim)?)
             }
+            #[cfg(not(test))]
+            Execution::Worker | Execution::Repeat => return Err("unsupported execution contract: a frozen agent-exec-v1 specification is required".into()),
             Execution::Audit => Prepared::Audit(audit::Specification::parse(&claim)?),
             Execution::Leader => Prepared::Leader(leader::Work::parse(&claim)?),
             Execution::Asset => Prepared::Asset(asset_role::Specification::parse(&claim)?),
@@ -343,7 +368,7 @@ fn run_claim(
     coordinator.loaded(&claim, workspace.id(), &load_provenance)?;
     let mut lease = coordinator.renew(&claim)?;
     #[cfg(windows)]
-    if matches!(mode, Execution::Refund | Execution::Audit) && env::var("SPECUS_ENROLLED_WORKER").as_deref()==Ok("1") {
+    if matches!(mode, Execution::Worker | Execution::Audit) && env::var("SPECUS_ENROLLED_WORKER").as_deref()==Ok("1") {
         let mut inspector=std::process::Command::new(env::current_exe()?.with_file_name("runner-inspector.exe"));
         workspace.configure_process(&mut inspector);
         inspector.envs(["COORDINATOR_URL","COORDINATOR_ADDR","COORDINATOR_INSPECTOR_TOKEN","RUNNER_INSPECTOR_ID","SPECUS_ENROLLED_WORKER"]
@@ -362,6 +387,7 @@ fn run_claim(
         Ok(lease)
     };
     let (kind, outcome, performed, observations) = match operation {
+        #[cfg(test)]
         Prepared::Refund(refund) => {
             let report = refund.observe(
                 codex_mode,
@@ -384,13 +410,6 @@ fn run_claim(
             };
             (kind, report.outcome, report.observed, report.observations)
         }
-        Prepared::Explore(spec) => {
-            let data=explore::observe(coordinator,&claim,&workspace,&spec,&mut keep_alive,|phase|coordinator.checkpoint(&claim,json!({
-                "execution_kind":"browser_exploration","phase":phase,"plan_digest":spec["plan_digest"]
-            })))?;
-            // A limited observation cannot certify the full exploratory plan.
-            ("browser_exploration","inconclusive",data["observed"]==true,data)
-        }
         Prepared::AgentWorker(spec) => {
             let (outcome, data) = agent_worker::execute(
                 coordinator,
@@ -411,14 +430,17 @@ fn run_claim(
             )?;
             ("agent_exec_v1", outcome, data["observed"] == true, data)
         }
+        #[cfg(test)]
         Prepared::Orders(probe) => {
             let (outcome,data)=probe.run(&mut keep_alive);
             ("synthetic_membership_orders",outcome,outcome!="inconclusive",data)
         }
+        #[cfg(test)]
         Prepared::Export(probe) => {
             let (outcome,data)=probe.check(&workspace,&claim,coordinator.runner_id(),&mut keep_alive)?;
             ("controlled_refund_export",outcome,true,data)
         }
+        #[cfg(test)]
         Prepared::Latency(probe) => {
             let data=probe.measure(&workspace,&claim,coordinator.runner_id(),&mut keep_alive)?;
             ("controlled_refund_latency","inconclusive",true,data)

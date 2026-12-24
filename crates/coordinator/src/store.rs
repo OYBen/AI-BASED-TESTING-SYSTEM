@@ -41,6 +41,7 @@ mod dingtalk_credentials;
 pub(crate) mod trusted_channel_identities;
 mod managed_credentials;
 pub(crate) mod runtime_fixture;
+mod project_memory;
 pub(crate) mod knowledge_runner;
 pub(crate) mod project_agent_log;
 pub(crate) mod agent_observation;
@@ -411,7 +412,7 @@ impl Store {
         db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
-        if !matches!(version, 0..=128) {
+        if !matches!(version, 0..=132) {
             return Err(Error::Internal(format!(
                 "unsupported schema version {version}"
             )));
@@ -706,6 +707,26 @@ impl Store {
         if version < 128 {
             tx.execute_batch(include_str!("store/agent_exec128.sql"))?;
             tx.pragma_update(None, "user_version", 128)?;
+        }
+        if version<129 {
+            tx.execute_batch(include_str!("store/agent_review129.sql"))?;
+            tx.pragma_update(None,"user_version",129)?;
+        }
+        if version<130 {
+            tx.execute_batch(include_str!("store/agent_recovery130.sql"))?;
+            tx.pragma_update(None,"user_version",130)?;
+        }
+        if version<131 {
+            tx.execute_batch("CREATE TABLE assist_dialog(
+             assist_id TEXT NOT NULL REFERENCES runtime_assist_requests(id), version INTEGER NOT NULL,
+             actor TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL,created_at INTEGER NOT NULL,
+             UNIQUE(assist_id,version,actor,kind,body));
+             CREATE UNIQUE INDEX assist_dialog_decision ON assist_dialog(assist_id,version) WHERE kind='decision';")?;
+            tx.pragma_update(None,"user_version",131)?;
+        }
+        if version<132 {
+            tx.execute_batch(include_str!("store/project_memory.sql"))?;
+            tx.pragma_update(None,"user_version",132)?;
         }
         tx.execute_batch("INSERT INTO evolution_walk_events(walk,payload)
             SELECT id,json_object('kind','coverage','status','uncovered','title','未完成路径','text','平台重启，保留已采集的证据','at',unixepoch()) FROM evolution_walks WHERE status='running';
@@ -1386,6 +1407,13 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let attempt = fenced_attempt(&tx, id, &fence)?;
         require_active(&attempt, now, &["claimed", "loaded", "running"])?;
+        if context_superseded(&tx,attempt.task_id)? {
+            transition(&tx,id,attempt.task_id,"blocked",now)?;
+            tx.execute("UPDATE tasks SET blocked_reason='活动依据已更新，本轮停止，原有操作待核对' WHERE id=?",[attempt.task_id])?;
+            event(&tx,attempt.task_id,Some(id),"shared_context_superseded",now)?;
+            tx.commit()?;
+            return Err(Error::Conflict("activity context superseded"));
+        }
         if attempt.status == "running" {
             enrolled_inspector::require_enrolled_attempt_admission(&tx,id,now)?;
         }
@@ -1418,6 +1446,13 @@ impl Store {
         let attempt = fenced_attempt(&tx, id, &report.fence)?;
         shared_case_actions::require_export_authority(&tx,attempt.task_id,now)?;
         require_active(&attempt, now, &["claimed", "loaded", "running"])?;
+        if context_superseded(&tx,attempt.task_id)? {
+            transition(&tx,id,attempt.task_id,"blocked",now)?;
+            tx.execute("UPDATE tasks SET blocked_reason='活动依据已更新，本轮停止，原有操作待核对' WHERE id=?",[attempt.task_id])?;
+            event(&tx,attempt.task_id,Some(id),"shared_context_superseded",now)?;
+            tx.commit()?;
+            return Err(Error::Conflict("activity context superseded"));
+        }
         let (serialized, workspace_id, role_id, recorded_provenance, envelope): (String, Option<String>, String, String, Option<String>) = tx.query_row(
             "SELECT manifest, workspace_id, role_id, load_provenance, manifest_envelope FROM attempts WHERE id = ?1",
             [id],
@@ -1473,6 +1508,9 @@ impl Store {
                 ],
             )?;
             transition(&tx, id, attempt.task_id, "loaded", now)?;
+            if let Some(parent)=tx.query_row("SELECT w.task_id FROM master_case_activity_workers x JOIN master_planning_work w ON w.id=x.work_id JOIN tasks t ON t.id=x.task_id WHERE x.task_id=? AND CASE WHEN json_valid(t.expectation) THEN json_extract(t.expectation,'$.context_digest') IS NOT NULL ELSE 0 END",[attempt.task_id],|r|r.get::<_,i64>(0)).optional()? {
+                event(&tx,parent,Some(id),"shared_context_loaded",now)?;
+            }
         } else if (report.workspace_id.is_some() && report.workspace_id != workspace_id)
             || provenance != recorded_provenance
         {
@@ -1513,6 +1551,20 @@ impl Store {
             params![report.reason, id],
         )?;
         transition(&tx, id, attempt.task_id, "blocked", now)?;
+        let parent:Option<i64>=tx.query_row("SELECT w.task_id FROM master_case_activity_workers x
+            JOIN master_planning_work w ON w.id=x.work_id AND w.state='ready'
+            JOIN tasks t ON t.id=x.task_id AND json_valid(t.expectation)
+            WHERE x.task_id=? AND CASE WHEN json_valid(t.expectation) THEN json_extract(t.expectation,'$.kind')='agent-exec-v1' ELSE 0 END
+            AND NOT EXISTS(SELECT 1 FROM master_case_completions WHERE task_id=w.task_id)",
+            [attempt.task_id],|r|r.get(0)).optional()?;
+        if let Some(parent)=parent {
+            event(&tx,parent,Some(id),"worker_load_blocked",now)?;
+            runtime_assist::emit_load_diagnostic(&tx,parent,id,now)?;
+            tx.execute("UPDATE tasks SET status='blocked',blocked_reason=? WHERE id=? AND status='received'
+                AND NOT EXISTS(SELECT 1 FROM master_case_activity_workers x JOIN tasks child ON child.id=x.task_id
+                JOIN master_planning_work w ON w.id=x.work_id WHERE w.task_id=? AND child.status IN ('received','ready','claimed','loaded','running','stop_pending'))",
+                params![format!("Worker 尝试 {id} 装载失败，尚未执行，请核对执行契约及工具授权。"),parent,parent])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1525,6 +1577,13 @@ impl Store {
         shared_case_actions::require_export_authority(&tx,attempt.task_id,now)?;
         task_lifecycle::ensure_dispatch(&tx,attempt.task_id)?;
         require_active(&attempt, now, &["loaded", "running"])?;
+        if context_superseded(&tx,attempt.task_id)? {
+            transition(&tx,id,attempt.task_id,"blocked",now)?;
+            tx.execute("UPDATE tasks SET blocked_reason='活动依据已更新，本轮停止，原有操作待核对' WHERE id=?",[attempt.task_id])?;
+            event(&tx,attempt.task_id,Some(id),"shared_context_superseded",now)?;
+            tx.commit()?;
+            return Err(Error::Conflict("activity context superseded"));
+        }
         if attempt.status == "loaded" {
             enrolled_inspector::require_enrolled_attempt_admission(&tx,id,now)?;
             repeat::require_dispatchable(&tx, attempt.task_id)?;
@@ -1618,6 +1677,13 @@ impl Store {
             && task_lifecycle::worker_was_controlled(&tx,attempt.task_id,id)?;
         if !late {
             require_active(&attempt, now, &["running"])?;
+        if context_superseded(&tx,attempt.task_id)? {
+            transition(&tx,id,attempt.task_id,"blocked",now)?;
+            tx.execute("UPDATE tasks SET blocked_reason='活动依据已更新，本轮停止，原有操作待核对' WHERE id=?",[attempt.task_id])?;
+            event(&tx,attempt.task_id,Some(id),"shared_context_superseded",now)?;
+            tx.commit()?;
+            return Err(Error::Conflict("activity context superseded"));
+        }
             if report.outcome != Outcome::Inconclusive || !report.evidence.is_empty()
                 || !master_auto_review::is_auditor(&tx,attempt.task_id)?
             {
@@ -1889,6 +1955,17 @@ fn transition(
     )?;
     set_task_status(tx, task, status)?;
     event(tx, task, Some(id), status, now)
+}
+
+// Compare only revisions of the same execution stream, never an unrelated activity.
+fn context_superseded(tx:&Transaction<'_>,task:i64)->Result<bool,Error>{
+    Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM master_case_activity_workers old
+      JOIN tasks prev ON prev.id=old.task_id JOIN master_case_activity_workers newer ON newer.work_id=old.work_id
+      JOIN tasks next ON next.id=newer.task_id
+      WHERE old.task_id=? AND newer.task_id>old.task_id AND CASE WHEN json_valid(prev.expectation) AND json_valid(next.expectation)
+        THEN json_extract(prev.expectation,'$.shared_context.scope')=json_extract(next.expectation,'$.shared_context.scope')
+        AND json_extract(prev.expectation,'$.shared_context.revision')<json_extract(next.expectation,'$.shared_context.revision')
+        ELSE 0 END)",[task],|r|r.get(0))?)
 }
 
 fn fenced_attempt(tx: &Transaction<'_>, id: i64, fence: &Fence) -> Result<Attempt, Error> {

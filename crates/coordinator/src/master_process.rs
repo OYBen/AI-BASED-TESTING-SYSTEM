@@ -289,8 +289,23 @@ impl ProcessConfig {
             fence();
             return Err(failure("process_timeout"));
         }
+        if let Some(code)=managed_failure(&output){return Err(failure(code))}
         Ok(output)
     }
+}
+
+fn managed_failure(output:&[u8])->Option<&'static str>{
+    let v:serde_json::Value=serde_json::from_slice(output).ok()?;
+    let code=v.get("managed_failure")?.as_str()?;
+    ["master_transport","master_setup","master_upstream","master_incomplete","master_shutdown",
+     "master_rejected","master_missing_final","master_invalid_final","master_driver"]
+        .into_iter().find(|s|*s==code)
+}
+#[test]
+fn master_failure_closed_codes(){
+    assert_eq!(managed_failure(br#"{"managed_failure":"master_transport"}"#),Some("master_transport"));
+    assert_eq!(managed_failure(br#"{"managed_failure":"untrusted details"}"#),None);
+    assert_eq!(managed_failure(br#"{"items":[]}"#),None);
 }
 
 fn fixed_file(path: &Path, label: &str) -> Result<PathBuf, String> {

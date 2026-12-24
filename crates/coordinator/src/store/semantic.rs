@@ -346,7 +346,7 @@ fn resolve(tx:&Transaction<'_>,o:&Origin,key:&str,now:i64,ctx:&Value,d:&Value)->
  let all_ws_names=workspace_project_names(tx,&o.space)?;
  let auth_name_refs:Vec<&str>=available.iter().map(|p|p.name.as_str()).collect();
  let all_ws_refs:Vec<&str>=all_ws_names.iter().map(String::as_str).collect();
- let supplied=delta_field(d,"project");
+ let supplied=if action=="continue" && available.iter().filter(|p|p.id==text.trim() || p.name==text.trim()).count()==1 {text.trim()}else{delta_field(d,"project")};
  let resolved_supplied=if !supplied.is_empty() && valid_text(supplied,128){select(&available,supplied,5)}else{(None,Vec::new())};
  let mut project=if let Some(ref p)=resolved_supplied.0 {
     Some(p.id.clone())
@@ -559,26 +559,10 @@ fn resolve(tx:&Transaction<'_>,o:&Origin,key:&str,now:i64,ctx:&Value,d:&Value)->
     tx.execute("INSERT INTO master_version_intent VALUES(?,?,?,?) ON CONFLICT(case_id) DO UPDATE SET policy=excluded.policy,receipt_id=excluded.receipt_id,updated_at=excluded.updated_at",params![id,policy,o.receipt,now])?;
  }
 
- store::intake_profiles::save_basis(tx,&basis,Some(o.receipt),now)?;
- let vault_ready=basis.project_id.as_deref().map(|pid|store::intake_profiles::project_has_credentials(tx,&o.space,pid)).transpose()?.unwrap_or(false);
- let readiness=store::intake_profiles::evaluate_readiness(&rules,&basis,vault_ready);
+ let current_q=question(tx,&Case{id,version:case_version},now)?;
+ let (readiness,numbered)=apply_basis(tx,&o,&channel,id,case_version,&rules,&mut basis,fuzzy_options.is_empty())?;
  tx.execute("UPDATE master_dialog_choices SET closed=1 WHERE thread_key=?",[thread])?;
-
- // Hard-floor check via declarative rule engine: ready_to_submit => atomic task creation.
- if readiness.ready_to_submit && fuzzy_options.is_empty() {
-    let chosen_pid=basis.project_id.as_deref().ok_or(Error::BadRequest("missing project"))?;
-    let eff_policy=readiness.effective_version_policy.as_deref().unwrap_or("any");
-    if basis.target_build.is_none() {
-        tx.execute("INSERT INTO master_version_intent VALUES(?,?,?,?) ON CONFLICT(case_id) DO UPDATE SET policy=excluded.policy,receipt_id=excluded.receipt_id,updated_at=excluded.updated_at",params![id,eff_policy,o.receipt,now])?;
-    }
-    let eff_build=basis.target_build.as_deref().unwrap_or("");
-    let eff_scope=readiness.effective_scope.as_deref()
-        .or(basis.target_object.as_deref())
-        .unwrap_or("按原委托目标执行");
-    let current_q=question(tx,&Case{id,version:case_version},now)?;
-    let task=master_cases::complete_channel_case(tx,channel.principal,channel.workspace,channel.origin,
-        master_cases::ChannelCaseProject{id,version:case_version,project:chosen_pid,build:eff_build,scope:eff_scope},
-        channel.operation,channel.receipt,channel.now)?;
+ if let Some(task)=numbered {
     if let Some(ref active)=current_q {
         let _=tx.execute("UPDATE master_case_project_questions SET consumed_receipt_id=?3
             WHERE case_id=?1 AND version=?2 AND consumed_receipt_id IS NULL AND case_version=?4",
@@ -621,10 +605,32 @@ pub(crate) fn finish(tx:&Transaction<'_>,key:&str,generation:i64,now:i64,ctx:&Va
  let mut live=context(tx,key,now)?;
  live["role_guidance"]=ctx["role_guidance"].clone();
  live["intake_profiles"]=ctx["intake_profiles"].clone();
- let (case,outcome)=if live!=*ctx {conflict()}else{match resolve(tx,&o,key,now,ctx,d){
-    Ok(v)=>v,Err(Error::Forbidden(_)|Error::Conflict(_)|Error::BadRequest(_)|Error::NotFound)=>{tx.execute_batch("ROLLBACK TO semantic_apply")?;conflict()},Err(e)=>return Err(e)
+ let exact=field(d,"action")=="continue" && projects(tx,&o.user,&o.space)?.iter().filter(|p|p.id==o.body.trim() || p.name==o.body.trim()).count()==1
+    && ctx["cases"]==live["cases"] && ctx["pending"]==live["pending"] && ctx["projects"]==live["projects"] && ctx["explicit"]==live["explicit"];
+ let mut reason="context_changed";
+ let (case,outcome)=if live!=*ctx && !exact {conflict()}else{match resolve(tx,&o,key,now,&live,d){
+    Ok(v)=>v,Err(e @ (Error::Forbidden(_)|Error::Conflict(_)|Error::BadRequest(_)|Error::NotFound))=>{
+        tx.execute_batch("ROLLBACK TO semantic_apply")?;
+        reason=match e{Error::Forbidden(_)=>"permission",Error::NotFound=>"unavailable",Error::BadRequest(_)=>"invalid_fields",_=>"version_conflict"};
+        if exact && reason!="permission" && reason!="unavailable" {
+            let retry=json!({"action":"continue","case":field(d,"case"),"project":o.body.trim(),"mode":"keep"});
+            match resolve(tx,&o,key,now,&live,&retry){
+                Ok(v)=>v,
+                Err(Error::Conflict(_)|Error::BadRequest(_)|Error::NotFound|Error::Forbidden(_))=>{tx.execute_batch("ROLLBACK TO semantic_apply")?;conflict()},
+                Err(err)=>return Err(err)
+            }
+        }else{conflict()}
+    },Err(e)=>return Err(e)
  }};
  tx.execute_batch("RELEASE semantic_apply")?;
+ if let Some(cid)=case && field(d,"action")=="continue" && document(&o.body).is_some(){
+    tx.execute("INSERT OR IGNORE INTO master_material_refs VALUES(?,?)",params![o.receipt,cid])?;
+ }
+ let rejected=matches!(&outcome,Outcome::Reply(s) if s.starts_with("办理条件已变化"));
+ let outcome=if rejected {Outcome::Reply(match reason {
+   "permission"=>"当前身份没有办理权限，本次未修改。","unavailable"=>"原办件或待答问题已不可用，本次未修改。",
+   "invalid_fields"=>"本次补充未通过字段校验，原办件已保留。",_=>"办件或待答内容已更新，本次未覆盖新内容。"
+ }.into())}else{outcome};
  let action=match field(d,"action"){"progress"=>"progress","assist_resolve"=>"assist_resolve","attach"=>"attach","related"=>"related","multi"=>"multi","project_operation"=>"project_operation","continue"=>"continue","confirm"=>"confirm","deny"=>"deny","help"=>"help","chitchat"=>"chitchat","out_of_scope"=>"out_of_scope",_=>"clarify"};
  let proposed=match delta_field(d,"version_policy") {
     "" => match field(d,"mode"){"any"=>"any","unknown"=>"unknown","deployed"=>"deployed","specific"=>"specific","future"=>"future","fix_pending"=>"fix_pending","comparison"=>"comparison",_=>"keep"},
@@ -668,7 +674,7 @@ pub(crate) fn finish(tx:&Transaction<'_>,key:&str,generation:i64,now:i64,ctx:&Va
     (None,ctx["intake_profiles"]["rules_version"].as_str().unwrap_or("intake-profiles-v1").to_owned(),"[]".to_owned(),"[]".to_owned())
  };
  tx.execute("INSERT INTO agent_observation_events(event_key,workspace_id,intake_key,case_id,task_id,generation,agent_id,stage,kind,event_type,input_json,output_json,context_json,reason,config_version,created_at)
- SELECT ?1,?2,?3,?4,?5,?6,'master','S1','decision','semantic_decision',json_object('receipt_id',?7,'material_receipt',?13,'schema_version',1,'operation_key',?1),json_object('action',?8,'mode',?9,'profile_id',?14,'rules_version',?15,'missing_required',json(?16),'soft_collect_hints',json(?17),'read_state',(SELECT state FROM agent_material_reads WHERE receipt_id=?13),'content_version',(SELECT version FROM agent_material_reads WHERE receipt_id=?13),'numbered',?5 IS NOT NULL AND ?8!='attach','attachment',EXISTS(SELECT 1 FROM master_link_reviews WHERE receipt_id=?13)),json_object('trace_contract','B2.v1','proposal_action',?8,'effect_case',?4 IS NOT NULL,'effect_task',?5 IS NOT NULL,'source_is_prior',?13!=?7,'question_saved',EXISTS(SELECT 1 FROM master_material_choices WHERE receipt_id=?13),'answer_consumed',EXISTS(SELECT 1 FROM master_material_choices WHERE receipt_id=?13 AND answered_by=?7 AND closed=1),'memory',json(?12),'open_count',?10,'tool_call',(SELECT json_extract(tool_receipt,'$[5]') FROM agent_material_reads WHERE receipt_id=?13),'observed_at',(SELECT observed_at FROM agent_material_reads WHERE receipt_id=?13),'model_turn', (SELECT turn_id FROM master_dialog_runs WHERE intake_key=?3 AND generation=?6)),'原会话与办件事实已复核',version,?11 FROM agent_observation_active",params![format!("semantic:{}",o.receipt),o.space,key,case,task,generation,o.receipt,action,mode,ctx["cases"].as_array().unwrap().len(),now,ctx["coverage"].to_string(),source,obs_profile,obs_rules,obs_missing,obs_soft])?;
+ SELECT ?1,?2,?3,?4,?5,?6,'master','S1','decision','semantic_decision',json_object('receipt_id',?7,'material_receipt',?13,'schema_version',1,'operation_key',?1),json_object('action',?8,'mode',?9,'profile_id',?14,'rules_version',?15,'missing_required',json(?16),'soft_collect_hints',json(?17),'read_state',(SELECT state FROM agent_material_reads WHERE receipt_id=?13),'content_version',(SELECT version FROM agent_material_reads WHERE receipt_id=?13),'numbered',?5 IS NOT NULL AND ?8!='attach','attachment',EXISTS(SELECT 1 FROM master_link_reviews WHERE receipt_id=?13)),json_object('trace_contract','B2.v1','apply_error',?18,'proposal_action',?8,'effect_case',?4 IS NOT NULL,'effect_task',?5 IS NOT NULL,'source_is_prior',?13!=?7,'question_saved',EXISTS(SELECT 1 FROM master_material_choices WHERE receipt_id=?13),'answer_consumed',EXISTS(SELECT 1 FROM master_material_choices WHERE receipt_id=?13 AND answered_by=?7 AND closed=1),'memory',json(?12),'open_count',?10,'tool_call',(SELECT json_extract(tool_receipt,'$[5]') FROM agent_material_reads WHERE receipt_id=?13),'observed_at',(SELECT observed_at FROM agent_material_reads WHERE receipt_id=?13),'model_turn', (SELECT turn_id FROM master_dialog_runs WHERE intake_key=?3 AND generation=?6)),'原会话与办件事实已复核',version,?11 FROM agent_observation_active",params![format!("semantic:{}",o.receipt),o.space,key,case,task,generation,o.receipt,action,mode,ctx["cases"].as_array().unwrap().len(),now,ctx["coverage"].to_string(),source,obs_profile,obs_rules,obs_missing,obs_soft,rejected.then_some(reason)])?;
  tx.execute("UPDATE master_turns SET state='accepted',reason='semantic_decision' WHERE intake_key=? AND generation=?",params![key,generation])?;
  tx.execute("UPDATE master_intakes SET state='completed',updated_at=? WHERE intake_key=?",params![now,key])?;
  Ok(())
@@ -807,4 +813,107 @@ mod semantic_reference_tests {
             Some("8aa4ab03-911a-427a-a9dc-4a14b0a5da42")
         );
     }
+}
+
+fn apply_basis(tx:&Transaction<'_>,o:&Origin,channel:&Channel<'_>,id:i64,case_version:i64,
+ rules:&store::intake_profiles::RuleSet,basis:&mut store::intake_profiles::CaseBasis,unambiguous:bool)
+ ->Result<(store::intake_profiles::Readiness,Option<i64>),Error>{
+ let now=channel.now;
+ if unambiguous && !basis.has_url_target()
+    && !basis.test_scope.as_deref().unwrap_or("").contains("://")
+    && let Some(pid)=basis.project_id.as_deref()
+    && let Some((source,revision,url))=store::master_case_planning::project_entry(tx,&o.user,&o.space,pid)? {
+     let target=format!("{} {}",basis.target_object.as_deref().unwrap_or(""),url);
+     if target.len()<=1024{
+         basis.target_object=Some(target.trim().to_owned());
+         if basis.credentials_env.is_none(){basis.credentials_env=Some(format!("项目环境知识源 #{source} 修订 {revision}"));}
+     }
+ }
+ store::intake_profiles::save_basis(tx,&basis,Some(o.receipt),now)?;
+ let vault_ready=basis.project_id.as_deref().map(|pid|store::intake_profiles::project_has_credentials(tx,&o.space,pid)).transpose()?.unwrap_or(false);
+ let readiness=store::intake_profiles::evaluate_readiness(&rules,&basis,vault_ready);
+ if !readiness.ready_to_submit || !unambiguous {return Ok((readiness,None))}
+    let chosen_pid=basis.project_id.as_deref().ok_or(Error::BadRequest("missing project"))?;
+    let eff_policy=readiness.effective_version_policy.as_deref().unwrap_or("any");
+    if basis.target_build.is_none() {
+        tx.execute("INSERT INTO master_version_intent VALUES(?,?,?,?) ON CONFLICT(case_id) DO UPDATE SET policy=excluded.policy,receipt_id=excluded.receipt_id,updated_at=excluded.updated_at",params![id,eff_policy,o.receipt,now])?;
+    }
+    let eff_build=basis.target_build.as_deref().unwrap_or("");
+    let eff_scope=readiness.effective_scope.as_deref()
+        .or(basis.target_object.as_deref())
+        .unwrap_or("按原委托目标执行");
+
+    let task=master_cases::complete_channel_case(tx,channel.principal,channel.workspace,channel.origin,
+        master_cases::ChannelCaseProject{id,version:case_version,project:chosen_pid,build:eff_build,scope:eff_scope},
+        channel.operation,channel.receipt,channel.now)?;
+ Ok((readiness,Some(task)))
+}
+
+// A declaration at the head of a new request is distinct from mentions in the target.
+fn initial_project_token(text:&str)->Option<&str>{
+ let text=text.trim();
+ let text=text.strip_prefix("/test ").unwrap_or(text).trim_start();
+ let rest=text.strip_prefix("项目")?.trim_start();
+ let rest=rest.strip_prefix("ID").or_else(||rest.strip_prefix("id")).filter(|s|s.starts_with([' ',':','：','='])).unwrap_or(rest);
+ let (id,target)=rest.trim_start_matches([' ',':','：','=']).split_once(['，',',','；',';',' ','。','\n'])?;
+ if id.is_empty() || target.trim().is_empty() || target.trim_start().starts_with(['或','和','、','/']) || target.contains("项目 ID") {return None}
+ Some(id)
+}
+pub(crate) fn initial_project(tx:&Transaction<'_>,key:&str,id:i64,title:&str,now:i64)->Result<(),Error>{
+ let Some(token)=initial_project_token(title) else{return Ok(())};
+ let o=Origin::load(tx,key)?;
+ let available=projects(tx,&o.user,&o.space)?;
+ if !available.iter().any(|p|p.id==token) || available.iter().any(|p|p.id!=token && title.split(|c:char|!c.is_ascii_alphanumeric() && !matches!(c,'-'|'_'|'.')).any(|v|v==p.id)) {return Ok(())}
+ let rules=store::intake_profiles::active(tx,now)?;
+ let mut basis=store::intake_profiles::load_basis(tx,id,&rules.rules_version)?;
+ basis.project_id=Some(token.to_owned());
+ basis.profile_id=store::intake_profiles::infer_explicit_profile_from_text(title).filter(|pid|rules.profile(pid).is_some());
+ let version=tx.query_row("SELECT version FROM master_cases WHERE id=?",[id],|r|r.get(0))?;
+ let (ready,task)=apply_basis(tx,&o,&o.channel(key,now),id,version,&rules,&mut basis,true)?;
+ if task.is_none(){
+   tx.execute("INSERT INTO master_case_project_questions VALUES(?1,1,?2,'[]',?3,NULL,NULL,?4,0,NULL)",params![id,version,token,o.receipt])?;
+ }
+ let _=ready;
+ Ok(())
+}
+#[test]
+fn initial_project_boundaries(){
+ assert_eq!(initial_project_token("/test 项目 demo-123，请探索"),Some("demo-123"));
+ assert_eq!(initial_project_token("项目 ID：demo-a 核对结果"),Some("demo-a"));
+ assert_eq!(initial_project_token("不要使用项目 demo-a，请探索"),None);
+ assert_eq!(initial_project_token("项目 demo-a 或 demo-b"),None);
+}
+
+fn document(body:&str)->Option<String>{
+ let mut docs=body.split("https://alidocs.dingtalk.com/i/nodes/").skip(1)
+   .map(|s|s.split(|c:char| c.is_whitespace()||matches!(c,'?'|'#'|'；'|'。'|'，'|';'|','|')'|'）')).next().unwrap_or(""));
+ let id=docs.next()?;
+ if docs.next().is_some() || id.is_empty() || id.len()>128 || !id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-'){return None}
+ Some(id.into())
+}
+pub(crate) fn continuation_doc(tx:&Transaction<'_>,task:i64,now:i64)->Result<Option<Value>,Error>{
+ let mut stmt=tx.prepare("SELECT d.receipt_id,d.case_id,a.intake_key,c.intake_key FROM master_dialog_events d
+ JOIN trusted_channel_intake_authority a USING(receipt_id) JOIN master_cases c ON c.id=d.case_id
+ JOIN checklist_case_tasks t ON t.case_id=c.id WHERE t.task_id=? AND d.decision='continue' ORDER BY d.receipt_id DESC")?;
+ let mut rows=stmt.query([task])?;
+ let mut found=None;
+ while let Some(row)=rows.next()?{
+  let (rid,cid,k,orig):(i64,i64,String,String)=(row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?);
+  if !store::trusted_channel_identities::history_visible(tx,&k,now)? ||
+    !tx.query_row("SELECT EXISTS(SELECT 1 FROM dingtalk_integration_receipts WHERE id=? AND conflicted_at_ms IS NULL)",[rid],|r|r.get::<_,bool>(0))? {continue}
+  let o=Origin::load(tx,&k)?;
+  let Some(node)=document(&o.body) else{continue};
+  let owner=Origin::load(tx,&orig)?;
+  if o.thread()!=owner.thread() || !store::trusted_channel_identities::history_visible(tx,&orig,now)? ||
+     !store::shared_case_actions::material_history_visible(tx,cid,&o.user,task,now)?{continue}
+  if found.is_some(){return Ok(None)}
+  found=Some(json!({"node":node,"receipt":rid,"case":cid,"space":o.space,"principal":o.user,"task":task}));
+ }
+ Ok(found)
+}
+#[cfg(test)]
+#[test]
+fn separate_document_from_target(){
+ assert_eq!(document("资料 https://alidocs.dingtalk.com/i/nodes/ExampleID?utm_scene=share ；https://example.org").as_deref(),Some("ExampleID"));
+ assert!(document("https://alidocs.dingtalk.com/i/nodes/a/../b").is_none());
 }

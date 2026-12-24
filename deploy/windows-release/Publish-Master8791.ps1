@@ -31,12 +31,17 @@ from hashlib import sha256
 from mmap import ACCESS_READ, mmap
 from pathlib import Path
 import sys
-coordinator, asset_root, js_hash, css_hash = sys.argv[1:]
+coordinator, asset_root, js_hash, css_hash, schema = sys.argv[1:]
 with Path(coordinator).open("rb") as source, mmap(source.fileno(), 0, access=ACCESS_READ) as binary:
     for name, expected in (("platform.js", js_hash), ("platform.css", css_hash)):
         content = (Path(asset_root) / name).read_bytes()
         assert sha256(content).hexdigest() == expected and binary.find(content) >= 0, name
-'@ | python - $Candidate.path $Candidate.assetRoot $Candidate.workbenchAssets['platform.js'] $Candidate.workbenchAssets['platform.css']
+    if int(schema) >= 129:
+        for name in ("insight.py", "observer.py", "adoption.py", "evidence_trace.py", "improvements.py"):
+            data = (Path(coordinator).parent / name).read_bytes()
+            if not data or binary.find(data) < 0:
+                raise ValueError(f"Runtime companion missing or mismatched: {name}")
+'@ | python - $Candidate.path $Candidate.assetRoot $Candidate.workbenchAssets['platform.js'] $Candidate.workbenchAssets['platform.css'] $Candidate.schema
     if($LASTEXITCODE){throw 'Frozen workbench assets do not match the executable and manifest'}
 }
 function State([string[]]$Arguments) {
@@ -142,17 +147,21 @@ function Check-Drivers([int]$ValidationOwner=0) {
         if($p.Name -notmatch '^runner(-inspector)?\.exe$'){throw 'Conflicting channel or workflow driver'}
         $component=if($p.Name -eq 'runner.exe'){'runner'}else{'inspector'}
         $verb=if($component -eq 'runner'){'dispatch-watch|worker-once|team-once|master-planning-watch'}else{'worker-ready|master-retry|master-watch'}
-        if($p.CommandLine -notmatch ('^(?:"[^"]+"|\S+)\s+('+ $verb +')(\s|$)')){throw 'Driver command not eligible for online publication'}
+        # A resident desktop host owns no task lease. Validate the same node, origin,
+        # installation and published binary chain even across a node update.
+        $isSessionHost=$component -eq 'runner' -and $p.CommandLine -cmatch '^(?:"[^"]+"|\S+)\s+session-host\s*$'
+        if(!$isSessionHost -and $p.CommandLine -notmatch ('^(?:"[^"]+"|\S+)\s+('+ $verb +')(\s|$)')){throw 'Driver command not eligible for online publication'}
         $dir=Split-Path $p.ExecutablePath -Parent
         $homeDir=Split-Path (Split-Path $dir -Parent) -Parent
         if(!(Test-Path "$homeDir/profile/launch.json") -or $dir -notlike "$env:LOCALAPPDATA\SPECUS\*\node\releases\*"){throw 'Unrecognized installation'}
         $profileData=Get-Content -Raw "$homeDir/profile/launch.json"|ConvertFrom-Json
-        if($dir -ne "$homeDir\releases\$($profileData.version)" -or $profileData.origin -ne $base){throw 'Unknown installation target'}
+        if((!$isSessionHost -and $dir -ne "$homeDir\releases\$($profileData.version)") -or $profileData.origin -ne $base){throw 'Unknown installation target'}
         $digest=(Get-FileHash -LiteralPath $p.ExecutablePath).Hash
         $known=Get-Content -Raw $plan.live.sourceManifest|ConvertFrom-Json -AsHashtable
         $compatible=$false
         for($i=0;$i -lt 12 -and $known.candidate.schema -ge 115;$i++){
-            if($known.executionNodeRelease.zipSha256 -eq $profileData.package -and $known[$component].sha256 -eq $digest){$compatible=$true;break}
+            if((($isSessionHost -and $known.executionNodeRelease.zipFile -eq "specus-execution-node-$(Split-Path $dir -Leaf)-windows-x64.zip") -or
+                ($known.executionNodeRelease.zipSha256 -eq $profileData.package -and $dir -eq "$homeDir\releases\$($profileData.version)")) -and $known[$component].sha256 -eq $digest){$compatible=$true;break}
             if(!$known.live['sourceManifest'] -or !(Test-Path $known.live.sourceManifest)){break}
             $prior=Get-Content -Raw $known.live.sourceManifest|ConvertFrom-Json -AsHashtable
             if($prior.candidate.sha256 -ne $known.source.sha256){break}

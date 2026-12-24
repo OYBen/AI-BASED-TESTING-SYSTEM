@@ -14,6 +14,16 @@ pub(crate) struct Heartbeat {
     environment: String,
     free_slots: i64,
     busy: bool,
+    #[serde(default)] model_recovery:bool,
+    #[serde(default)] live_routing:bool,
+    #[serde(default)] shared_context:bool,
+    #[serde(default)] scoped_citations:bool,
+    #[serde(default)] corrected_context:bool,
+    #[serde(default)] settled_actions:bool,
+    #[serde(default)] priority_followup:bool,
+    #[serde(default)] context_observer:bool,
+    #[serde(default)] evidence_focus:bool,
+    #[serde(default)] evidence_finalize:bool,
     #[serde(default)] workbench_origin:Option<String>,
 }
 
@@ -59,7 +69,17 @@ impl Store {
                 input.environment,priority,capacity,input.free_slots,input.busy,now])?;
         if binding.enrolled_planner() && let Some(origin)=input.workbench_origin {
             let tx=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            match super::master_case_planning::dispatch_browser(&tx,binding.runner_id(),binding.token_sha256(),&origin,now){
+            if input.live_routing && input.scoped_citations && input.corrected_context && input.settled_actions && input.priority_followup && input.context_observer && input.evidence_focus && input.evidence_finalize && !input.busy && input.free_slots>0 && !super::release_paused(&tx)? {
+                if input.shared_context {
+                    super::runtime_assist::reconcile_login_context(&tx,Some(binding.runner_id()),None,now)?;
+                }
+                match super::shared_case_actions::recover_evidence(&tx,&self.evidence_dir,binding.runner_id(),binding.token_sha256(),now,input.model_recovery) {
+                    Ok(())=>(),
+                    Err(Error::Forbidden(_)|Error::Conflict(_)|Error::NotFound)=>{tx.rollback()?;return Ok(())},
+                    Err(e)=>return Err(e)
+                }
+            }
+            match super::master_case_planning::dispatch_browser(&tx,binding.runner_id(),binding.token_sha256(),&origin,now,input.shared_context && input.live_routing && !input.busy && input.free_slots>0){
                 Ok(())=>tx.commit()?,
                 Err(Error::Forbidden(_)|Error::Conflict(_)|Error::NotFound)=>tx.rollback()?,
                 Err(e)=>return Err(e)

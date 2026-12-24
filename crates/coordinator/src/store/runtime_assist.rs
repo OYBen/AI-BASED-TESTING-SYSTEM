@@ -836,6 +836,13 @@ impl Store {
         if already {
             return Ok(None);
         }
+        // Avoid creating a second login when an older review has already opened
+        // an assistance thread for the latest attempt. Never derive the origin from a PRD URL.
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM runtime_assist_requests r JOIN attempts a ON a.id=r.source_attempt_id
+            JOIN tasks t ON t.id=a.task_id WHERE r.task_id=? AND r.state IN ('pending','interrupted','in_progress')
+            AND a.status='submitted' AND json_extract(a.checkpoint,'$.browser_observation')='login_required'
+            AND CASE WHEN json_valid(t.expectation) THEN json_extract(t.expectation,'$.kind')='agent-exec-v1' ELSE 0 END)",
+            [root],|r|r.get::<_,bool>(0))? {return Ok(None)}
         let proj: Option<(String, i64)> = tx
             .query_row(
                 "SELECT effective_status, draining FROM task_effective_projection WHERE task_id = ?1",
@@ -880,8 +887,9 @@ impl Store {
         let Some((workspace_id, project_id, objective)) = scope else {
             return Ok(None);
         };
-        let target_url = objective
-            .split_whitespace()
+        let execution_target:Option<String>=tx.query_row("SELECT CASE WHEN json_valid(t.expectation) THEN json_extract(t.expectation,'$.target') END FROM attempts a JOIN tasks t ON t.id=a.task_id WHERE a.id=?",[attempt_id],|r|r.get(0))?;
+        let target_url = execution_target.as_deref().into_iter().chain(objective
+            .split_whitespace())
             .find(|tok| tok.starts_with("http://") || tok.starts_with("https://"))
             .unwrap_or("http://127.0.0.1:8791/workbench")
             .trim_end_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '。' | '，'));
@@ -1197,6 +1205,21 @@ impl Store {
             "login_verified" => {
                 let tx = self.db.transaction()?;
                 if let Some(aid) = input.assist_id.as_deref() {
+                    let root=root_task_id(&tx,input.task_id)?;
+                    let origin=normalize_origin(&input.target_url)?;
+                    if tx.query_row("SELECT EXISTS(SELECT 1 FROM runtime_assist_requests r
+                        WHERE r.id=? AND r.task_id=? AND r.target_origin=? AND r.kind='login'
+                        AND r.state='resumed' AND r.identity_id=?)",
+                        params![aid,root,origin,input.identity_id],|r|r.get::<_,bool>(0))? {
+                        return Ok(json!({"recorded":true,"event":"login_verified","duplicate":true}));
+                    }
+                    if !tx.query_row("SELECT EXISTS(SELECT 1 FROM runtime_assist_requests r JOIN attempts a ON a.id=?1
+                        WHERE r.id=?2 AND r.task_id=?3 AND r.kind='login' AND r.target_origin=?4
+                        AND r.state IN ('resolved','in_progress','verifying') AND a.status='running'
+                        AND a.lease_expires_at>?5 AND (r.identity_id IS NULL OR r.identity_id=?6))",
+                        params![attempt_id,aid,root,origin,now,input.identity_id],|r|r.get::<_,bool>(0))? {
+                        return Err(Error::Conflict("stale login confirmation"));
+                    }
                     let temp_ref: Option<String> = tx
                         .query_row(
                             "SELECT temporary_secret_ref FROM runtime_assist_requests WHERE id=?1",
@@ -1272,6 +1295,17 @@ impl Store {
 /// ARCH-01: Opens (or refreshes) a `decision` runtime assist request inside an active transaction
 /// when Leader review settles a task to `blocked`, ensuring Workbench & DingTalk surface the
 /// blockage cleanly instead of falling into a silent stall black-hole.
+pub(super) fn emit_load_diagnostic(tx:&rusqlite::Transaction<'_>,parent:i64,attempt:i64,now:i64)->Result<(),Error>{
+    // Informational and terminal from creation. It cannot wake a planner or require an answer.
+    let id=new_uuid_v4()?;
+    tx.execute("INSERT INTO runtime_assist_requests(id,workspace_id,project_id,task_id,activity_id,kind,target_origin,target_url,
+       required_role,affected_summary,state,source_attempt_id,version,created_at,updated_at,closed_reason)
+       SELECT ?1,workspace_id,delivery_project_id,task_id,'worker_load_diagnostic','material','specus://worker-load','','',
+       ?2,'closed',?3,1,?4,?4,'技术进度通知，无需用户裁决' FROM task_scopes WHERE task_id=?5",
+       params![id,format!("Worker 尝试 {attempt} 未能装载执行信息，该活动尚未执行，未判为测试失败。请在任务详情核对装载原因及授权。"),attempt,now,parent])?;
+    Ok(())
+}
+
 pub(super) fn open_or_merge_decision_assist_in_tx(
     tx: &rusqlite::Transaction<'_>,
     task_id: i64,
@@ -1320,7 +1354,7 @@ pub(super) fn open_or_merge_decision_assist_in_tx(
         "INSERT INTO runtime_assist_requests(
             id, workspace_id, project_id, task_id, activity_id, kind, target_origin, target_url,
             required_role, affected_summary, state, source_attempt_id, version, created_at, updated_at
-         ) VALUES(?1,?2,?3,?4,'leader_review_blocked','decision','specus://leader-review','',
+         ) VALUES(?1,?2,?3,?4,'leader_review_blocked','material','specus://leader-review','',
                   '',?5,'pending',?6,1,?7,?7)",
         params![id, workspace_id, project_id, task_id, summary, source_attempt_id, now],
     )?;
@@ -1329,7 +1363,67 @@ pub(super) fn open_or_merge_decision_assist_in_tx(
          VALUES(?1, 'leader_blocked_opened', 'test-leader', ?2, ?3)",
         params![id, json!({"summary": summary, "attempt_id": source_attempt_id}).to_string(), now],
     )?;
+    reconcile_login_context(tx,None,Some(&id),now)?;
     Ok(Some(id))
+}
+
+// A confirmed login barrier is an identity dependency, never a request to repeat
+// material. Reconcile only untouched requests after an older host restarts.
+pub(super) fn reconcile_login_context(tx:&rusqlite::Transaction<'_>,owner:Option<&str>,one:Option<&str>,now:i64)->Result<(),Error>{
+    // Old releases could open a second, generic material request for one authentication barrier.
+    // Keep the entire history and settle only the duplicate proved by a verified login.
+    if let Some(node)=owner {
+        let mut stale=tx.prepare("SELECT m.id,m.version,l.id FROM runtime_assist_requests m
+            JOIN runtime_assist_requests l ON l.task_id=m.task_id AND l.source_attempt_id=m.source_attempt_id
+                AND l.workspace_id=m.workspace_id AND l.project_id IS m.project_id AND l.kind='login' AND l.state='resumed'
+            JOIN attempts a ON a.id=m.source_attempt_id AND a.runner_id=? AND a.status='submitted'
+            JOIN tasks t ON t.id=a.task_id
+            WHERE m.kind='material' AND m.activity_id='leader_review_blocked' AND m.state='pending'
+            AND m.target_origin='specus://leader-review' AND m.claimed_by IS NULL AND m.resolution_mode IS NULL
+            AND json_extract(a.checkpoint,'$.browser_observation')='login_required'
+            AND CASE WHEN json_valid(t.expectation) THEN json_extract(t.expectation,'$.kind')='agent-exec-v1' ELSE 0 END
+            AND EXISTS(SELECT 1 FROM runtime_assist_events e WHERE e.assist_id=l.id AND e.event='verified_resumed')
+            AND NOT EXISTS(SELECT 1 FROM assist_dialog d WHERE d.assist_id=m.id)
+            AND NOT EXISTS(SELECT 1 FROM runtime_assist_dingtalk_deliveries x WHERE x.assist_id=m.id AND x.state IN ('unknown','dispatching'))")?;
+        let pairs=stale.query_map([node],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?)))?.collect::<Result<Vec<_>,_>>()?;
+        for (mid,v,lid) in pairs {
+            if tx.execute("UPDATE runtime_assist_requests SET state='closed',closed_reason='同一尝试的登录协助已验证，无需重复补料',version=version+1,updated_at=? WHERE id=? AND version=? AND state='pending'",params![now,mid,v])?==1 {
+                tx.execute("INSERT INTO runtime_assist_events(assist_id,event,actor_id,detail,created_at) VALUES(?,'merged_verified_login','test-leader',?,?)",
+                    params![mid,json!({"login_assist":lid,"from_version":v}).to_string(),now])?;
+            }
+        }
+    }
+    let mut stmt=tx.prepare("SELECT r.id,r.version,json_extract(t.expectation,'$.target'),a.id FROM runtime_assist_requests r
+        JOIN attempts a ON a.id=r.source_attempt_id AND a.status='submitted'
+        JOIN master_case_activity_workers x ON x.task_id=a.task_id
+        JOIN master_planning_work w ON w.id=x.work_id AND w.task_id=r.task_id AND w.state='ready'
+        JOIN team_owners o ON o.task_id=w.task_id AND o.runner_id=a.runner_id
+        JOIN tasks t ON t.id=x.task_id AND t.status='submitted'
+        JOIN tasks parent ON parent.id=w.task_id AND parent.status='blocked'
+        JOIN task_scopes sc ON sc.task_id=w.task_id AND sc.scope_version=w.scope_version
+             AND sc.workspace_id=r.workspace_id AND sc.delivery_project_id=r.project_id
+        WHERE (?1 IS NULL OR o.runner_id=?1) AND (?2 IS NULL OR r.id=?2)
+        AND r.kind='material' AND r.state='pending' AND r.activity_id='leader_review_blocked'
+        AND r.target_origin='specus://leader-review' AND r.resolution_mode IS NULL
+        AND json_extract(a.checkpoint,'$.browser_observation')='login_required'
+        AND json_extract(t.expectation,'$.kind')='agent-exec-v1'
+        AND json_extract(t.expectation,'$.shared_context.target')=json_extract(t.expectation,'$.target')
+        AND NOT EXISTS(SELECT 1 FROM task_lifecycle_holds WHERE task_id=r.task_id)
+        AND NOT EXISTS(SELECT 1 FROM master_case_activity_workers y WHERE y.work_id=x.work_id AND y.task_id>x.task_id)
+        AND NOT EXISTS(SELECT 1 FROM assist_dialog d WHERE d.assist_id=r.id)
+        AND NOT EXISTS(SELECT 1 FROM runtime_assist_requests u WHERE u.task_id=r.task_id AND u.kind='login'
+            AND u.state IN ('pending','interrupted','verifying','in_progress','resolved'))
+        AND NOT EXISTS(SELECT 1 FROM runtime_assist_dingtalk_deliveries n WHERE n.assist_id=r.id AND n.state IN ('dispatching','unknown'))")?;
+    let rows=stmt.query_map(params![owner,one],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?)))?.collect::<Result<Vec<_>,_>>()?;
+    for (id,v,url,attempt) in rows {
+        let Ok(origin)=normalize_origin(&url) else{continue};
+        if tx.execute("UPDATE runtime_assist_requests SET kind='login',target_origin=?,target_url=?,version=version+1,updated_at=?
+            WHERE id=? AND version=? AND state='pending'",params![origin,url,now,id,v])?==1 {
+            tx.execute("INSERT INTO runtime_assist_events(assist_id,event,actor_id,detail,created_at) VALUES(?,'login_dependency_identified','test-leader',?,?)",
+                params![id,json!({"attempt":attempt,"from_version":v}).to_string(),now])?;
+        }
+    }
+    Ok(())
 }
 
 /// Shared transactional implementation for `Store::resolve_runtime_assist` (used by both
@@ -1520,6 +1614,12 @@ pub(crate) fn resolve_runtime_assist_in_tx(
         input.mode.as_str()
     };
 
+    if matches!(effective_mode,"provide_decision"|"provide_material") {
+        let note=verification_note.as_deref().ok_or(Error::BadRequest("note required"))?;
+        if note.len()>4096 || super::master_assist_bridge::looks_like_plaintext_credential(note){return Err(Error::BadRequest("sensitive or oversized note"))}
+        if effective_mode=="provide_decision" && super::master_assist_bridge::is_discussion(note){return Err(Error::BadRequest("追问未提交决定，请说明明确选择"))}
+        tx.execute("INSERT INTO assist_dialog VALUES(?,?,?,?,?,?)",params![assist_id,cur_ver,actor,if effective_mode=="provide_decision"{"decision"}else{"material"},note,now])?;
+    }
     // W6 Architecture Alignment: NEVER bypass Leader Agent!
     let mut wakeup_triggered = false;
     let mut resumed_work_generation: Option<i64> = None;
@@ -1784,12 +1884,22 @@ pub(super) fn pending_leader_assist_recovery(
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut dialogue=Vec::new();
+    if matches!(resolution_mode.as_deref(),Some("provide_decision"|"provide_material")) {
+        let mut stmt=tx.prepare("SELECT kind,body,version FROM assist_dialog WHERE assist_id=? AND version=? ORDER BY rowid")?;
+        for row in stmt.query_map(params![assist_id,version-1],|r|Ok(json!({"type":r.get::<_,String>(0)?,"original":r.get::<_,String>(1)?,"version":r.get::<_,i64>(2)?})))? {dialogue.push(row?)}
+    }
+    let technical=recent_events.iter().any(|e|e["event"]=="host_capability_available" && e["actor"]=="system") && resolution_mode.is_none();
+    let current:Value=if technical {
+        let s:Option<String>=tx.query_row("SELECT json_extract(t.expectation,'$.leader_guidance') FROM master_case_activity_workers x JOIN tasks t ON t.id=x.task_id WHERE x.work_id=? ORDER BY t.id DESC LIMIT 1",[work_id],|r|r.get(0)).optional()?.flatten();
+        serde_json::from_str(s.as_deref().unwrap_or("null"))?
+    } else {Value::Null};
     let verify_fail_count = recent_events
         .iter()
         .filter(|e| e["event"] == "verify_failed")
         .count();
     Ok(Some(json!({
-        "planning_kind": "assist_recovery",
+        "planning_kind": "assist_recovery","technical_recovery":technical,"current_instructions":current,"dialogue":dialogue,
         "task_id": task_id,
         "work_id": work_id,
         "assist_id": assist_id,
@@ -1851,8 +1961,24 @@ pub(super) fn apply_leader_assist_decision(
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.chars().count() <= 1024)
-        .unwrap_or("按 Leader 委派完成登录前置动作并继续执行目标页面检查");
+        .unwrap_or("按原授权范围继续验证未完成检查");
 
+    if pending["technical_recovery"]==true && choice=="complete_skipped"{return Err(Error::Conflict("no authorized skip"))}
+    let mut effective=manifest.clone();
+    let address_gap=pending["resolution_mode"]=="provide_material" && pending["target_url"].as_str().unwrap_or("").is_empty()
+        && tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_block_events WHERE task_id=? AND work_id=? AND code='target_unresolved')",params![task_id,work_id],|r|r.get::<_,bool>(0))?;
+    if address_gap {
+        let urls:Vec<_>=pending["dialogue"].as_array().into_iter().flatten().filter(|v|v["type"]=="material")
+            .filter_map(|v|v["original"].as_str()).map(str::trim).filter(|s|!s.contains(char::is_whitespace) && reqwest::Url::parse(s).is_ok_and(|u|matches!(u.scheme(),"http"|"https"))).collect();
+        if let [url]=urls.as_slice(){
+            let old=manifest["case_basis"]["basis_detail"]["target_object"].as_str().unwrap_or("");
+            if old.is_empty() || old==*url {effective["case_basis"]["basis_detail"]["target_object"]=json!(url)}
+        }
+    }
+    let targets=super::master_case_planning::agent_exec_targets(&effective);
+    let (choice,reason)=if choice=="dispatch_worker" && address_gap && targets.is_none(){
+        ("blocked","入口缺失、冲突或范围不匹配，已保留计划，请确认唯一测试地址。")
+    }else{(choice,reason)};
     match choice {
         "dispatch_worker" => {
             let mode = pending["resolution_mode"].as_str().unwrap_or("");
@@ -1891,7 +2017,7 @@ pub(super) fn apply_leader_assist_decision(
                 (
                     p_digest.clone(),
                     json!({
-                        "kind": "workbench-explore-v1",
+                        "kind": "agent-exec-v1",
                         "target": target_url,
                         "work_id": work_id,
                         "generation": generation,
@@ -1900,13 +2026,37 @@ pub(super) fn apply_leader_assist_decision(
                     }),
                 )
             };
+            if contract["kind"]!="agent-exec-v1" || contract["schema_version"].is_null(){
+                contract["kind"]=json!("agent-exec-v1");
+                contract["schema_version"]=json!(1);
+            contract["project_id"]=manifest["project_id"].clone();
+            contract["workspace"]=manifest["workspace_id"].clone();
+                contract["objective"]=manifest["case_basis"]["objective"].clone();
+                contract["test_scope"]=manifest["case_basis"]["test_scope"].clone();
+                contract["requirements"]=json!([]);
+                contract["reference_urls"]=json!(super::master_case_planning::agent_exec_targets(&manifest).map(|x|x.1).unwrap_or_default());
+            }
+            if contract["target"].as_str().unwrap_or("").is_empty() && let Some((url,refs,_))=targets {
+                contract["target"]=json!(url);
+                contract["target_urls"]=json!([url]);
+                contract["reference_urls"]=json!(refs);
+            }
             contract["parent_task"] = json!(task_id);
-            if matches!(mode, "provide_decision" | "provide_material") {
+            contract["previously_verified"]=json!(super::shared_case_actions::prior_checks(tx,work_id,&contract)?);
+            if pending["technical_recovery"]==true || matches!(mode, "provide_decision" | "provide_material") {
+                let conditions=if pending["technical_recovery"]==true {pending["current_instructions"]["conditions"].clone()} else {
+                    json!(pending["dialogue"].as_array().into_iter().flatten().filter(|r|r["type"]!="discussion").collect::<Vec<_>>())
+                };
+                if !conditions.as_array().is_none_or(Vec::is_empty) || pending["technical_recovery"]!=true {
+                    contract["focus"]=Value::Null;
+                }
                 contract["leader_guidance"] = json!({
+                    "prior_assist":pending["current_instructions"]["assist_id"],
                     "assist_id": assist_id,
                     "assist_version": assist_version,
                     "resolution_mode": mode,
                     "note": pending["verification_summary"],
+                    "conditions":conditions,
                     "issued_by_role": "test-leader",
                     "leader_generation": generation,
                     "leader_instruction": objective,
@@ -1930,6 +2080,11 @@ pub(super) fn apply_leader_assist_decision(
             {
                 contract["workspace_skill_manifest"] = skill_manifest;
             }
+            if pending["technical_recovery"]==true && contract["leader_guidance"]["conditions"].as_array().is_none_or(Vec::is_empty) {
+                if let Some(e)=pending["recent_events"].as_array().into_iter().flatten().find(|e|e["event"]=="host_capability_available" && matches!(e["detail"]["capability"].as_str(),Some("focused_followup"|"settled_actions"))){
+                    contract["focus"]=e["detail"]["focus"].clone();
+                }
+            }
             let activity_key = format!("browser-followup-leader-assist-{work_id}-v{assist_version}-g{generation}");
             super::master_case_planning::issue_activity_worker(
                 tx,
@@ -1948,12 +2103,15 @@ pub(super) fn apply_leader_assist_decision(
                 params![work_id, activity_key],
                 |r| r.get(0),
             )?;
+            if pending["technical_recovery"]==true {
+                tx.execute("UPDATE runtime_assist_requests SET state='resumed' WHERE id=? AND state='in_progress'",[assist_id])?;
+            }
             let summary = format!(
-                "Leader（第 {generation} 代）已评估并派发子任务 TSK-{child_task_id:04}，由 Worker 技能承接账号交接并执行登录与业务检查"
+                "Leader（第 {generation} 代）已评估并派发子任务 TSK-{child_task_id:04}，等待 Worker 回报装载与执行结果"
             );
             tx.execute(
-                "UPDATE runtime_assist_requests SET verification_summary = ?1, updated_at = ?2 WHERE id = ?3",
-                params![summary, now, assist_id],
+                "UPDATE runtime_assist_requests SET verification_summary = ?1, updated_at = ?2, state=CASE WHEN state='resolved' AND resolution_mode IN ('provide_decision','provide_material') AND resumed_work_generation=?4 THEN 'resumed' ELSE state END WHERE id = ?3",
+                params![summary, now, assist_id, generation],
             )?;
             tx.execute(
                 "INSERT INTO runtime_assist_events(assist_id, event, actor_id, detail, created_at)
@@ -2173,7 +2331,7 @@ pub(crate) fn collect_task_timeline_opt(
     // 2. Leader browser fact reviews
     let mut rev_stmt = db.prepare(
         "SELECT r.generation, r.attempt_id, r.decision, r.report, r.submitted_at
-         FROM browser_fact_reviews r
+         FROM browser_assessments r
          JOIN master_planning_work w ON w.id = r.work_id
          WHERE w.task_id = ?1
          ORDER BY r.submitted_at DESC LIMIT 15",

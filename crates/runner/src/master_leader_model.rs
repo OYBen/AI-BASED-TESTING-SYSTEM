@@ -120,7 +120,7 @@ pub(super) fn formal_plan(manifest:&Value,executable:&OsStr,work:&PlanningProces
     if allowed.is_empty() || allowed.len()!=ready.len() || allowed.len()>32 {
         return Err("invalid ready formal planning activities".into());
     }
-    let mut input=json!({"planning_kind":"formal_project","version_policy":manifest["case_basis"]["version_policy"],"execution_dependency":manifest["case_basis"]["execution_dependency"],"target_build":manifest["case_basis"]["target_build"],
+    let mut input=json!({"_session":{"space":manifest["workspace_id"],"project":manifest["project_id"],"parent":manifest["task_id"],"instance":"leader","node":work.runner_id,"scope":manifest["scope_version"],"assets":crate::coordinator::sha256(manifest["assets"].to_string().as_bytes()),"task":manifest["task_id"],"digest":work.manifest_digest,"work":work.work_id,"generation":work.generation},"planning_kind":"formal_project","version_policy":manifest["case_basis"]["version_policy"],"execution_dependency":manifest["case_basis"]["execution_dependency"],"target_build":manifest["case_basis"]["target_build"],
         "objective":manifest["objective"],"ready_activities":ready});
     let directory=tempfile::Builder::new().prefix("specus-formal-leader-").tempdir()?;
     let range=manifest["case_basis"]["test_scope"].as_str().unwrap_or_default();

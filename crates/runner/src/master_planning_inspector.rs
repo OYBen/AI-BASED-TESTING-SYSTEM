@@ -2,7 +2,7 @@
 mod contract;
 
 use super::{
-    Coordinator, MAX_FRAME, ObservedJob, Result, inspector_id, lease_deadline, lock_delivery,
+    Coordinator, MAX_FRAME, ObservedJob, Result, inspector_id, lock_delivery,
     unix_seconds,
 };
 use contract::{ManagedPlanningInput, PlanningProcess};
@@ -72,7 +72,11 @@ pub(super) fn supervise() -> Result<()> {
         if response.status()!=StatusCode::NO_CONTENT {return Err("enrolled planning admission rejected".into());}
     }
     let directory = directory(&coordinator)?;
-    let expires = lease_deadline(work.lease_expires_at)?;
+    // Planning has its own coordinator-issued lease. Worker heartbeat cadence
+    // must not terminate a still-authorized planning round.
+    let now_ms=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
+    let remaining=u128::try_from(work.lease_expires_at)?.saturating_mul(1000).saturating_sub(now_ms);
+    let expires=Instant::now().checked_add(Duration::from_millis(u64::try_from(remaining)?)).ok_or("invalid planning lease")?;
     if expires <= Instant::now() {
         return Err("planning lease expired before the managed process started".into());
     }
@@ -100,7 +104,7 @@ pub(super) fn supervise() -> Result<()> {
             break;
         }
         let now = Instant::now();
-        if now >= expires {
+        if now >= expires || unix_seconds()? >= work.lease_expires_at {
             stop_requested = true;
             if !job.stop()? {
                 return Err("planning process exit could not be confirmed".into());

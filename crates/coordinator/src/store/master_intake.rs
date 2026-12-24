@@ -462,7 +462,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn retry_reclaimed_case_turn(&mut self, turn:&Turn, now:i64) -> Result<bool,Error> {
+    pub(crate) fn retry_reclaimed_case_turn(&mut self, turn:&Turn, now:i64, reason:&str) -> Result<bool,Error> {
         if turn.turn_generation!=1 || turn.runtime_clarification_controlled {return Ok(false);}
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !super::trusted_channel_identities::intake_authorized(&tx,&turn.intake_key,now)? {
@@ -481,7 +481,7 @@ impl Store {
             if !eligible {return Ok(false);}
         }
         let changed=tx.execute(
-            "UPDATE master_turns SET state='failed',reason='confirmed_exit_retry'
+            "UPDATE master_turns SET state='failed',reason='confirmed_exit_retry:'||?4
              WHERE intake_key=?1 AND generation=?2 AND input_digest=?3 AND state IN ('running','reaping')
                AND EXISTS(SELECT 1 FROM master_intakes i WHERE i.intake_key=?1 AND i.state='running'
                   AND i.generation=?2 AND i.conflicted=0)
@@ -490,7 +490,7 @@ impl Store {
                AND NOT EXISTS(SELECT 1 FROM master_case_channel_updates u WHERE u.intake_key=?1)
                AND NOT EXISTS(SELECT 1 FROM master_case_material_updates m WHERE m.operation_id=?1)
                AND NOT EXISTS(SELECT 1 FROM master_model_receipts m WHERE m.intake_key=?1)",
-            params![turn.intake_key,turn.turn_generation,digest(&serde_json::to_vec(turn)?)],
+            params![turn.intake_key,turn.turn_generation,digest(&serde_json::to_vec(turn)?),reason],
         )?;
         if changed!=1 {return Ok(false);}
         tx.execute("UPDATE master_intakes SET state='received',updated_at=?2 WHERE intake_key=?1",
@@ -588,7 +588,7 @@ impl Store {
         }
         let recovered_case_turn=if managed && turn.turn_generation==2 {
             tx.query_row("SELECT EXISTS(SELECT 1 FROM master_turns WHERE intake_key=?1 AND generation=1
-                AND state='failed' AND reason='confirmed_exit_retry')",
+                AND state='failed' AND (reason='confirmed_exit_retry' OR reason GLOB 'confirmed_exit_retry:*'))",
                 [&turn.intake_key],|r|r.get::<_,bool>(0))?
         } else {false};
         if recovered_case_turn && turn.case_context.is_none() {
@@ -628,7 +628,7 @@ impl Store {
         if let Some(receipt)=result.model_receipt {
             evidence=receipt.evidence_read;
             let (Some(model),Some(version))=(receipt.model_id,receipt.server_version) else{return Ok(false);};
-            if !valid_text(&model,128)||version!="0.146.0"||!receipt.chatgpt_account_verified
+            if !valid_text(&model,128)||!matches!(version.as_str(),"0.146.0"|"0.179.0-alpha.5.1")||!receipt.chatgpt_account_verified
                 ||!receipt.turn_started_observed||receipt.turn_status.as_deref()!=Some("completed")
                 ||!receipt.process_exit_confirmed||receipt.blocked_tool_event||!receipt.mcp_servers_disabled {
                 return Ok(false);
@@ -672,7 +672,10 @@ impl Store {
                     if turn.managed_intake && (!turn.managed_case_accept_available || item.item_ref!="master-primary" || item.objective!=turn.objective) {
                         return Ok(false);
                     }
-                    super::master_cases::accept_case(&tx,&turn.intake_key,&item.item_ref,&item.objective,now)?;
+                    let id=super::master_cases::accept_case(&tx,&turn.intake_key,&item.item_ref,&item.objective,now)?;
+                    if turn.managed_intake && turn.dialog.is_some() {
+                        super::master_case_project_questions::semantic::initial_project(&tx,&turn.intake_key,id,&item.objective,now)?;
+                    }
                 }
             }
             tx.execute("UPDATE conversation_messages SET business_state='accepted'

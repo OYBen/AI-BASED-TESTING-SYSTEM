@@ -78,17 +78,41 @@ pub(crate) fn run(path: PathBuf) -> Result<()> {
     let confirmed = objective.ends_with("\n已校验补充（目标构建）：refund-fixture-v1");
     let data = json!({"synthetic_test_objective":objective,"verified_build":confirmed.then_some("refund-fixture-v1")});
     let (answer, receipt) = if managed {
-        let mut request=json!({"assessment_profile":turn.assessment_profile,"test_objective":objective,"existing_case_query":turn.case_context.is_some(),"new_case_allowed":turn.managed_case_accept_available});
+        let mut request=json!({"_session":{"intake":turn.intake_key,"generation":turn.turn_generation},"assessment_profile":turn.assessment_profile,"test_objective":objective,"existing_case_query":turn.case_context.is_some(),"new_case_allowed":turn.managed_case_accept_available});
         if let Some(dialog)=turn.dialog.as_ref(){request["dialog"]=dialog.clone();}
         if let Some(skill)=turn.role_skill.as_ref(){
             request["role_skill"]=crate::role_skills::load(skill,&turn.workspace_id,None,&format!("{}:{}",turn.intake_key,turn.turn_generation),&directory,"master-host",turn.turn_generation);
         }
-        local_dev::managed_master_assessment(&request, &directory, &executable)?
+        match local_dev::managed_master_assessment(&request, &directory, &executable) {
+            Ok(r)=>r,
+            Err(e)=>{
+                let code=match e.to_string().as_str(){
+                    "master_transport"|"Codex frame unavailable within the attempt or time limit"=>"master_transport",
+                    "master_upstream"=>"master_upstream",
+                    "master_rejected"=>"master_rejected",
+                    "master_setup"=>"master_setup",
+                    "Master App Server exit is unconfirmed"=>"master_shutdown",
+                    "Codex completed without an advisory answer"=>"master_missing_final",
+                    "Codex advisory output did not match the requested JSON schema"=>"master_invalid_final",
+                    "master_incomplete"|"Codex turn did not complete"=>"master_incomplete",
+                    _=>"master_driver",
+                };
+                fs::write(&result,serde_json::to_vec(&json!({"managed_failure":code}))?)?;
+                return Ok(())
+            }
+        }
     } else {
         local_dev::master_choice(&data, &directory, &executable)?
     };
     let mut decision=None;
-    let parsed:serde_json::Value=serde_json::from_str(&answer)?;
+    let parsed:serde_json::Value=match serde_json::from_str(&answer){
+        Ok(value)=>value,
+        Err(_) if managed=>{
+            fs::write(&result,br#"{"managed_failure":"master_invalid_final"}"#)?;
+            return Ok(())
+        }
+        Err(e)=>return Err(e.into())
+    };
     let choice=if managed && turn.dialog.is_some() && parsed["action"]=="accept_case" {
         decision=Some(parsed);
         Choice::AcceptCase

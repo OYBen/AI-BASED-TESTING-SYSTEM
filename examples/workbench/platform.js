@@ -3128,15 +3128,13 @@
       (query?'<button class="btn btn-outline-secondary" type="submit" name="clear">清除搜索</button>':"")+'</div></form></div>';
     const emptyMessage=query?"没有符合搜索条件的项目。":"当前工作空间没有可见项目。";
     return '<div class="project-list workbench-design-table">'+panel("项目列表",toolbar+listing(["项目","项目描述","类型","状态","操作"],
-      matches.map(project=>['<strong class="projects-directory-title">'+esc(project.name || project.id)+'</strong>'+(project.name && project.id!==project.name?
+      matches.map((project,index)=>['<a class="projects-directory-title" href="'+esc(projectViewUrl(project,"project").href)+'"><strong>'+
+        esc(project.name || project.id)+'</strong></a>'+(project.name && project.id!==project.name?
         '<div class="text-secondary small projects-directory-id">'+esc(project.id)+'</div>':""),
         project.description?'<span class="projects-directory-description" data-project-preview="'+
           esc(project.description)+'">'+esc(project.description)+'</span>':'<span class="text-secondary" aria-label="未登记项目描述">—</span>',
         esc(label(project.type)),status(project.status==="inactive"?"archived":project.status),
-        '<nav class="projects-directory-actions" aria-label="项目操作">'+
-        projectDirectoryIcon(project,"project-workbench","智能体视图","M12 3l9 9-9 9-9-9z M9 12h6 M12 9v6")+
-        projectDirectoryIcon(project,"project-board","项目看板","M4 5h16v14H4z M9 5v14 M15 5v14")+
-        projectDirectoryIcon(project,"project","项目详情","M5 4h14v16H5z M8 8h8 M8 12h8 M8 16h5")+'</nav>']),
+        projectDirectoryActions(project,index)]),
       emptyMessage,"项目列表"))+'</div>';
   }
 
@@ -3162,11 +3160,76 @@
   function projectViewLink(project,page,text,parameters={},primary=false) {
     return '<a class="btn '+(primary?"btn-primary":"btn-outline-secondary")+'" href="'+esc(projectViewUrl(project,page,parameters).href)+'">'+esc(text)+'</a>';
   }
-  function projectDirectoryIcon(project,page,name,path) {
-    return '<a class="project-directory-icon" href="'+esc(projectViewUrl(project,page).href)+'" aria-label="'+esc(name)+
-      '" data-project-preview="'+esc(name)+'"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"'+
-      ' fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="'+path+'"/></svg></a>';
+  function projectDirectoryActions(project,index) {
+    const link=(page,text,cls="")=>'<a class="'+cls+'" href="'+esc(projectViewUrl(project,page).href)+'">'+text+'</a>';
+    const menu="project-links-"+index;
+    const edit=project.can_edit_profile?
+      '<button type="button" id="project-profile-'+esc(project.id)+'" data-project-edit="'+esc(project.id)+'">编辑</button>':"";
+    return '<nav class="projects-directory-actions" aria-label="'+esc((project.name||project.id)+" 的操作")+'">'+
+      link("project-workbench","智能体视图","dir-agent")+link("project-board","看板","dir-board")+edit+
+      '<button type="button" popovertarget="'+menu+'" data-directory-more>更多 ▾</button>'+
+      '<div class="directory-links" id="'+menu+'" popover="auto">'+link("project","项目详情")+
+      link("project-workbench","智能体视图","dir-agent-alt")+link("project-board","项目看板","dir-board-alt")+'</div></nav>';
   }
+
+  region.addEventListener("click",event=>{
+    const more=event.target.closest("[data-directory-more]");
+    if(more){
+      const menu=document.getElementById(more.getAttribute("popovertarget"));
+      const rect=more.getBoundingClientRect();
+      menu.style.left=Math.max(8,Math.min(innerWidth-176,rect.right-168))+"px";
+      menu.style.top=(rect.bottom+168>innerHeight?Math.max(8,rect.top-160):rect.bottom+4)+"px";
+      return;
+    }
+    const edit=event.target.closest("[data-project-edit]");
+    if(!edit || writePending || route()!=="iterations") return;
+    const space=workspaceId,actor=accountIdentity?.principal_id;
+    const project=overview?.projects.find(p=>p.workspace_id===space && p.id===edit.dataset.projectEdit);
+    if(!project?.can_edit_profile) return;
+    const samePage=()=>route()==="iterations" && workspaceId===space && accountIdentity?.principal_id===actor;
+    const fields=terms([["项目标识",project.id]])+
+      '<div><label class="form-label required" for="profile-name">项目名称</label>'+
+      '<input id="profile-name" class="form-control" name="name" required autofocus value="'+esc(project.name||project.id)+'"></div>'+
+      '<div><label class="form-label" for="profile-description">项目描述</label>'+
+      '<textarea id="profile-description" class="form-control" name="description" rows="4" aria-describedby="profile-hint">'+
+      esc(project.description||"")+'</textarea><div id="profile-hint" class="form-hint">选填，最多 2000 字。清空后移除描述。</div></div>';
+    platformDialog("编辑项目","",fields,"保存",async data=>{
+      if(!samePage()) throw new Error("当前范围已变化，请重新打开项目。");
+      const name=data.get("name").trim(),description=data.get("description").replace(/\r\n?/g,"\n").trim();
+      if(!name || [...name].length>128 || /[\x00-\x1f\x7f-\x9f]/.test(name)){
+        $("#profile-name").focus();
+        throw new Error("请输入 1～128 字的项目名称，不能含控制字符。");
+      }
+      if([...description].length>2000 || /[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(description)){
+        $("#profile-description").focus();
+        throw new Error("项目描述最多 2000 字，除换行外不能含控制字符。");
+      }
+      try {
+        await request("/v1/workbench/scope-admin",{operation:"project_profile",workspace_id:space,id:project.id,
+          expected_name:project.name||project.id,expected_description:project.description??"",name,description});
+      } catch(error) {
+        if(error.status===409) {
+          await refreshOverview().catch(()=>{});
+          throw new Error("项目已变更或不可用。草稿已保留，请复制后重新打开并核对最新内容。");
+        }
+        if(error.status===403) throw new Error("当前账号没有此项目的管理权限。");
+        throw error;
+      }
+      if(!samePage()) return false;
+      scopeCatalog=null;
+      scopeCatalogGeneration++;
+      await refreshOverview().catch(()=>{throw new Error("服务器已接收保存，但列表刷新失败。请重试以核对结果。");});
+      if(!samePage()) return false;
+      const actual=overview.projects.find(p=>p.id===project.id && p.workspace_id===space);
+      if(actual?.name!==name || (actual.description??"")!==description)
+        throw new Error("回读内容与本次提交不一致，请保留草稿并刷新核对。");
+      const hidden=!document.getElementById(edit.id);
+      notice(hidden?"已保存。项目不在当前结果中，请按项目标识查找。":"项目已保存。");
+      if(hidden) dialog.addEventListener("close",()=>$("#test-project-query")?.focus(),{once:true});
+    },{cancelLabel:"取消"});
+    dialog.dataset.projectWorkspace=space;
+    dialog.addEventListener("close",()=>{delete dialog.dataset.projectWorkspace;},{once:true});
+  });
 
   const projectPreviewOverflow=anchor=>anchor.scrollHeight>anchor.clientHeight+1||anchor.scrollWidth>anchor.clientWidth+1;
   function syncProjectPreviewTabStops() {
@@ -4941,12 +5004,31 @@
         ...all.filter(f=>f.origin!=="独立模型").map(f=>({...f,source:f.origin||"未标注",role:f.role||"MASTER"}))
       ];
       const visible=rows.filter(f=>Object.entries(filters).every(([k,v])=>!v||String(f[k])===v));
+      const openTraces=new Map([...box.querySelectorAll("details[data-trace][open]")].map(el=>[
+        el.dataset.trace,el.querySelector("[data-receipt][aria-expanded=true]")?.dataset.receipt
+      ]));
+      const active=document.activeElement;
+      const focusTrace=active?.closest("details[data-trace]")?.dataset.trace;
+      const focusReceipt=active?.dataset.receipt;
       const evidence=f=>{
         const t=(records?.traces||[]).find(x=>x.kind===f.kind&&JSON.stringify(x.keys)===JSON.stringify(f.keys));
-        if(!t)return '<small>证据不足，尚未归因</small>';
-        return '<details><summary>查看归因与证据</summary><p>最早偏差 · '+fact(t.earliest)+'</p><p>问题 · '+fact(t.status)+'　原因 · '+fact(t.cause_status)+'</p><p>'+fact(t.hypothesis)+'</p>'+
+        const id=JSON.stringify([space,f.kind,f.keys]);
+        const selected=openTraces.get(id);
+        const keys=[...new Set((f.keys||[]).map(String))];
+        const receipts=keys.map(key=>{
+          const matches=(t?.evidence||[]).filter(e=>String(e.receipt)===key);
+          const row=matches.length===1?matches[0]:null;
+          const reason=!t?"当前授权结果未包含对应归因，无法查看脱敏证据。":matches.length>1?"收件对应多条证据，无法唯一定位。":"当前归因未返回此收件的脱敏证据，无法确认是否缺失或已不可见。";
+          const show=selected===key;
+          return '<button type="button" class="btn btn-outline-primary mt-2" data-receipt="'+esc(key)+'" aria-expanded="'+show+'">收件 '+esc(key)+(row?' · 消息 '+fact(row.message):' · 查看限制')+'</button>'+
+            '<section tabindex="-1" class="p-2" '+(show?'':'hidden')+'><strong>收件 '+esc(key)+' · 脱敏证据</strong>'+
+            (row?'<p>消息 '+fact(row.message)+' · 办理决策 '+fact(row.decision)+' · 投递 '+fact(row.delivery)+'</p><pre style="white-space:pre-wrap;overflow-wrap:anywhere">'+esc(JSON.stringify(row,null,2))+'</pre>':'<p role="status">'+reason+'</p>')+'</section>';
+        }).join("")||'<p>缺少关联收件编号，无法定位证据。</p>';
+        const head='<details data-trace="'+esc(id)+'"'+(openTraces.has(id)?' open':'')+'><summary>查看归因与证据</summary>';
+        if(!t)return head+'<p>证据不足，尚未归因。</p>'+receipts+'</details>';
+        return head+'<p>最早偏差 · '+fact(t.earliest)+'</p><p>问题 · '+fact(t.status)+'　原因 · '+fact(t.cause_status)+'</p><p>'+fact(t.hypothesis)+'</p>'+
         [["支持证据",t.support],["反证",t.counter],["其他解释",t.alternatives],["缺失事实",t.missing]].map(([n,a])=>'<strong>'+n+'</strong><ul>'+a.map(x=>'<li>'+fact(x)+'</li>').join("")+'</ul>').join("")+'<p>下一步 · '+fact(t.next_check)+'</p>'+
-        t.evidence.map(e=>'<details><summary>收件 '+fact(e.receipt)+' · 消息 '+fact(e.message)+'</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">'+esc(JSON.stringify(e,null,2))+'</pre></details>').join("")+'</details>';
+        receipts+'</details>';
       };
       const issues='<div class="cluster mb-3">'+Object.entries({source:"发现来源",status:"状态",role:"角色"}).map(([key,label])=>
         '<label>'+label+'<select class="form-select" data-filter="'+key+'"><option value="">全部</option>'+
@@ -4998,7 +5080,22 @@
       };
       box.innerHTML='<nav class="nav nav-tabs ev-tabs">'+pages.map((s,i)=>'<button class="nav-link '+(i===ix?'active':'')+'" data-ix="'+i+'">'+s+'</button>').join("")+'</nav><div class="mt-3" style="overflow-wrap:anywhere">'+(detail||[3,4].includes(ix)?fromBatch:"")+body+'</div><hr>'+go("old","工程走查与影子评测");
       if(focused)box.querySelector('[data-filter="'+focused+'"]')?.focus({preventScroll:true});
+      if(focusTrace){
+        const trace=[...box.querySelectorAll("details[data-trace]")].find(el=>el.dataset.trace===focusTrace);
+        if(trace)([...trace.querySelectorAll("[data-receipt]")].find(el=>el.dataset.receipt===focusReceipt)||trace.querySelector("summary")).focus({preventScroll:true});
+      }
       box.onclick=e=>{
+        const button=e.target.closest("[data-receipt]");
+        if(button){
+          const expand=button.getAttribute("aria-expanded")!=="true";
+          for(const b of button.closest("details").querySelectorAll("[data-receipt]")){
+            const show=b===button&&expand;
+            b.setAttribute("aria-expanded",String(show));
+            b.nextElementSibling.hidden=!show;
+          }
+          button.scrollIntoView({block:"nearest"});
+          return;
+        }
         const v=e.target.closest("[data-ix]")?.dataset.ix;if(v==null||loading)return;
         if(v==="old"){box.onchange=null;serial++;clearInterval(refresh);box.onsubmit=null;start.textContent="＋ 发起走查";load();return}
         form=false;detail=v.includes(":");
@@ -8028,8 +8125,26 @@
   }
   function directStage(task, review, detail) {
     const progress=detail.progress || {};
-    if (progress.kind==="master") return taskTimeline([["需求受理",true],["规划与放行",progress.plan_accepted],
-      ["执行",progress.execution_submitted],...(progress.report_archived?[["独立核验与自动归档",true]]:[])]);
+    if (progress.kind==="master") {
+      const p=progress,done=p.settled,control=detail.control||{}, stopped=["cancelled","canceled","stopped","closed"].includes(control.state);
+      const blocked=!done&&!p.running&&p.last_review==="blocked"&&p.execution_submitted;
+      const delivered=done&&(p.delivery==="channel_accepted"||p.delivery==="delivered");
+      const later=stopped?"未继续":"未到达";
+      const rows=[
+        [detail.origin_intake?"受理建单":"创建任务",true,"已创建"],
+        ["分派承接",p.accepted,p.accepted?"已承接":"等待承接"],
+        ["测试规划",p.plan_accepted,p.plan_accepted?"已生效":p.planned?"部分就绪":p.accepted?"制定中":later],
+        ["测试执行",done,done?"已核验":p.execution_submitted?"本轮已提交":p.running?(p.last_review?"补测中":"执行中"):p.partial?"部分提交":p.plan_accepted?"待领取":later],
+        ["结果复核",done,done?"已复核":blocked?"复核受阻":p.execution_submitted?"待复核":p.last_review?"需补测":later],
+        ["报告交付",delivered||done&&p.report_archived&&!p.delivery,delivered?"渠道已受理":done?(p.delivery==="unknown"?"投递待查证":p.report_archived?"已归档":"已生成"):later]
+      ];
+      const note=done?"测试已结束，质量结论与报告投递分别核对。":blocked?"复核未通过，已提交的证据保留，待核实缺口。":p.execution_submitted?"已收到执行结果，等待负责人复核。":p.partial?"已保留提交结果，其他活动继续按各自条件推进。":"按当前任务授权与执行条件推进。";
+      return '<ol class="task-steps" aria-label="任务阶段">'+rows.map(([name,ok,label],i)=>{
+        const active=!ok&&!stopped&&label!==later;
+        const symbol=ok?"✓":blocked&&i===4?"!":i===3&&p.execution_submitted?"→":i+1;
+        return '<li tabindex="0" data-stage="'+(ok?"已完成":active?"当前":"未开始")+'"'+(ok&&rows[i+1]?.[1]?' data-connection="complete"':'')+'><span class="task-step-marker">'+symbol+'</span><strong>'+name+'</strong><small>'+esc(label)+'</small></li>'
+      }).join("")+'</ol><p>'+esc(note)+'</p><details><summary>执行与证据</summary>'+terms([["任务 UUID",detail.projection?.public_id||"—"],["委派",p.work],["最近尝试",p.last_attempt||"暂无"],["报告交付",rows[5][2]]])+'</details>';
+    }
     if (progress.kind==="demand") {
       return taskTimeline(demandSteps(progress),demandProgressNotes[progress.state]);
     }
@@ -8281,6 +8396,7 @@
       runtimeSourceLinks(directDetail.runtime_authorization_requests)+btn("刷新","refresh",task.id),
       sourceLink?'<div class="task-detail-navigation">'+sourceLink+'</div>':"")+
       taskControlNotice(control,true)+
+      panel("任务进度",stage+waitingMessage+auditWait)+
       extAlertsPanel+
       offlineReconcilePanel+
       assistPanel+
@@ -8288,7 +8404,7 @@
         '<div id="task-detail-content">'+taskContentBody(task,directDetail.pageContent?.content)+'</div>',contentHeaderActions)+
       subtasksPanel+
       taskLogsPanel+
-      panel("测试结果与产物",stage+waitingMessage+auditWait+terms([["质量结论",qualityLabels[proj.quality_verdict]||tr(directDetail.progress?.quality||task.outcome)||"待判定"],
+      panel("测试结果与产物",terms([["质量结论",qualityLabels[proj.quality_verdict]||tr(directDetail.progress?.quality||task.outcome)||"待判定"],
       ...(proj.observation_reason?[["观测说明",observationLabels[proj.observation_reason]||proj.observation_reason]]:[]),
       ["归档状态",directDetail.progress?.kind==="master"&&directDetail.progress.report_archived?"系统自动归档":
         latest?.status==="archived"||group?.report_archived?"已归档":"尚未归档"],

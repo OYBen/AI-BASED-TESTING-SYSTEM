@@ -115,6 +115,14 @@ pub(super) fn master_progress(db: &Connection, task: i64) -> Result<Option<Value
            AND v.source_attempt_id=(SELECT id FROM attempts WHERE task_id=t.id ORDER BY generation DESC LIMIT 1)
          WHERE c.work_id=?1", [work])?;
     let released=released || (planned && !rows.is_empty());
+    let (final_quality,delivery,review,attempt): (Option<String>,Option<String>,Option<String>,Option<i64>)=db.query_row(
+        "SELECT (SELECT t.outcome FROM master_case_completions c JOIN tasks t ON c.task_id=t.id WHERE c.work_id=?1 AND c.task_id=?2 AND t.status='submitted'),
+          (SELECT state FROM browser_report_deliveries WHERE task_id=?2),
+          (SELECT decision FROM agent_reviews WHERE work_id=?1 ORDER BY generation DESC LIMIT 1),
+          (SELECT max(a.id) FROM master_case_activity_workers x JOIN attempts a ON a.task_id=x.task_id WHERE x.work_id=?1)",
+        params![work,task],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+    let completed=final_quality.is_some();
+    let partial=rows.iter().any(|r|r["status"]=="submitted");
     let archived = released && !rows.is_empty() && rows.iter().all(|r| r["archived"] == 1);
     let submitted = !rows.is_empty() && rows.iter().all(|r| r["status"] == "submitted");
     let active = rows
@@ -130,7 +138,7 @@ pub(super) fn master_progress(db: &Connection, task: i64) -> Result<Option<Value
     } else {
         None
     };
-    let state = if archived {
+    let state = if completed {"completed"} else if archived {
         "done"
     } else if active {
         "in_progress"
@@ -143,7 +151,7 @@ pub(super) fn master_progress(db: &Connection, task: i64) -> Result<Option<Value
     } else {
         "planning"
     };
-    let board_status = if archived {
+    let board_status = if completed || archived {
         "completed"
     } else if active {
         "in_progress"
@@ -156,8 +164,10 @@ pub(super) fn master_progress(db: &Connection, task: i64) -> Result<Option<Value
     };
     Ok(Some(
         json!({"kind":"master","state":state,"plan_accepted":released,
-        "execution_submitted":submitted,"execution_outcome":quality,"review_approved":archived,"acceptance_recorded":archived,
-        "report_archived":archived,"board_status":board_status,"quality":quality}),
+        "accepted":started,"planned":planned,"work":work,"last_attempt":attempt,"last_review":review,
+        "partial":partial && !submitted,"running":active,"settled":completed||archived,"delivery":delivery,
+        "execution_submitted":submitted,"execution_outcome":final_quality.as_deref().or(quality),"review_approved":archived||completed,"acceptance_recorded":archived,
+        "report_archived":archived,"board_status":board_status,"quality":final_quality.as_deref().or(quality)}),
     ))
 }
 

@@ -60,7 +60,7 @@ async fn step(store: SharedStore, process: Arc<ProcessConfig>) -> Result<(), Err
         match output {
             Ok(bytes) if db.accept_master_result(&turn, &bytes, now)? => Ok(()),
             Ok(_) => db.fail_master_turn(&turn, "invalid_result", true, false, now),
-            Err(failure) if failure.reclaimed && matches!(failure.code,"process_exit_nonzero" | "process_exit_signal") && db.retry_reclaimed_case_turn(&turn,now)? => Ok(()),
+            Err(failure) if failure.reclaimed && matches!(failure.code,"process_exit_nonzero" | "process_exit_signal" | "master_transport" | "master_setup" | "master_upstream" | "master_incomplete" | "master_shutdown" | "master_missing_final" | "master_invalid_final" | "master_driver") && db.retry_reclaimed_case_turn(&turn,now,failure.code)? => Ok(()),
             Err(failure) => db.fail_master_turn(
                 &turn,
                 failure.code,

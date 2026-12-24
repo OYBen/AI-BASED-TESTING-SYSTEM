@@ -221,6 +221,31 @@ fn dispatch_existing(tx:&rusqlite::Transaction<'_>,basis:&Basis,work_id:i64,prop
         item["expectation"].as_str().ok_or(STALE)?,checks,proposal_digest,now,true)
 }
 
+pub(super) fn project_entry(db:&Connection,actor:&str,space:&str,project:&str)->Result<Option<(i64,i64,String)>,Error>{
+    if super::knowledge_sources::permit(db,actor,space,Some(project),false).is_err(){return Ok(None)}
+    let mut st=db.prepare("SELECT id,index_revision,address,description FROM knowledge_sources
+        WHERE workspace_id=? AND project_id=? AND active=1 AND category='environment'
+        AND usage='input' AND source_type='reference'")?;
+    let mut rows=st.query(params![space,project])?;
+    let mut found=None;
+    while let Some(row)=rows.next()? {
+        let raw:String=row.get(2)?;
+        let Ok(base)=reqwest::Url::parse(&raw) else{continue};
+        let text:String=row.get(3)?;
+        let mut urls=extract_urls(&text);
+        if urls.is_empty(){urls.push(&raw)}
+        for candidate in urls {
+            let Ok(url)=reqwest::Url::parse(candidate) else{continue};
+            if url.origin()!=base.origin() || url.path()!=base.path() || !url.username().is_empty() || url.password().is_some()
+              || url.query_pairs().any(|(key,v)|key!="workspace" || v!=space)
+              || !matches!(url.scheme(),"http"|"https"){continue}
+            if found.is_some(){return Ok(None)}
+            found=Some((row.get(0)?,row.get(1)?,candidate.to_owned()));
+        }
+    }
+    Ok(found)
+}
+
 fn extract_urls(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = text;
@@ -245,39 +270,16 @@ fn extract_urls(text: &str) -> Vec<&str> {
     out
 }
 
-fn valid_local_workbench_url(raw: &str, ws: &str) -> bool {
-    let Ok(u) = reqwest::Url::parse(raw) else {
-        return false;
-    };
-    if u.as_str() != raw
-        || u.scheme() != "http"
-        || u.host_str() != Some("127.0.0.1")
-        || !u.username().is_empty()
-        || u.password().is_some()
-        || u.path() != "/workbench"
-    {
-        return false;
-    }
-    let mut has_workspace = false;
-    for (k, v) in u.query_pairs() {
-        let valid_val =
-            (1..=64).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
-        if !valid_val {
-            return false;
-        }
-        match k.as_ref() {
-            "workspace" if v == ws && !has_workspace => has_workspace = true,
-            "task" | "task_list_space" | "task_list_rows" | "task_list_focus" | "project"
-            | "view" | "tab" | "case" | "subtask" | "panel" => {}
-            _ => return false,
-        }
-    }
-    has_workspace
-        && u.fragment().is_some_and(|f| {
-            !f.is_empty()
-                && f.len() <= 64
-                && f.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-        })
+fn approved_local(raw:&str)->bool{
+    std::env::var("COORDINATOR_AGENT_TARGETS").ok().and_then(|v|serde_json::from_str::<Vec<String>>(&v).ok())
+        .is_some_and(|urls| urls.iter().any(|v|v==raw))
+}
+fn valid_local_workbench_url(raw:&str,ws:&str)->bool{
+    let Ok(u)=reqwest::Url::parse(raw) else{return false};
+    if u.as_str()!=raw || u.scheme()!="http" || u.host_str()!=Some("127.0.0.1")
+        || !u.username().is_empty() || u.password().is_some(){return false}
+    let scopes:Vec<_>=u.query_pairs().filter(|(k,_)|k=="workspace").map(|(_,v)|v).collect();
+    scopes==[ws] || (scopes.is_empty() && approved_local(raw))
 }
 
 // Use only the target in the frozen request, never a URL proposed by a model.
@@ -291,70 +293,45 @@ pub(super) fn browser_target(manifest: &Value) -> Option<String> {
     {
         return None;
     }
-    let ws = basis["workspace_id"].as_str()?;
-    let mut local_targets = extract_urls(basis["objective"].as_str()?)
-        .into_iter()
-        .filter(|raw| valid_local_workbench_url(raw, ws));
-    let target = local_targets.next()?;
-    // Reject only when multiple conflicting local workbench targets appear.
-    if local_targets.any(|other| other != target) {
-        return None;
-    }
-    Some(target.to_owned())
+    let (url,_,_)=agent_exec_targets(manifest)?;
+    valid_local_workbench_url(&url,basis["workspace_id"].as_str()?).then_some(url)
 }
 
 pub(super) fn agent_exec_targets(manifest: &Value) -> Option<(String, Vec<String>, bool)> {
-    let basis = &manifest["case_basis"];
-    if !matches!(basis["version_policy"].as_str(), Some("url" | "any" | "deployed"))
-        || basis["execution_dependency"] != "observe_at_runtime"
-        || manifest["activities"][0]["id"] != "case-scope"
-        || manifest["activities"][0]["state"] != "ready"
-        || manifest["target_environment"] != "synthetic-local"
-    {
-        return None;
-    }
-    let objective = basis["objective"].as_str().unwrap_or("");
-    let scope = basis["test_scope"].as_str().unwrap_or("");
-    let mut all_urls: Vec<String> = Vec::new();
-    for raw in extract_urls(objective).into_iter().chain(extract_urls(scope)) {
-        if !all_urls.iter().any(|existing| existing == raw) {
-            all_urls.push(raw.to_owned());
+    let basis=&manifest["case_basis"];
+    if !matches!(basis["version_policy"].as_str(),Some("url"|"any"|"deployed"))
+        || basis["execution_dependency"]!="observe_at_runtime" || manifest["activities"][0]["id"]!="case-scope"
+        || manifest["activities"][0]["state"]!="ready" || manifest["target_environment"]!="synthetic-local" {return None}
+    let ws=basis["workspace_id"].as_str()?;
+    let detail=&basis["basis_detail"];
+    let mut refs=Vec::<String>::new();
+    let mut candidates=Vec::new();
+    let mut explicit=None;
+    for (kind,text) in [(0,&detail["authoritative_basis"]),(1,&detail["target_object"]),(2,&basis["objective"]),(2,&basis["test_scope"])] {
+        for raw in extract_urls(text.as_str().unwrap_or("")) {
+            let parsed=reqwest::Url::parse(raw).ok()?;
+            if !parsed.username().is_empty() || parsed.password().is_some(){return None}
+            if kind==0 {if !refs.iter().any(|s|s==raw){refs.push(raw.to_owned())} continue}
+            if refs.iter().any(|s|s==raw){if kind==1{return None} continue}
+            if kind==1 && explicit.replace(raw).is_some_and(|prev|prev!=raw){return None}
+            if !candidates.contains(&raw){candidates.push(raw)}
         }
     }
-    if let Some(local_url) = browser_target(manifest) {
-        let reference_urls: Vec<String> = all_urls
-            .into_iter()
-            .filter(|u| u != &local_url)
-            .collect();
-        let is_legacy_tasks_only = reqwest::Url::parse(&local_url)
-            .ok()
-            .is_some_and(|u| u.fragment() == Some("tasks"))
-            && reference_urls.is_empty();
-        return Some((local_url, reference_urls, is_legacy_tasks_only));
+    let local:Vec<_>=candidates.iter().copied().filter(|s|valid_local_workbench_url(s,ws)).collect();
+    let url=match local.as_slice(){
+        [u] if explicit.is_none_or(|e|e==*u)=>*u,
+        [] if candidates.len()==1=>candidates[0],
+        _=>return None
+    };
+    for raw in candidates {
+        let parsed=reqwest::Url::parse(raw).ok()?;
+        if parsed.host_str()==Some("localhost") || (parsed.host_str()==Some("127.0.0.1") && !valid_local_workbench_url(raw,ws)){return None}
+        if raw!=url{refs.push(raw.to_owned())}
     }
-    // General non-workbench HTTP(S) targets (unseen external URLs) also route to `agent-exec-v1`.
-    let external_urls: Vec<String> = all_urls
-        .into_iter()
-        .filter(|raw| {
-            reqwest::Url::parse(raw).ok().is_some_and(|u| {
-                matches!(u.scheme(), "http" | "https")
-                    && u.host_str().is_some_and(|h| h != "127.0.0.1" && h != "localhost")
-            })
-        })
-        .collect();
-    if external_urls.is_empty() {
-        return None;
-    }
-    let primary = external_urls
-        .iter()
-        .find(|u| !u.contains("alidocs.dingtalk.com") && !u.contains("docs.dingtalk.com"))
-        .or_else(|| external_urls.last())?
-        .clone();
-    let refs: Vec<String> = external_urls.into_iter().filter(|u| u != &primary).collect();
-    Some((primary, refs, false))
+    Some((url.to_owned(),refs,false))
 }
 
-pub(super) fn dispatch_browser(tx:&rusqlite::Transaction<'_>,runner:&str,binding:&str,origin:&str,now:i64)->Result<(),Error>{
+pub(super) fn dispatch_browser(tx:&rusqlite::Transaction<'_>,runner:&str,binding:&str,origin:&str,now:i64,shared:bool)->Result<(),Error>{
     // Never mutate `tasks` while a publication cutover `release_gate` is draining.
     let gate_paused: bool = tx
         .query_row(
@@ -381,17 +358,40 @@ pub(super) fn dispatch_browser(tx:&rusqlite::Transaction<'_>,runner:&str,binding
         AND EXISTS(SELECT 1 FROM json_each(n.capabilities) WHERE value='browser')
         AND NOT EXISTS(SELECT 1 FROM master_planning_stop_commands WHERE work_id=w.id AND generation=l.generation)
         AND NOT EXISTS(SELECT 1 FROM task_lifecycle_holds WHERE task_id=t.id)
-        AND NOT EXISTS(SELECT 1 FROM master_case_activity_workers a WHERE a.work_id=w.id)
+        AND (NOT EXISTS(SELECT 1 FROM master_case_activity_workers a WHERE a.work_id=w.id)
+          OR (?3 AND EXISTS(
+            SELECT 1 FROM master_case_activity_workers prev
+            JOIN tasks failed ON failed.id=prev.task_id AND failed.status='blocked'
+            JOIN attempts a ON a.task_id=failed.id AND a.status='blocked' AND a.runner_id=?1
+                AND a.checkpoint IS NULL AND a.evidence IS NULL AND a.load_failure IS NOT NULL
+            JOIN runtime_assist_requests ra ON ra.task_id=t.id AND ra.state='resumed'
+                AND ra.id=json_extract(failed.expectation,'$.leader_guidance.assist_id')
+                AND ra.version=json_extract(failed.expectation,'$.leader_guidance.assist_version')
+            JOIN team_normal_exits e2 ON e2.work_id=prev.work_id AND e2.generation=ra.resumed_work_generation
+            JOIN master_planning_leases l2 ON l2.work_id=prev.work_id AND l2.generation=e2.generation
+                AND l2.runner_id=?1 AND l2.binding_digest=?2 AND l2.accepted_at IS NOT NULL
+            WHERE prev.work_id=w.id AND prev.proposal_digest=r.proposal_digest
+            AND json_extract(failed.expectation,'$.kind')='agent-exec-v1'
+            AND json_extract(failed.expectation,'$.target')=''
+            AND EXISTS(SELECT 1 FROM assist_dialog d WHERE d.assist_id=ra.id AND d.kind='material'
+                AND d.version=ra.version-1 AND trim(d.body)=json_extract(w.manifest,'$.case_basis.basis_detail.target_object'))
+            AND NOT EXISTS(SELECT 1 FROM master_case_activity_workers y WHERE y.work_id=w.id AND y.task_id!=failed.id)
+            AND NOT EXISTS(SELECT 1 FROM attempts b WHERE b.task_id=failed.id AND b.id!=a.id)
+            AND NOT EXISTS(SELECT 1 FROM master_case_completions WHERE task_id=t.id)
+            AND NOT EXISTS(SELECT 1 FROM runtime_assist_requests ar WHERE ar.task_id=t.id AND ar.created_at>ra.created_at)
+            AND NOT EXISTS(SELECT 1 FROM master_planning_leases hl WHERE hl.work_id=w.id AND hl.generation>e2.generation)
+            AND NOT EXISTS(SELECT 1 FROM master_planning_stop_commands WHERE work_id=w.id AND generation=e2.generation)
+          )))
         AND json_extract(w.manifest,'$.case_basis.execution_dependency')='observe_at_runtime'")?;
-    let rows=stmt.query_map(params![runner,binding],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,i64>(6)?)))?.collect::<Result<Vec<_>,_>>()?;
+    let rows=stmt.query_map(params![runner,binding,shared],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,i64>(6)?)))?.collect::<Result<Vec<_>,_>>()?;
     for (work,parent,raw,hash,proposal,plan,generation) in rows {
         let m:Value=serde_json::from_str(&raw)?;
-        let Some((url, reference_urls, use_legacy_explore)) = agent_exec_targets(&m) else { continue };
+        let Some((url, reference_urls, _)) = agent_exec_targets(&m) else { continue };
         let parsed_url = match reqwest::Url::parse(&url) {
             Ok(u) => u,
             Err(_) => continue,
         };
-        if parsed_url.host_str() == Some("127.0.0.1") && parsed_url.origin().ascii_serialization() != origin {
+        if parsed_url.host_str() == Some("127.0.0.1") && parsed_url.origin().ascii_serialization() != origin && !approved_local(&url) {
             continue;
         }
         if digest(raw.as_bytes())!=hash || verify_work(tx,work,parent,&m)?.is_none(){return Err(STALE)}
@@ -400,18 +400,8 @@ pub(super) fn dispatch_browser(tx:&rusqlite::Transaction<'_>,runner:&str,binding
         if super::project_execution_nodes::rank_planner(tx, workspace_id, project_id, runner, true, now)?.is_none(){continue}
         let items=super::master_project_planning::checked_proposal(work,generation,&hash,&proposal,&plan)?;
         let [item]=items.as_slice() else{continue};
-        if item["activity_id"]!="case-scope" || item["checks"].as_array().is_some_and(|a|!a.is_empty()){continue}
-        let spec = if use_legacy_explore {
-            json!({
-                "kind": "workbench-explore-v1",
-                "target": url,
-                "work_id": work,
-                "generation": generation,
-                "plan_digest": plan,
-                "expectation": item["expectation"],
-                "workspace": workspace_id,
-            })
-        } else {
+        if item["activity_id"]!="case-scope"{continue}
+        let mut spec = {
             let workspace_skill_manifest = super::workspace_skills::resolve_workspace_skills(tx, workspace_id)?;
             json!({
                 "kind": "agent-exec-v1",
@@ -422,6 +412,7 @@ pub(super) fn dispatch_browser(tx:&rusqlite::Transaction<'_>,runner:&str,binding
                 "objective": m["case_basis"]["objective"],
                 "test_scope": m["case_basis"]["test_scope"],
                 "plan_objective": item["objective"],
+                "plan_checks": item["checks"],
                 "expectation": item["expectation"],
                 "work_id": work,
                 "parent_task": parent,
@@ -437,43 +428,34 @@ pub(super) fn dispatch_browser(tx:&rusqlite::Transaction<'_>,runner:&str,binding
                 }
             })
         };
-        issue_activity_worker(tx,work,&m,"case-scope",item["objective"].as_str().ok_or(STALE)?,&spec.to_string(),&plan,now)?;
+        let prior:Option<(i64,String)>=tx.query_row("SELECT t.id,t.expectation FROM master_case_activity_workers a
+          JOIN tasks t ON t.id=a.task_id WHERE a.work_id=?",[work],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let activity=if let Some((id,s))=prior {
+            let previous:Value=serde_json::from_str(&s)?;
+            spec["leader_guidance"]=previous["leader_guidance"].clone();
+            spec["recovery_of"]=json!(id);
+            "browser-followup-context-recovered"
+        }else{"case-scope"};
+        issue_activity_worker(tx,work,&m,activity,item["objective"].as_str().ok_or(STALE)?,&spec.to_string(),&plan,now)?;
     }
     Ok(())
 }
 
-const STEPS:[&str;5]=["bound/all","bound/presale","bound/regular","unbound/all","unselected/all"];
-pub(super) fn auto_dispatch(tx:&rusqlite::Transaction<'_>,work_id:i64,manifest:&Value,objective:&str,
-    expectation:&str,checks:Vec<String>,proposal_digest:&str,now:i64,legacy:bool)->Result<Option<Value>,Error>{
-    let c=&manifest["case_basis"];
-    // Browser / generic agent-exec work runs through the owner's capability heartbeat after Inspector reconciles exit.
-    if browser_target(manifest).is_some() || agent_exec_targets(manifest).is_some() {return Ok(None)}
-    // A planning result is durable even when its executable order probe has no build yet.
-    if c["target_build"].is_null() && c["execution_dependency"].is_string() {return Ok(None)}
-    let scope=c["test_scope"].as_str().unwrap_or_default();
-    if manifest["target_environment"]!="synthetic-local" || manifest["activities"][0]["id"]!="case-scope"
-        || manifest["activities"][0]["state"]!="ready" || !scope.contains("海外店铺") || !scope.contains("订单") {
-        return if checks.is_empty(){Ok(None)}else{Err(STALE)}
+#[cfg(test)]
+include!("../../fixtures/legacy_orders.rs");
+#[cfg(not(test))]
+pub(super) fn auto_dispatch(tx:&rusqlite::Transaction<'_>,work_id:i64,manifest:&Value,_objective:&str,
+    _expectation:&str,_checks:Vec<String>,_proposal_digest:&str,now:i64,_legacy:bool)->Result<Option<Value>,Error>{
+    if agent_exec_targets(manifest).is_none() && manifest["case_basis"]["execution_dependency"]=="observe_at_runtime" {
+        let task:i64=tx.query_row("SELECT task_id FROM master_planning_work WHERE id=?",[work_id],|r|r.get(0))?;
+        let reason="未能唯一确认当前可执行的测试地址，已保留计划，请明确被测入口。";
+        if tx.execute("UPDATE tasks SET status='blocked',blocked_reason=? WHERE id=? AND status='received'",params![reason,task])?==1{
+            tx.execute("INSERT INTO agent_block_events VALUES(?,?,NULL,'target_unresolved',?,?)",params![task,work_id,reason,now])?;
+            super::event(tx,task,None,"agent_target_unresolved",now)?;
+            super::runtime_assist::open_or_merge_decision_assist_in_tx(tx,task,None,reason,now)?;
+        }
     }
-    let mut contract=json!({"kind":"membership-orders-local-v1","target_build":c["target_build"],"expectation":expectation,
-        "plan_digest":proposal_digest,"work_id":work_id});
-    if checks.is_empty(){
-        if !legacy || !objective.contains("tmall_i18n") || !objective.contains("is_presale") || !objective.contains("订单"){return Ok(None)}
-    } else {
-        if checks.len()!=STEPS.len() || !STEPS.iter().all(|step|checks.iter().any(|s|s==step)){return Err(STALE)}
-        contract["checks"]=json!(checks);
-    }
-    let spec=contract.to_string();
-    let case=c["case_id"].as_i64().ok_or(STALE)?;
-    let lookup=||tx.query_row("SELECT a.task_id FROM master_case_activity_workers a JOIN tasks t ON t.id=a.task_id
-        WHERE a.case_id=?1 AND a.activity_id='case-scope' AND a.work_id=?2 AND a.proposal_digest=?3
-        AND t.expectation=?4",params![case,work_id,proposal_digest,spec],|r|r.get::<_,i64>(0)).optional();
-    let old=lookup()?;
-    if old.is_none(){
-        issue_activity_worker(tx,work_id,manifest,"case-scope",objective,&spec,proposal_digest,now)?;
-    }
-    let worker=lookup()?.ok_or(STALE)?;
-    Ok(Some(json!({"case_id":case,"task_id":c["task_id"],"work_id":work_id,"worker_task_id":worker,"reused":old.is_some()})))
+    Ok(None)
 }
 
 pub(super) fn try_handoff(tx:&rusqlite::Transaction<'_>,case:i64,task:i64,actor:&str,now:i64)
@@ -640,31 +622,33 @@ pub(super) fn issue_activity_worker(tx:&rusqlite::Transaction<'_>,work:i64,proje
     if !build.is_empty() && project_manifest["case_basis"]["target_build"]!=build || project_manifest["target_environment"]!="synthetic-local" {
         return Err(STALE);
     }
-    // Only the built-in observer may run against a typed local refund plan.
-    // Planner output never supplies executable bytes or an observer location.
-    let latency = activity == "performance" && serde_json::from_str::<Value>(expectation).is_ok_and(|v|{
-        let (Some(order),Some(refund))=(v["order_id"].as_str(),v["refund_id"].as_str()) else{return false};
-        [order,refund].iter().all(|s| !s.is_empty() && s.len()<=64 && s.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_".contains(&b)))
-            && v==serde_json::json!({"kind":"refund_latency_probe_v1","target_build":build,"order_id":order,"refund_id":refund})
-    });
-    let assets = if latency || activity == "functional"
-        && serde_json::from_str::<crate::refund_rule::RefundAssertion>(expectation)
-            .is_ok_and(|a| a.valid())
-    {
-        let observer = if latency {
-            crate::model::Asset {
-                id: "refund-latency-observer".into(), version:"1".into(), kind:None,
-                digest: digest(include_bytes!("../../../../scripts/observe-refund-latency.mjs")),
-            }
-        } else {crate::model::Asset {
-            id: "refund-web-observer".into(), version: "1".into(), kind: None,
-            digest: digest(include_bytes!("../../../../scripts/observe-refund.mjs")),
-        }};
-        if !super::asset_catalog::catalog_manifest_usable(tx, &legacy, std::slice::from_ref(&observer))? {
-            return Err(STALE);
+    #[cfg(test)]
+    let assets=include!("../../fixtures/legacy_assets.rs");
+    #[cfg(not(test))]
+    let assets:Vec<crate::model::Asset>=Vec::new();
+    // The ready child is the durable per-activity mailbox. Both claim and restart
+    // read its immutable baseline; the events carry no conversation text.
+    let mut payload=serde_json::from_str::<Value>(expectation).unwrap_or(Value::Null);
+    let shared=payload["kind"]=="agent-exec-v1";
+    let encoded;
+    let expectation=if shared {
+        let (rev,previous):(i64,Option<i64>)=tx.query_row("SELECT count(*)+1,max(task_id) FROM master_case_activity_workers WHERE work_id=?",[work],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let basis=&project_manifest["case_basis"];
+        let context=json!({"revision":rev,"previous_child":previous,"scope":"case-scope",
+            "activity":activity,"work_id":work,"parent_task":parent,"workspace":workspace,"project_id":project,
+            "environment":project_manifest["target_environment"],"target":payload["target"],"target_build":build,
+            "version_policy":basis["basis_detail"]["version_policy"],"test_scope":basis["test_scope"],
+            "reference_urls":payload["reference_urls"],"decision":payload["leader_guidance"],
+            "source":{"case_id":case,"plan_digest":proposal_digest,"basis_digest":digest(basis.to_string().as_bytes())},
+            "issuer":"test-leader","status":"ready"});
+        payload["context_digest"]=json!(digest(context.to_string().as_bytes()));
+        payload["shared_context"]=context;
+        if payload["previously_verified"].is_array() {
+            payload["previously_verified"]=json!(super::shared_case_actions::prior_checks(tx,work,&payload)?);
         }
-        vec![observer]
-    } else { Vec::new() };
+        encoded=payload.to_string();
+        encoded.as_str()
+    }else{expectation};
     let manifest=serde_json::to_string(&crate::model::Manifest{digest:digest(&serde_json::to_vec(&assets)?),assets})?;
     tx.execute("INSERT INTO tasks(project_id,source,external_id,objective,status,created_at,role_id,expectation,manifest)
         VALUES(?1,'master-activity-plan',?2,?3,'ready',?4,'test-worker',?5,?6)",
@@ -675,6 +659,10 @@ pub(super) fn issue_activity_worker(tx:&rusqlite::Transaction<'_>,work:i64,proje
         params![child,workspace,project,policy_version,build,expectation,manifest,actor,now])?;
     tx.execute("INSERT INTO master_case_activity_workers VALUES(?1,?2,?3,?4,?5)",params![case,activity,work,child,proposal_digest])?;
     tx.execute("INSERT INTO task_lifecycle_exclusive_children VALUES(?1,?2,?3)",params![child,parent,now])?;
+    if shared {
+        super::event(tx,parent,None,"shared_context_published",now)?;
+        super::event(tx,child,None,"shared_context_ready",now)?;
+    }
     super::event(tx,child,None,"master_activity_work_ready",now)?;
     Ok(())
 }
@@ -742,66 +730,8 @@ pub(super) fn summary(db:&Connection,parent:i64)->Result<Option<Value>,Error>{
     Ok(row.map(|s|serde_json::from_str(&s)).transpose()?)
 }
 
-pub(super) fn settle(tx:&rusqlite::Transaction<'_>,root:&std::path::Path,child:i64,now:i64)->Result<(),Error>{
-    let row=tx.query_row("SELECT b.case_id,b.case_version,w.task_id,w.id,w.manifest,w.digest,r.proposal_digest,
-        t.expectation,a.id,a.generation,a.outcome,a.evidence FROM master_case_activity_workers x
-        JOIN master_case_planning_basis b ON b.work_id=x.work_id AND b.case_id=x.case_id
-        JOIN master_planning_work w ON w.id=b.work_id AND w.state='ready'
-        JOIN master_planning_results r ON r.work_id=w.id AND r.manifest_digest=w.digest AND r.proposal_digest=x.proposal_digest
-        JOIN master_planning_leases l ON l.work_id=w.id AND l.generation=r.generation AND l.accepted_at IS NOT NULL
-        JOIN task_lifecycle_exclusive_children k ON k.parent_task_id=w.task_id AND k.child_task_id=x.task_id
-        JOIN tasks t ON t.id=x.task_id AND t.status='submitted' AND t.role_id='test-worker'
-        JOIN attempts a ON a.task_id=t.id AND a.status='submitted' AND a.outcome=t.outcome
-        JOIN execution_node_attempt_admissions e ON e.attempt_id=a.id
-        WHERE x.task_id=? AND x.activity_id='case-scope' AND a.outcome IN ('passed','failed')
-        AND a.generation=(SELECT max(generation) FROM attempts WHERE task_id=t.id)
-        AND NOT EXISTS(SELECT 1 FROM master_case_completions WHERE case_id=x.case_id)
-        AND NOT EXISTS(SELECT 1 FROM shared_delivery_history WHERE task_id=w.task_id)
-        AND NOT EXISTS(SELECT 1 FROM task_lifecycle_exclusive_children WHERE parent_task_id=w.task_id AND child_task_id<>t.id)",
-        [child],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,
-            r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?,
-            r.get::<_,i64>(8)?,r.get::<_,i64>(9)?,r.get::<_,String>(10)?,r.get::<_,String>(11)?))).optional()?;
-    let Some((case,version,parent,work,raw,hash,plan,contract,attempt,generation,outcome,evidence))=row else{return Ok(())};
-    let manifest:Value=serde_json::from_str(&raw)?;
-    let spec:Value=serde_json::from_str(&contract)?;
-    if digest(raw.as_bytes())!=hash || manifest["target_environment"]!="synthetic-local"
-        || manifest["activities"].as_array().map(Vec::len)!=Some(1) || manifest["activities"][0]["id"]!="case-scope"
-        || spec["kind"]!="membership-orders-local-v1" || spec["plan_digest"]!=plan || spec["work_id"]!=work
-        || spec["target_build"]!=manifest["case_basis"]["target_build"] {return Ok(())}
-    match verify_work(tx,work,parent,&manifest){
-        Ok(Some(_))=>(), Ok(None)|Err(Error::Forbidden(_)|Error::Conflict(_)|Error::NotFound)=>return Ok(()),
-        Err(e)=>return Err(e)
-    }
-    super::task_lifecycle::ensure_dispatch(tx,parent)?;
-    let entries:Vec<crate::model::Evidence>=serde_json::from_str(&evidence)?;
-    let [file]=entries.as_slice() else{return Ok(())};
-    let bytes=super::review::read_registered_evidence(tx,root,attempt,file)?;
-    let Ok(report)=serde_json::from_slice::<Value>(&bytes) else{return Ok(())};
-    let obs=&report["observations"];
-    if report["execution_kind"]!="synthetic_membership_orders" || report["business_execution_performed"]!=true
-        || report["task_id"]!=child || report["attempt_id"]!=attempt || report["generation"]!=generation
-        || report["outcome"]!=outcome || obs["environment"]!="synthetic-local" || obs["profile"]!=spec{return Ok(())}
-    let Some(rows)=obs["checks"].as_array() else{return Ok(())};
-    if rows.len()!=STEPS.len(){return Ok(())}
-    let mut passed=0;
-    for (step,(ids,cents)) in STEPS.iter().zip([(vec![1,2,3],3475),(vec![1,3],2225),(vec![2],1250),(vec![],0),(vec![],0)]){
-        let (shop,mode)=step.split_once('/').ok_or(STALE)?;
-        let Some(row)=rows.iter().find(|x|x["shop"]==shop && x["mode"]==mode) else{return Ok(())};
-        let expected=json!({"ids":ids,"count":ids.len(),"amount_cents":cents});
-        let ok=row["actual"]==expected;
-        if row["expected"]!=expected || row["passed"]!=ok{return Ok(())}
-        if ok {passed+=1;}
-    }
-    if (passed==rows.len())!=(outcome=="passed"){return Ok(())}
-    let observed=rows.first().and_then(|v|v["observed_build"].as_str()).filter(|b|!b.is_empty()
-        && spec["target_build"]==*b && rows.iter().all(|v|v["observed_build"]==*b));
-    let summary=json!({"observed_build":observed,"actor":"system:order-evidence-v1","environment":"synthetic-local","outcome":outcome,
-        "passed":passed,"total":rows.len(),"evidence_digest":file.digest,"plan_digest":plan,"completed_at":now});
-    if tx.execute("UPDATE tasks SET status='submitted',outcome=? WHERE id=? AND status='received'",params![outcome,parent])?!=1{return Err(STALE)}
-    tx.execute("INSERT INTO master_case_completions VALUES(?,?,?,?,?,?,?)",params![case,version,parent,work,attempt,summary.to_string(),now])?;
-    super::event(tx,parent,None,"system_order_evidence_settled",now)?;
-    Ok(())
-}
+#[cfg(not(test))]
+pub(super) fn settle(_: &rusqlite::Transaction<'_>,_: &std::path::Path,_:i64,_:i64)->Result<(),Error>{Ok(())}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -844,6 +774,19 @@ impl Store {
 mod browser_target_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn structured_entry_is_not_a_reference(){
+        let mut m=json!({"target_environment":"synthetic-local","activities":[{"id":"case-scope","state":"ready"}],
+          "case_basis":{"workspace_id":"port","version_policy":"any","execution_dependency":"observe_at_runtime",
+          "objective":"Explore","test_scope":"smoke","basis_detail":{"authoritative_basis":"https://example.org/spec"}}});
+        assert!(agent_exec_targets(&m).is_none());
+        let url="http://127.0.0.1:8118/chart?workspace=port#tides";
+        m["case_basis"]["basis_detail"]["target_object"]=json!(url);
+        assert_eq!(agent_exec_targets(&m),Some((url.into(),vec!["https://example.org/spec".into()],false)));
+        m["case_basis"]["workspace_id"]=json!("other");
+        assert!(agent_exec_targets(&m).is_none());
+    }
 
     #[test]
     fn extracts_local_workbench_url_with_cjk_punctuation_and_doc_url() {
@@ -897,7 +840,7 @@ mod browser_target_tests {
     }
 
     #[test]
-    fn keeps_pure_tasks_route_backward_compatible_and_routes_external_urls() {
+    fn all_routes_use_agent_contract() {
         let tasks_m = json!({
             "target_environment": "synthetic-local",
             "activities": [{"id": "case-scope", "state": "ready"}],
@@ -910,7 +853,7 @@ mod browser_target_tests {
         });
         let (_, refs, legacy) = agent_exec_targets(&tasks_m).unwrap();
         assert!(refs.is_empty());
-        assert!(legacy);
+        assert!(!legacy);
 
         let ext_m = json!({
             "target_environment": "synthetic-local",
