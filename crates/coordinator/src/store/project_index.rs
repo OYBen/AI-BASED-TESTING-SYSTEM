@@ -661,3 +661,6 @@ mod tests {
         assert!(!h.scope("w", "p", "b"));
     }
 }
+#[cfg(all(test,windows))]
+#[path="../../fixtures/project_index_remote.rs"]
+mod remote;
